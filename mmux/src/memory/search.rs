@@ -75,13 +75,6 @@ fn push_term(query: &mut Query, term: &str) {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Scored {
-    pub doc: Doc,
-    pub score: i64,
-    pub snippet: String,
-}
-
 /// Scores one document, or returns `None` when it does not match.
 pub fn score(doc: &Doc, query: &Query) -> Option<(i64, String)> {
     let title = doc.title.to_lowercase();
@@ -151,6 +144,9 @@ fn recency_bonus(updated: &str) -> i64 {
 /// whitespace collapsed so it fits one line of a result table.
 pub(crate) fn excerpt(body: &str, offset: usize) -> String {
     const RADIUS: usize = 80;
+    // Lowercasing can change byte lengths, so the reported hit offset may lie
+    // past the original body. Clamp before slicing.
+    let offset = offset.min(body.len());
     let mut start = offset.saturating_sub(RADIUS);
     while start > 0 && !body.is_char_boundary(start) {
         start -= 1;

@@ -104,14 +104,10 @@ the screen above the persistent status bar; they are not floating modals.
 Arrow keys select and `Enter` switches. `C-s` edits a live filter (`Enter`
 applies it, `C-g` clears it), `C-n` creates a project, `C-k` archives the
 selected project after a `y/n` confirmation, and `C-b` toggles the archived
-listing. In the archive, `Enter` restores the selected project after `y/n`.
-`C-g` closes the switcher.
+listing. In the archive, `Enter` restores the selected project after `y/n`
+and `C-k` deletes it permanently after `y/n`. `C-g` closes the switcher.
 
-New projects start one pane with `new_project.command` (default:
-`pi --session-id {session_id}`). Split panes run `pane.command` (default:
-`$SHELL`). `{session_id}` is replaced once per pane with a fresh UUID and the
-resolved command is saved, so a program that accepts a session ID can resume
-after a daemon restart.
+New projects and split panes both start `$SHELL` in the project directory.
 
 ### Memory panel
 
@@ -119,8 +115,8 @@ The panel lists documents for the active project's working directory and shows
 the selected document. Arrow keys select, `Enter` views, `C-s` edits a live
 filter, `C-n` creates a note, `C-k` archives the selected document after `y/n`,
 and `C-b` toggles the archived listing. In the archive, `Enter` restores the
-selected document after `y/n`. `PgUp`/`PgDn` scroll the preview and `C-g`
-closes the panel.
+selected document after `y/n` and `C-k` deletes it permanently after `y/n`.
+`PgUp`/`PgDn` scroll the preview and `C-g` closes the panel.
 
 ## Project memory
 
@@ -136,11 +132,13 @@ mmux mem show why-panes-restart
 mmux mem history why-panes-restart
 ```
 
-Every command accepts `--workspace PATH` and `--json`.
+Every command accepts `--workspace PATH`; `list`, `search`, `show`, `history`,
+and `status` also accept `--json`.
 
-Agents connect over MCP through `mmux mcp`. One entry in
-`~/.pi/agent/mcp.json` serves every project because the server resolves its
-workspace from the pane's working directory:
+Agents connect over MCP through `mmux mcp`. One entry in pi's `mcp.json`
+(under `[integrations.pi] agent_dir`, default `~/.pi/agent`) serves every
+project because the server resolves its workspace from the pane's working
+directory:
 
 ```json
 {
@@ -161,15 +159,16 @@ workspace from the pane's working directory:
 }
 ```
 
-The tools are `memory_search`, `memory_read`, and `memory_write`. mmux never
-edits that file. At startup it probes the entry, logs remediation if pi cannot
-see the server, and shows a warning in the memory panel. Run `mmux mem status`
-for the same check and copy-paste advice.
+The tools are `memory_search`, `memory_read`, and `memory_write`. `memory_write`
+supports `create`, `append`, `edit`, and `overwrite` modes. mmux never edits
+that file. At startup it probes the entry, logs remediation if pi cannot see
+the server, and shows a warning in the memory panel. Run `mmux mem status` for
+the same check and copy-paste advice.
 
 ## Configuration
 
 `~/.config/mmux.toml` (or `--config PATH` / `MMUX_CONFIG`) is optional. See
-[`config.example.toml`](config.example.toml) for every setting and its default.
+[`mmux.toml`](mmux.toml) for every setting and its default.
 The important parts:
 
 ```toml
@@ -181,28 +180,26 @@ appearance = "dark"       # palette reported to programs that query colors
 [workspace]
 root = "~"                # default for the new-project path prompt
 
-[new_project]
-command = ["pi", "--session-id", "{session_id}"]
-
-[pane]
-command = []              # split panes; empty means $SHELL
-
 [memory]
 enabled = true
-agent_writes = "explicit" # or "deny"
-pi_agent_dir = "~/.pi/agent"
+history_versions = 20      # revisions kept per document (0 disables)
+agent_writes = true       # allow MCP writes; reads are always allowed
+
+[integrations.pi]
+agent_dir = "~/.pi/agent" # read only; mmux never edits pi's config
 ```
 
 State and memory live under `$XDG_STATE_HOME/mmux`; `--state-dir` /
 `MMUX_STATE_DIR` override it. The daemon log for auto-started instances is
-`$XDG_STATE_HOME/mmux/mmux.log`; under systemd use the journal.
+`$XDG_STATE_HOME/mmux/mmux.log`; under systemd use the journal. Logging is
+controlled by `RUST_LOG` (default `mmux=info`).
 
 ## Upgrading from the web version
 
 The previous browser-based mmux used the same config and state paths. On first
-start, mmux recognizes that configuration, keeps the settings it can map
-(terminal size and palette, workspace root, memory, logging, and the first pane
-command), and prints a one-line notice. Regenerate a clean file when convenient:
+start, mmux recognizes that configuration, keeps the terminal size/palette and
+workspace root it can map, and prints a one-line notice. Old pane commands are
+not carried over; panes run `$SHELL`. Regenerate a clean file when convenient:
 
 ```sh
 mmux --print-default-config > ~/.config/mmux.toml

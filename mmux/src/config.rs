@@ -7,11 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::theme::Appearance;
 
 /// The canonical default configuration, also used by `mmux --print-default-config`.
-pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config.example.toml");
+pub const DEFAULT_CONFIG_TOML: &str = include_str!("../mmux.toml");
 
 pub const DEFAULT_ROWS: u16 = 30;
 pub const DEFAULT_COLS: u16 = 100;
-pub const DEFAULT_LOG_FILTER: &str = "mmux=info";
 
 /// Top-level mmux configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -20,9 +19,7 @@ pub const DEFAULT_LOG_FILTER: &str = "mmux=info";
 pub struct Config {
     pub terminal: TerminalConfig,
     pub workspace: WorkspaceConfig,
-    pub new_project: NewProjectConfig,
-    pub pane: PaneDefaults,
-    pub logging: LoggingConfig,
+    pub integrations: IntegrationsConfig,
     pub memory: MemoryConfig,
 }
 
@@ -42,13 +39,12 @@ impl Config {
     fn load_file(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        if let Ok(config) = Self::from_toml(&text) {
-            return Ok(config);
-        }
-        // The previous web-based mmux used the same config path with a
-        // different shape. Keep upgrading painless without silently accepting
-        // arbitrary unknown keys: only a document that actually has the old
-        // sections is migrated.
+        let error = match Self::from_toml(&text) {
+            Ok(config) => return Ok(config),
+            Err(error) => error,
+        };
+        // The previous web mmux used the same path with a different shape.
+        // Migrate only documents that actually have the old sections.
         if looks_like_legacy_config(&text)
             && let Some(config) = Self::from_legacy(&text)
         {
@@ -61,32 +57,20 @@ impl Config {
             );
             return Ok(config);
         }
-        Self::from_toml(&text).with_context(|| format!("failed to load config {}", path.display()))
+        Err(error).with_context(|| format!("failed to load config {}", path.display()))
     }
 
-    /// Best-effort migration of the previous web version's configuration. The
-    /// new layout is one pane per project, so the first old pane's command is
-    /// kept; every other old pane is left in the backed-up file.
+    /// Best-effort migration of the previous web version's configuration.
+    /// Terminal size/palette and workspace root carry over; everything else
+    /// uses current defaults.
     fn from_legacy(text: &str) -> Option<Self> {
         let legacy: LegacyConfig = toml::from_str(text).ok()?;
         let defaults = Self::default();
-        let first_pane = legacy
-            .new_project
-            .and_then(|new_project| new_project.panes.into_iter().next());
-        let (command, pane) = match first_pane {
-            Some(pane) => (
-                pane.command,
-                (!pane.env.is_empty()).then_some(PaneTemplate { env: pane.env }),
-            ),
-            None => (defaults.new_project.command.clone(), None),
-        };
         let config = Self {
             terminal: legacy.terminal.unwrap_or(defaults.terminal),
             workspace: legacy.workspace.unwrap_or(defaults.workspace),
-            new_project: NewProjectConfig { command, pane },
-            pane: defaults.pane,
-            logging: legacy.logging.unwrap_or(defaults.logging),
-            memory: legacy.memory.unwrap_or(defaults.memory),
+            integrations: defaults.integrations,
+            memory: defaults.memory,
         };
         config.validate().ok()?;
         Some(config)
@@ -112,41 +96,15 @@ impl Config {
         if !(10..=1000).contains(&self.terminal.cols) {
             return Err("terminal.cols must be between 10 and 1000".into());
         }
-        if self.logging.filter.trim().is_empty() {
-            return Err("logging.filter must not be empty".into());
-        }
         if self.workspace.root.as_os_str().is_empty() {
             return Err("workspace.root must not be empty".into());
         }
-        validate_command("new_project.command", &self.new_project.command)?;
-        validate_command("pane.command", &self.pane.command)?;
-        for (index, pane) in [&self.new_project.pane, &self.pane.pane].iter().enumerate() {
-            if let Some(pane) = pane {
-                validate_env(&format!("pane[{index}].env"), &pane.env)?;
-            }
+        if self.integrations.pi.agent_dir.as_os_str().is_empty() {
+            return Err("integrations.pi.agent_dir must not be empty".into());
         }
         self.memory.validate()?;
         Ok(())
     }
-}
-
-fn validate_command(name: &str, command: &[String]) -> Result<(), String> {
-    if let Some(program) = command.first() {
-        if program.is_empty() {
-            return Err(format!("{name} must not start with an empty string"));
-        }
-        if command.iter().any(|arg| arg.contains('\0')) {
-            return Err(format!("{name} contains a NUL byte"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_env(name: &str, env: &BTreeMap<String, String>) -> Result<(), String> {
-    if env.keys().any(|key| key.is_empty() || key.contains('=')) {
-        return Err(format!("{name} contains an invalid variable name"));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -155,26 +113,6 @@ struct LegacyConfig {
     terminal: Option<TerminalConfig>,
     #[serde(default)]
     workspace: Option<WorkspaceConfig>,
-    #[serde(default)]
-    new_project: Option<LegacyNewProject>,
-    #[serde(default)]
-    memory: Option<MemoryConfig>,
-    #[serde(default)]
-    logging: Option<LoggingConfig>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct LegacyNewProject {
-    #[serde(default)]
-    panes: Vec<LegacyPane>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct LegacyPane {
-    #[serde(default)]
-    command: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
 }
 
 fn looks_like_legacy_config(text: &str) -> bool {
@@ -239,56 +177,63 @@ impl Default for WorkspaceConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct LoggingConfig {
-    pub filter: String,
+pub struct IntegrationsConfig {
+    pub pi: PiConfig,
 }
 
-impl Default for LoggingConfig {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PiConfig {
+    /// Directory containing pi's `mcp.json`. mmux only reads it.
+    pub agent_dir: PathBuf,
+}
+
+impl Default for PiConfig {
     fn default() -> Self {
         Self {
-            filter: DEFAULT_LOG_FILTER.to_owned(),
+            agent_dir: PathBuf::from("~/.pi/agent"),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct NewProjectConfig {
-    /// Command for the first pane of a new project. An empty command starts
-    /// `$SHELL`. `{session_id}` is replaced once per pane.
-    pub command: Vec<String>,
-    /// Optional per-pane environment variables for that first pane.
-    pub pane: Option<PaneTemplate>,
+pub struct MemoryConfig {
+    pub enabled: bool,
+    /// Maximum size of one document, in bytes.
+    pub max_doc_bytes: usize,
+    /// Previous versions kept per document; 0 disables history.
+    pub history_versions: usize,
+    /// Allow agents to write through MCP. Reads are always allowed.
+    pub agent_writes: bool,
 }
 
-impl Default for NewProjectConfig {
+impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-            pane: None,
+            enabled: true,
+            max_doc_bytes: 65_536,
+            history_versions: 20,
+            agent_writes: true,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PaneDefaults {
-    /// Command used when splitting a pane. An empty command starts `$SHELL`.
-    pub command: Vec<String>,
-    /// Optional environment variables for split panes.
-    pub pane: Option<PaneTemplate>,
+impl MemoryConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !(1024..=4 * 1024 * 1024).contains(&self.max_doc_bytes) {
+            return Err("memory.max_doc_bytes must be between 1024 and 4194304".into());
+        }
+        if self.history_versions > 100 {
+            return Err("memory.history_versions must be at most 100".into());
+        }
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PaneTemplate {
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-}
-
-/// A pane definition, used by the config template and by persisted layouts.
+/// A pane definition, used by persisted layouts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaneConfig {
@@ -306,66 +251,13 @@ impl PaneConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MemoryConfig {
-    pub enabled: bool,
-    pub dir: Option<PathBuf>,
-    pub max_doc_bytes: usize,
-    pub history_versions: usize,
-    pub agent_writes: AgentWrites,
-    pub pi_agent_dir: PathBuf,
-}
-
-impl Default for MemoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            dir: None,
-            max_doc_bytes: 65_536,
-            history_versions: 20,
-            agent_writes: AgentWrites::Explicit,
-            pi_agent_dir: PathBuf::from("~/.pi/agent"),
-        }
-    }
-}
-
-impl MemoryConfig {
-    fn validate(&self) -> Result<(), String> {
-        if !(1024..=4 * 1024 * 1024).contains(&self.max_doc_bytes) {
-            return Err("memory.max_doc_bytes must be between 1024 and 4194304".into());
-        }
-        if self.history_versions > 100 {
-            return Err("memory.history_versions must be at most 100".into());
-        }
-        if self.pi_agent_dir.as_os_str().is_empty() {
-            return Err("memory.pi_agent_dir must not be empty".into());
-        }
-        if self
-            .dir
-            .as_ref()
-            .is_some_and(|dir| dir.as_os_str().is_empty())
-        {
-            return Err("memory.dir must not be empty when set".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentWrites {
-    Explicit,
-    Deny,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn example_config_matches_defaults() {
-        let parsed = Config::from_toml(DEFAULT_CONFIG_TOML).expect("example config must parse");
+    fn shipped_config_matches_defaults() {
+        let parsed = Config::from_toml(DEFAULT_CONFIG_TOML).expect("mmux.toml must parse");
         assert_eq!(parsed, Config::default());
     }
 
@@ -400,9 +292,9 @@ mod tests {
         "#;
         assert!(Config::from_toml(text).is_err());
         let migrated = Config::from_legacy(text).expect("legacy config migrates");
-        assert_eq!(migrated.new_project.command, vec!["sh", "-c", "echo hi"]);
         assert_eq!(migrated.terminal.appearance, Appearance::Light);
         assert_eq!(migrated.workspace.root, PathBuf::from("/tmp"));
+        assert_eq!(migrated.memory, MemoryConfig::default());
     }
 
     #[test]
@@ -427,10 +319,24 @@ mod tests {
     }
 
     #[test]
-    fn validates_commands_and_env() {
-        let err = Config::from_toml("[new_project]\ncommand = [\"\"]\n").unwrap_err();
-        assert!(format!("{err:#}").contains("empty string"));
-        let err = Config::from_toml("[pane.pane.env]\n\"BAD=1\" = \"x\"\n").unwrap_err();
-        assert!(format!("{err:#}").contains("invalid variable"));
+    fn removed_settings_are_rejected() {
+        for text in [
+            "[new_project]\ncommand = []\n",
+            "[pane]\ncommand = []\n",
+            "[logging]\nfilter = \"mmux=info\"\n",
+            "[memory]\ndir = \"/tmp\"\n",
+            "[memory]\npi_agent_dir = \"/tmp\"\n",
+        ] {
+            assert!(Config::from_toml(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn validates_integration_paths() {
+        let err = Config::from_toml("[integrations.pi]\nagent_dir = \"\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("integrations.pi.agent_dir"),
+            "{err:#}"
+        );
     }
 }

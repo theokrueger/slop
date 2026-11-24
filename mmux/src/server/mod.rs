@@ -2,7 +2,7 @@
 //! per-client terminal redraws. UI state is shared, like a tmux session.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ratatui::layout::Rect;
@@ -10,8 +10,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::integrations::{self, IntegrationStatus};
-use crate::memory::{Author, DocKind, Filters, Memory, NewDoc};
+use crate::integrations;
+use crate::memory::{Author, DocKind, Filters, Memory, NewDoc, Workspace};
 use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, write_message};
 use crate::session::{ProjectId, Session, SessionEvent};
 mod tty;
@@ -68,7 +68,6 @@ pub struct Server {
     control_rx: Option<mpsc::UnboundedReceiver<ControlEvent>>,
     memory: Option<Arc<Memory>>,
     workspace_root: PathBuf,
-    integrations: Vec<IntegrationStatus>,
     integration_warning: Option<String>,
     view_size: (u16, u16),
     memory_count: usize,
@@ -83,9 +82,8 @@ impl Server {
         memory: Option<Arc<Memory>>,
     ) -> Self {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let integrations = integrations::check_all(&config);
-        let integration_warning = integrations
-            .iter()
+        let integration_warning = integrations::check_all(&config)
+            .into_iter()
             .find_map(|status| status.readiness.message());
         let view_size = (config.terminal.rows, config.terminal.cols);
         let memory_count = memory
@@ -99,7 +97,6 @@ impl Server {
             control_rx: Some(control_rx),
             memory,
             workspace_root,
-            integrations,
             integration_warning,
             view_size,
             memory_count,
@@ -123,32 +120,24 @@ impl Server {
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _addr)) => self.accept(stream),
-                        Err(err) => tracing::warn!(error = %err, "could not accept a client"),
-                    }
-                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => self.accept(stream),
+                    Err(err) => tracing::warn!(error = %err, "could not accept a client"),
+                },
                 event = control_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_control(event);
-                        self.drain(&mut control_rx, &mut session_events);
-                        self.render();
                     }
                 }
                 event = session_events.recv() => {
                     if let Some(event) = event {
                         self.handle_session(event);
-                        self.drain(&mut control_rx, &mut session_events);
-                        self.render();
                     }
                 }
-                _ = ticker.tick() => {
-                    self.tick();
-                    self.drain(&mut control_rx, &mut session_events);
-                    self.render();
-                }
+                _ = ticker.tick() => self.tick(),
             }
+            self.drain(&mut control_rx, &mut session_events);
+            self.render();
         }
 
         tracing::info!("shutting down; terminating panes");
@@ -205,11 +194,8 @@ impl Server {
                 };
                 let action = handle_key(&mut client.ui, &self.session, &key);
                 self.apply_action(id, action);
-                // A mode change can remove/add this client from the shared
-                // pane-size calculation.
+                // A mode change can change the shared pane size.
                 self.recompute_size();
-                // All client-local screens and shared state changes need a
-                // repaint; per-client diffs keep the other outputs quiet.
                 self.dirty = true;
             }
             ControlEvent::Paste { id, text } => {
@@ -251,9 +237,7 @@ impl Server {
                     client.tty = Tty::default();
                 }
                 self.recompute_size();
-                // A full-screen panel may not affect the shared pane size, and
-                // a non-smallest pane view may not either; the client's own
-                // terminal still needs a fresh full redraw.
+                // The client terminal changed size even if the shared view did not.
                 self.dirty = true;
             }
             ControlEvent::Gone { id } => {
@@ -274,8 +258,7 @@ impl Server {
     }
 
     fn recompute_size(&mut self) {
-        // Only clients showing panes constrain pane geometry. A client on the
-        // project selector/help/memory screen has its own independent size.
+        // Only pane views constrain the shared geometry.
         let rows = self
             .clients
             .values()
@@ -309,16 +292,16 @@ impl Server {
             Action::CloseClient => self.close_client(client, "detached"),
             Action::Split(direction) => {
                 if self.session.split_focused(direction).is_some() {
-                    self.save();
+                    self.session.save();
                     self.resize();
                     self.dirty = true;
-                } else if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_error("could not split the focused pane");
+                } else {
+                    self.set_error(client, "could not split the focused pane");
                 }
             }
             Action::ClosePane => {
                 if self.session.close_focused_pane() {
-                    self.save();
+                    self.session.save();
                     self.resize();
                     self.dirty = true;
                 }
@@ -332,7 +315,7 @@ impl Server {
             Action::SwitchProject(id) => {
                 if self.session.switch_project(id) {
                     self.refresh_memory_count();
-                    self.save();
+                    self.session.save();
                     self.resize();
                     self.dirty = true;
                 }
@@ -342,15 +325,15 @@ impl Server {
                     self.refresh_memory_count();
                     if let Some(client) = self.clients.get_mut(&client) {
                         client.ui.reset_to_project();
-                        client.ui.set_status(format!("created project {name}"));
                     }
+                    self.set_status(client, format!("created project {name}"));
                     self.dirty = true;
                 }
                 Err(err) => {
                     if let Some(client) = self.clients.get_mut(&client) {
                         client.ui.pop_screen();
-                        client.ui.set_error(err);
                     }
+                    self.set_error(client, err);
                 }
             },
             Action::ArchiveProject(id) => self.archive_project(client, id),
@@ -374,49 +357,47 @@ impl Server {
     }
 
     fn create_project(&mut self, value: &str) -> Result<String, String> {
-        let expanded = shellexpand::tilde(value).into_owned();
-        let mut path = PathBuf::from(expanded);
+        let mut path = crate::fsutil::expand_tilde(Path::new(value));
         if !path.is_absolute() {
             path = self.workspace_root.join(path);
         }
         let path =
             std::fs::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        if !path.is_dir() {
-            return Err(format!("{} is not a directory", path.display()));
-        }
         let project = self
             .session
             .create_project(path, None)
             .map_err(|err| err.to_string())?;
-        self.save();
+        self.session.save();
         self.resize();
         Ok(project.name)
     }
 
     fn archive_project(&mut self, client: ClientId, id: ProjectId) {
-        let Some(record) = self.session.remove_project(id) else {
-            return;
+        let record = match self.session.archive_project(id) {
+            Ok(record) => record,
+            Err(err) => {
+                self.set_error(client, err.to_string());
+                return;
+            }
         };
-        self.session.archive_project(&record);
-        self.save();
+        self.session.save();
         self.resize();
         self.dirty = true;
-        let projects = self.session.projects();
-        let active = projects.iter().position(|project| project.active);
-        let len = projects.len();
+        let live = self.session.projects().len();
         for other in self.clients.values_mut() {
-            if other.ui.mode == Mode::Projects {
-                other.ui.switcher.selected = other.ui.switcher.selected.min(len.saturating_sub(1));
+            if other.ui.mode != Mode::Projects {
+                continue;
             }
+            other.ui.switcher.pending = None;
+            other.ui.switcher.filter_editing = false;
+            let len = if other.ui.switcher.archived {
+                other.ui.switcher.archived_items.len()
+            } else {
+                live
+            };
+            other.ui.switcher.selected = other.ui.switcher.selected.min(len.saturating_sub(1));
         }
-        if let Some(other) = self.clients.get_mut(&client) {
-            let selected = other.ui.switcher.selected.min(len.saturating_sub(1));
-            other.ui.refresh_projects(active, len);
-            other.ui.switcher.selected = selected;
-            other
-                .ui
-                .set_status(format!("archived project {}", record.name));
-        }
+        self.set_status(client, format!("archived project {}", record.name));
         if self.session.active_project().is_none() {
             for other in self.clients.values_mut() {
                 if other.ui.mode == Mode::Normal {
@@ -434,16 +415,7 @@ impl Server {
         };
         match mode {
             Mode::Projects => {
-                let items: Vec<ArchivedProjectItem> = self
-                    .session
-                    .archived_projects()
-                    .into_iter()
-                    .map(|record| ArchivedProjectItem {
-                        id: record.id,
-                        name: record.name,
-                        cwd: PathBuf::from(record.cwd),
-                    })
-                    .collect();
+                let items = self.archived_project_items();
                 if let Some(client) = self.clients.get_mut(&client) {
                     client.ui.switcher.archived_items = items;
                     client.ui.switcher.selected = 0;
@@ -498,9 +470,8 @@ impl Server {
         }
     }
 
-    fn refresh_project_archives(&mut self) {
-        let items: Vec<ArchivedProjectItem> = self
-            .session
+    fn archived_project_items(&self) -> Vec<ArchivedProjectItem> {
+        self.session
             .archived_projects()
             .into_iter()
             .map(|record| ArchivedProjectItem {
@@ -508,7 +479,11 @@ impl Server {
                 name: record.name,
                 cwd: PathBuf::from(record.cwd),
             })
-            .collect();
+            .collect()
+    }
+
+    fn refresh_project_archives(&mut self) {
+        let items = self.archived_project_items();
         for client in self.clients.values_mut() {
             if client.ui.mode == Mode::Projects && client.ui.switcher.archived {
                 client.ui.switcher.archived_items = items.clone();
@@ -525,26 +500,20 @@ impl Server {
         match self.session.restore_archived(id) {
             Ok(project) => {
                 self.refresh_memory_count();
-                self.save();
+                self.session.save();
                 self.resize();
                 self.refresh_project_archives();
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.switcher.archived = false;
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.ui.switcher.archived = false;
                     let projects = self.session.projects();
                     if let Some(index) = projects.iter().position(|item| item.id == project.id) {
-                        client.ui.switcher.selected = index;
+                        c.ui.switcher.selected = index;
                     }
-                    client
-                        .ui
-                        .set_status(format!("restored project {}", project.name));
                 }
+                self.set_status(client, format!("restored project {}", project.name));
                 self.dirty = true;
             }
-            Err(err) => {
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_error(err.to_string());
-                }
-            }
+            Err(err) => self.set_error(client, err.to_string()),
         }
     }
 
@@ -552,39 +521,16 @@ impl Server {
         match self.session.delete_archived(id) {
             Ok(()) => {
                 self.refresh_project_archives();
-                self.load_archives(client);
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_status("deleted archived project");
-                }
+                self.set_status(client, "deleted archived project");
                 self.dirty = true;
             }
-            Err(err) => {
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_error(err.to_string());
-                }
-            }
+            Err(err) => self.set_error(client, err.to_string()),
         }
     }
 
     fn create_memory(&mut self, client: ClientId, title: &str) {
-        let Some(cwd) = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(client, "no active project");
+        let Some((memory, workspace)) = self.memory_context(client, true) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(client, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_for(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
         };
         match memory.add(
             &workspace,
@@ -597,28 +543,17 @@ impl Server {
             &Author::user(),
         ) {
             Ok(doc) => {
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.pop_screen();
-                    client.ui.memory.archived = false;
-                    client.ui.memory.filter.clear();
-                    client.ui.memory.filter_editing = false;
-                    client.ui.memory.selected = 0;
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.ui.pop_screen();
+                    c.ui.memory.archived = false;
+                    c.ui.memory.filter.clear();
+                    c.ui.memory.filter_editing = false;
+                    c.ui.memory.selected = 0;
                 }
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
-                if let Some(client) = self.clients.get_mut(&client)
-                    && let Some(index) = client
-                        .ui
-                        .memory
-                        .docs
-                        .iter()
-                        .position(|candidate| candidate.slug == doc.slug)
-                {
-                    client.ui.memory.selected = index;
-                }
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_status(format!("created memory {}", doc.slug));
-                }
+                self.select_memory(client, &doc.slug);
+                self.set_status(client, format!("created memory {}", doc.slug));
                 self.dirty = true;
             }
             Err(err) => self.set_memory_error(client, err.to_string()),
@@ -626,35 +561,15 @@ impl Server {
     }
 
     fn archive_memory(&mut self, client: ClientId, slug: &str) {
-        let Some(cwd) = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(client, "no active project");
+        let Some((memory, workspace)) = self.memory_context(client, false) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(client, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
         };
         match memory.archive(&workspace, slug) {
             Ok(doc) => {
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
                 self.refresh_memory_count();
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client
-                        .ui
-                        .set_status(format!("archived memory {}", doc.slug));
-                }
+                self.set_status(client, format!("archived memory {}", doc.slug));
                 self.dirty = true;
             }
             Err(err) => self.set_memory_error(client, err.to_string()),
@@ -662,31 +577,13 @@ impl Server {
     }
 
     fn delete_memory(&mut self, client: ClientId, id: &str) {
-        let Some(cwd) = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(client, "no active project");
+        let Some((memory, workspace)) = self.memory_context(client, false) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(client, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
         };
         match memory.purge_archived(&workspace, id) {
             Ok(()) => {
                 self.load_archived_memory(client);
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.set_status("deleted archived memory");
-                }
+                self.set_status(client, "deleted archived memory");
                 self.dirty = true;
             }
             Err(err) => self.set_memory_error(client, err.to_string()),
@@ -694,51 +591,22 @@ impl Server {
     }
 
     fn restore_memory(&mut self, client: ClientId, id: &str) {
-        let Some(cwd) = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(client, "no active project");
+        let Some((memory, workspace)) = self.memory_context(client, false) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(client, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
         };
         match memory.restore_archived(&workspace, id) {
             Ok(doc) => {
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.memory.archived = false;
-                    client.ui.memory.filter.clear();
-                    client.ui.memory.filter_editing = false;
-                    client.ui.memory.selected = 0;
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.ui.memory.archived = false;
+                    c.ui.memory.filter.clear();
+                    c.ui.memory.filter_editing = false;
+                    c.ui.memory.selected = 0;
                 }
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
-                if let Some(client) = self.clients.get_mut(&client)
-                    && let Some(index) = client
-                        .ui
-                        .memory
-                        .docs
-                        .iter()
-                        .position(|candidate| candidate.slug == doc.slug)
-                {
-                    client.ui.memory.selected = index;
-                }
+                self.select_memory(client, &doc.slug);
                 self.refresh_memory_count();
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client
-                        .ui
-                        .set_status(format!("restored memory {}", doc.slug));
-                }
+                self.set_status(client, format!("restored memory {}", doc.slug));
                 self.dirty = true;
             }
             Err(err) => self.set_memory_error(client, err.to_string()),
@@ -753,10 +621,6 @@ impl Server {
         }
         self.recompute_size();
         self.dirty = true;
-    }
-
-    fn save(&self) {
-        self.session.save();
     }
 
     fn content_area(&self) -> Rect {
@@ -792,15 +656,12 @@ impl Server {
             .filter(|(_, client)| client.ui.mode == Mode::Memory)
             .map(|(id, _)| *id)
             .collect();
-        for id in memory_clients {
-            self.reload_memory_for(id);
-            self.load_memory_preview_for(id);
-            self.dirty = true;
+        for id in &memory_clients {
+            self.reload_memory_for(*id);
+            self.load_memory_preview_for(*id);
         }
-        for status in &self.integrations {
-            if let Some(message) = status.readiness.message() {
-                tracing::debug!(integration = status.name, %message, "integration advisory");
-            }
+        if !memory_clients.is_empty() {
+            self.dirty = true;
         }
     }
 
@@ -808,32 +669,8 @@ impl Server {
         if !self.clients.contains_key(&id) {
             return;
         }
-        let active = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone());
-        let Some(cwd) = active else {
-            if let Some(client) = self.clients.get_mut(&id) {
-                client
-                    .ui
-                    .set_memory_docs(Vec::new(), Some("no active project".into()));
-            }
+        let Some((memory, workspace)) = self.memory_context(id, false) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            if let Some(client) = self.clients.get_mut(&id) {
-                client
-                    .ui
-                    .set_memory_docs(Vec::new(), Some("project memory is disabled".into()));
-            }
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(id, err.to_string());
-                return;
-            }
         };
         match memory.summaries(&workspace, &Filters::default()) {
             Ok(docs) => {
@@ -844,6 +681,58 @@ impl Server {
                 }
             }
             Err(err) => self.set_memory_error(id, err.to_string()),
+        }
+    }
+
+    fn memory_context(&mut self, id: ClientId, create: bool) -> Option<(Arc<Memory>, Workspace)> {
+        let Some(cwd) = self
+            .session
+            .active_project()
+            .map(|project| project.cwd.clone())
+        else {
+            self.set_memory_error(id, "no active project");
+            return None;
+        };
+        let Some(memory) = self.memory.clone() else {
+            self.set_memory_error(id, "project memory is disabled");
+            return None;
+        };
+        let resolved = if create {
+            memory.workspace_for(&cwd)
+        } else {
+            memory.workspace_view(&cwd)
+        };
+        match resolved {
+            Ok(workspace) => Some((memory, workspace)),
+            Err(err) => {
+                self.set_memory_error(id, err.to_string());
+                None
+            }
+        }
+    }
+
+    fn select_memory(&mut self, id: ClientId, slug: &str) {
+        if let Some(client) = self.clients.get_mut(&id)
+            && let Some(index) = client
+                .ui
+                .memory
+                .docs
+                .iter()
+                .position(|doc| doc.slug == slug)
+        {
+            client.ui.memory.selected = index;
+        }
+    }
+
+    fn set_error(&mut self, id: ClientId, message: impl Into<String>) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.ui.set_error(message);
+        }
+    }
+
+    fn set_status(&mut self, id: ClientId, message: impl Into<String>) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.ui.set_status(message);
         }
     }
 
@@ -864,24 +753,8 @@ impl Server {
     }
 
     fn load_memory_doc_for(&mut self, id: ClientId, slug: &str) {
-        let Some(cwd) = self
-            .session
-            .active_project()
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(id, "no active project");
+        let Some((memory, workspace)) = self.memory_context(id, false) else {
             return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(id, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(id, err.to_string());
-                return;
-            }
         };
         match memory.read(&workspace, slug) {
             Ok(doc) => {
@@ -946,10 +819,11 @@ impl Server {
         for id in failed {
             self.clients.remove(&id);
         }
+        self.dirty = false;
+        // Removing a client can change the shared size; leave `dirty` set then.
         if !self.clients.is_empty() {
             self.recompute_size();
         }
-        self.dirty = false;
     }
 }
 

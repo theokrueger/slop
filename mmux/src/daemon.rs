@@ -15,7 +15,8 @@ use anyhow::{Context, bail};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, PaneConfig};
+use crate::config::Config;
+use crate::fsutil::expand_tilde;
 use crate::integrations;
 use crate::memory::Memory;
 use crate::persistence;
@@ -36,8 +37,7 @@ pub fn default_socket_path() -> PathBuf {
 
 /// Resolves a user-supplied path, expanding `~` and making it absolute.
 pub fn expand_path(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    let expanded = PathBuf::from(shellexpand::tilde(&text).into_owned());
+    let expanded = expand_tilde(path);
     if expanded.is_absolute() {
         expanded
     } else {
@@ -55,6 +55,7 @@ pub fn resolve_state_dir(cli: Option<PathBuf>) -> Option<PathBuf> {
 
 pub fn resolve_socket(cli: Option<PathBuf>) -> PathBuf {
     cli.or_else(|| std::env::var_os("MMUX_SOCKET").map(PathBuf::from))
+        .map(|path| expand_path(&path))
         .unwrap_or_else(default_socket_path)
 }
 
@@ -80,27 +81,7 @@ pub async fn run(
         identity_env.insert("MMUX_STATE_DIR".into(), dir.to_string_lossy().into_owned());
     }
 
-    let new_project = PaneConfig {
-        command: config.new_project.command.clone(),
-        env: config
-            .new_project
-            .pane
-            .as_ref()
-            .map(|pane| pane.env.clone())
-            .unwrap_or_default(),
-    };
-    let new_pane = PaneConfig {
-        command: config.pane.command.clone(),
-        env: config
-            .pane
-            .pane
-            .as_ref()
-            .map(|pane| pane.env.clone())
-            .unwrap_or_default(),
-    };
     let session_config = SessionConfig {
-        new_project,
-        new_pane,
         default_size: (config.terminal.rows, config.terminal.cols),
         appearance: config.terminal.appearance,
         identity_env,
@@ -152,9 +133,8 @@ fn remove_socket_if_owned(socket: &Path, identity: u64) {
     }
 }
 
-/// A protocol-level readiness probe. A bare `connect` is not enough: a daemon
-/// that is shutting down can still leave its listen backlog accepting
-/// connections for a moment, only to reset them.
+/// Protocol-level readiness probe. A bare connect can succeed against a daemon
+/// that is already shutting down, so require a Pong.
 pub async fn probe(socket: &Path) -> bool {
     let Some(stream) =
         tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(socket))
@@ -186,9 +166,8 @@ async fn bind_socket(socket: &Path) -> anyhow::Result<UnixListener> {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     if socket.exists() {
-        // A live daemon answers the readiness probe. A daemon that is still
-        // shutting down may accept TCP-like connections but never answer, so
-        // give it a short grace period instead of unlinking a live socket.
+        // A shutting-down daemon may still accept connections, so probe before
+        // unlinking the socket.
         for _ in 0..10 {
             if probe(socket).await {
                 bail!(

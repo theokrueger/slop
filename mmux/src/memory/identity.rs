@@ -6,7 +6,7 @@ use super::ops::Author;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// The browser UI acts as the signed-in user.
+    /// The TUI acts as the signed-in user.
     Ui,
     /// `mmux mem` in a shell.
     Cli,

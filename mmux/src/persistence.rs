@@ -1,14 +1,10 @@
-//! Durable state for the single mmux session.
-//!
-//! The session is a list of projects, each with a layout tree and pane
-//! definitions, plus the active project. Running processes cannot be
-//! serialized: restoring a project starts fresh panes from these definitions.
-//! Pane definitions may carry resolved `--session-id` values, so programs that
-//! accept a stable session ID can resume after a restart.
+//! Durable state for the single mmux session: projects, layout trees, pane
+//! definitions, and the active project. Processes are not serialized, so a
+//! restore starts fresh panes from these definitions; resolved `--session-id`
+//! values let programs that support them resume.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::PaneConfig;
+use crate::fsutil::write_atomic;
 
 const VERSION: u32 = 1;
 const SESSION_FILE: &str = "session.json";
@@ -119,13 +116,9 @@ pub struct SessionRecord {
     pub projects: Vec<ProjectRecord>,
 }
 
-// ---------------------------------------------------------------------------
-// Migration from the previous web multiplexer
-//
-// The old state is `projects/index.json` plus one `project.json` per project
-// with four fixed slots. It is read once, converted to layout trees, and
-// written as `session.json`; the old directory is left untouched.
-// ---------------------------------------------------------------------------
+// Migration from the previous web multiplexer: read `projects/index.json` and
+// each project's four fixed slots once, then write `session.json` and leave the
+// old directory alone.
 
 #[derive(Debug, Deserialize)]
 struct LegacyIndex {
@@ -254,7 +247,6 @@ fn legacy_column(top: Option<PaneConfig>, bottom: Option<PaneConfig>) -> Option<
 }
 
 pub fn save(state_dir: &Path, record: &SessionRecord) -> Result<()> {
-    create_private_dir(state_dir)?;
     let file = SessionFile {
         version: VERSION,
         active: record.active,
@@ -264,11 +256,9 @@ pub fn save(state_dir: &Path, record: &SessionRecord) -> Result<()> {
     write_atomic(&session_path(state_dir), &bytes)
 }
 
-/// Copies a closed project's record aside. The live session is not changed by
-/// this; callers remove the project from the session separately.
+/// Copies a project record aside. The caller removes it from the session.
 pub fn archive(state_dir: &Path, project: &ProjectRecord) -> Result<()> {
     let dir = archive_dir(state_dir, project.id);
-    create_private_dir(&dir)?;
     let bytes = serde_json::to_vec_pretty(project).context("serializing archived project")?;
     write_atomic(&dir.join("project.json"), &bytes)
 }
@@ -341,43 +331,6 @@ fn validate_layout(layout: &LayoutConfig) -> Result<()> {
             validate_layout(second)
         }
     }
-}
-
-fn create_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("path has no parent directory")?;
-    create_private_dir(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .with_context(|| format!("opening {}", temporary.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", temporary.display()))?;
-    fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

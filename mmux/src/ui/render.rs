@@ -7,6 +7,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Widget, Wrap};
 
+use crate::memory::DocKind;
 use crate::session::{Project, Session};
 use crate::theme::ACCENT;
 use crate::ui::{Mode, Rendered, UiState, help};
@@ -36,11 +37,8 @@ pub fn render(
         (area, None)
     };
 
-    // Panels fill the screen above the persistent status bar.
-    if matches!(
-        ui.mode,
-        Mode::Projects | Mode::Memory | Mode::Help | Mode::Prompt
-    ) {
+    // Panels replace the panes.
+    if ui.mode.is_fullscreen() {
         cursor = match ui.mode {
             Mode::Projects => {
                 render_projects(ui, session, content, &mut buffer);
@@ -67,7 +65,7 @@ pub fn render(
         if project.layout.is_some() {
             render_project(project, content, &mut buffer, &mut cursor, ui.mode);
         } else {
-            render_message(&mut buffer, content, "No panes.  C-v 2 to open one.");
+            render_message(&mut buffer, content, "No panes. C-v 2 to open one.");
         }
     }
 
@@ -100,9 +98,8 @@ fn render_project(
     draw_pane_borders(&rects, project.focus, area, buffer);
 }
 
-/// Borders live only in the one-cell gaps between panes. Screen edges are left
-/// bare. Inactive borders are painted first, then the focused pane's border,
-/// so a shared edge next to the selected pane is highlighted.
+/// Borders occupy only the gaps between panes, never the screen edge. The
+/// focused pane's border wins on shared edges.
 fn draw_pane_borders(
     rects: &[(crate::session::PaneId, Rect)],
     focus: Option<crate::session::PaneId>,
@@ -110,6 +107,8 @@ fn draw_pane_borders(
     buffer: &mut Buffer,
 ) {
     let content: Vec<Rect> = rects.iter().map(|(_, rect)| *rect).collect();
+    let area_right = area.x.saturating_add(area.width);
+    let area_bottom = area.y.saturating_add(area.height);
     let mut borders: HashMap<(u16, u16), Color> = HashMap::new();
     let inside_content = |x: u16, y: u16| {
         content.iter().any(|rect| {
@@ -120,10 +119,7 @@ fn draw_pane_borders(
         })
     };
     let mut add = |x: u16, y: u16, color: Color| {
-        if x < area.x.saturating_add(area.width)
-            && y < area.y.saturating_add(area.height)
-            && !inside_content(x, y)
-        {
+        if x < area_right && y < area_bottom && !inside_content(x, y) {
             let entry = borders.entry((x, y)).or_insert(color);
             if color == ACCENT {
                 *entry = ACCENT;
@@ -144,7 +140,7 @@ fn draw_pane_borders(
                 add(x, rect.y - 1, color);
             }
         }
-        if bottom < area.y.saturating_add(area.height) {
+        if bottom < area_bottom {
             for x in rect.x..right {
                 add(x, bottom, color);
             }
@@ -154,10 +150,25 @@ fn draw_pane_borders(
                 add(rect.x - 1, y, color);
             }
         }
-        if right < area.x.saturating_add(area.width) {
+        if right < area_right {
             for y in rect.y..bottom {
                 add(right, y, color);
             }
+        }
+        // Outer corners are not covered by the edge loops; claim them when
+        // both adjacent gaps exist so separator crossings and the focused
+        // pane's corners get the right color.
+        if rect.x > area.x && rect.y > area.y {
+            add(rect.x - 1, rect.y - 1, color);
+        }
+        if right < area_right && rect.y > area.y {
+            add(right, rect.y - 1, color);
+        }
+        if rect.x > area.x && bottom < area_bottom {
+            add(rect.x - 1, bottom, color);
+        }
+        if right < area_right && bottom < area_bottom {
+            add(right, bottom, color);
         }
     }
 
@@ -313,7 +324,6 @@ fn render_status(
     let left = truncate(&left, area.width as usize);
     buffer.set_stringn(area.x, area.y, &left, area.width as usize, style);
 
-    // The project name is the highlighted badge now, not `mmux`.
     let badge = Style::default().fg(ACCENT).bg(STATUS_FG);
     let project_offset = 6u16;
     if project_offset < area.width {
@@ -322,7 +332,6 @@ fn render_status(
         buffer.set_stringn(area.x + project_offset, area.y, project, badge_width, badge);
     }
 
-    // Status and mode are right-aligned as one trailing group.
     let mode = if ui.prefix {
         "[PREFIX]"
     } else {
@@ -422,7 +431,7 @@ fn pending_footer(pending: &crate::ui::Pending) -> String {
         PendingAction::RestoreProject(_) | PendingAction::RestoreMemory(_) => "restore",
         PendingAction::DeleteProject(_) | PendingAction::DeleteMemory(_) => "delete permanently",
     };
-    format!("{verb} \"{}\"? (y/n)  ·  C-g cancel", pending.label)
+    format!("{verb} \"{}\"? (y/n) | C-g cancel", pending.label)
 }
 
 fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
@@ -566,7 +575,7 @@ fn render_memory(
     } else if ui.memory.filter_editing {
         "filter: type | Enter apply | C-g cancel".to_owned()
     } else if let Some(error) = &ui.memory.error {
-        format!("{error}  ·  C-g close")
+        format!("{error} | C-g close")
     } else if let Some(warning) = integration_warning.or(ui.memory.warning.as_deref()) {
         warning.to_owned()
     } else if ui.memory.archived {
@@ -581,63 +590,37 @@ fn render_memory_list(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    if ui.memory.archived {
-        let docs = ui.visible_archived_docs();
-        if docs.is_empty() {
-            Paragraph::new("none!")
-                .style(Style::default().fg(Color::Gray))
-                .render(area, buffer);
-            return;
-        }
-        let items: Vec<ListItem> = docs
+    let rows: Vec<String> = if ui.memory.archived {
+        ui.visible_archived_docs()
             .iter()
-            .map(|doc| {
-                ListItem::new(format!(
-                    " {} [{}] {}",
-                    doc.archived_at.get(0..10).unwrap_or(&doc.archived_at),
-                    doc.kind,
-                    doc.title
-                ))
-            })
-            .collect();
-        let mut state = ListState::default().with_selected(Some(ui.memory.selected));
-        StatefulWidget::render(
-            List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
-            area,
-            buffer,
-            &mut state,
-        );
+            .map(|doc| doc_row(&doc.archived_at, doc.kind, &doc.title))
+            .collect()
     } else {
-        let docs = ui.visible_docs();
-        if docs.is_empty() {
-            Paragraph::new("none!")
-                .style(Style::default().fg(Color::Gray))
-                .render(area, buffer);
-            return;
-        }
-        let items: Vec<ListItem> = docs
+        ui.visible_docs()
             .iter()
-            .map(|doc| {
-                ListItem::new(format!(
-                    " {} [{}] {}",
-                    doc.updated.get(0..10).unwrap_or(&doc.updated),
-                    doc.kind,
-                    doc.title
-                ))
-            })
-            .collect();
-        let mut state = ListState::default().with_selected(Some(ui.memory.selected));
-        StatefulWidget::render(
-            List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
-            area,
-            buffer,
-            &mut state,
-        );
+            .map(|doc| doc_row(&doc.updated, doc.kind, &doc.title))
+            .collect()
+    };
+    if rows.is_empty() {
+        Paragraph::new("none!")
+            .style(Style::default().fg(Color::Gray))
+            .render(area, buffer);
+        return;
     }
+    let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
+    let mut state = ListState::default().with_selected(Some(ui.memory.selected));
+    StatefulWidget::render(
+        List::new(items)
+            .highlight_symbol("› ")
+            .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
+        area,
+        buffer,
+        &mut state,
+    );
+}
+
+fn doc_row(date: &str, kind: DocKind, title: &str) -> String {
+    format!(" {} [{}] {}", date.get(0..10).unwrap_or(date), kind, title)
 }
 
 fn render_memory_preview(ui: &UiState, area: Rect, buffer: &mut Buffer) {
@@ -716,7 +699,7 @@ fn render_prompt(ui: &UiState, area: Rect, buffer: &mut Buffer) -> Option<(u16, 
         Style::default().fg(Color::Gray),
     );
     let x = (input.x + 2 + (cursor - start) as u16).min(input.x + input.width.saturating_sub(1));
-    render_footer(buffer, chunks[3], "enter create  ·  esc cancel", false);
+    render_footer(buffer, chunks[3], "enter create | esc cancel", false);
     Some((x, input.y))
 }
 
@@ -732,22 +715,12 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PaneConfig;
     use crate::session::{Session, SessionConfig};
-    use std::collections::BTreeMap;
 
     fn session() -> (tempfile::TempDir, Session) {
         let dir = tempfile::TempDir::new().unwrap();
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
-        let config = SessionConfig::new(
-            PaneConfig {
-                command: vec!["sleep".into(), "30".into()],
-                env: BTreeMap::new(),
-            },
-            PaneConfig::shell(),
-            (24, 80),
-            None,
-        );
+        let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
             .create_project(dir.path().to_path_buf(), Some("api".into()))
@@ -803,7 +776,7 @@ mod tests {
         // The selected menu row uses the accent background.
         assert_eq!(rendered.buffer[(0, 1)].bg, ACCENT);
         // The pane empty state is not underneath the panel.
-        assert!(!text.contains("No project"), "{text}");
+        assert!(!text.contains("No panes"), "{text}");
         drop(dir);
     }
 
@@ -854,9 +827,36 @@ mod tests {
         // border between the two inactive right panes stays muted.
         assert_eq!(buffer[(10, 11)].fg, ACCENT);
         assert_eq!(buffer[(60, 11)].fg, INACTIVE_BORDER);
+        // The separator crossing is a real junction, not a hole.
+        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_ne!(buffer[(39, 11)].symbol(), " ");
         // The screen edge is not a border.
         assert_ne!(buffer[(0, 0)].fg, ACCENT);
         assert_ne!(buffer[(0, 0)].fg, INACTIVE_BORDER);
+
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn focused_lower_pane_colors_its_upper_corner() {
+        use crate::session::layout::Direction;
+
+        let (dir, mut session) = session();
+        session.split_focused(Direction::Right).unwrap();
+        session.focus_direction(Direction::Left, Rect::new(0, 0, 80, 23));
+        session.split_focused(Direction::Down).unwrap();
+
+        let ui = UiState::new(dir.path().to_path_buf());
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let buffer = &rendered.buffer;
+
+        // The focused bottom-left pane's top-right corner sits at the crossing
+        // with the divider; it must not be left blank or muted.
+        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_ne!(buffer[(39, 11)].symbol(), " ");
+        assert_eq!(buffer[(38, 11)].fg, ACCENT);
+        assert_eq!(buffer[(39, 10)].fg, INACTIVE_BORDER);
 
         session.shutdown();
         drop(dir);
@@ -881,7 +881,7 @@ mod tests {
         assert!(text.contains("new memory"), "{text}");
         assert!(text.contains("archived list"), "{text}");
         assert!(text.contains("[help]"), "{text}");
-        assert!(!text.contains("No project"), "{text}");
+        assert!(!text.contains("No panes"), "{text}");
         drop(dir);
     }
 
@@ -905,24 +905,13 @@ mod tests {
     fn renders_pane_output() {
         let dir = tempfile::TempDir::new().unwrap();
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
-        let config = SessionConfig::new(
-            PaneConfig {
-                command: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "printf 'PANE_MARKER\\n'; exec sh".into(),
-                ],
-                env: BTreeMap::new(),
-            },
-            PaneConfig::shell(),
-            (24, 80),
-            None,
-        );
+        let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
             .create_project(dir.path().to_path_buf(), Some("api".into()))
             .unwrap();
         let pane = session.active_pane().unwrap();
+        pane.write_input(b"printf 'PANE_MARKER\\n'\n").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline && !pane.contents().contains("PANE_MARKER") {
             std::thread::sleep(std::time::Duration::from_millis(25));

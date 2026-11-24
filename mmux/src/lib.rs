@@ -9,6 +9,7 @@
 pub mod client;
 pub mod config;
 pub mod daemon;
+mod fsutil;
 pub mod integrations;
 pub mod memory;
 pub mod persistence;

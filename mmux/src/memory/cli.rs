@@ -62,9 +62,6 @@ pub enum MemAction {
     Status {
         #[arg(long)]
         json: bool,
-        /// Re-run the probe (it is read-only).
-        #[arg(long)]
-        refresh: bool,
     },
 }
 
@@ -137,30 +134,32 @@ pub struct SearchArgs {
 }
 
 pub fn run(config: &Config, args: MemArgs, state_dir: Option<&Path>) -> Result<()> {
-    let memory = memory(config, state_dir)?;
-    let cwd = match args.workspace {
-        Some(path) => path,
-        None => std::env::current_dir().context("could not determine the current directory")?,
-    };
+    let vault = open_memory(config, state_dir)?;
+    let MemArgs { workspace, action } = args;
 
-    // Status is about the pi integration, not a workspace, and must never
-    // create one as a side effect.
-    match args.action {
-        MemAction::Status { json, .. } => {
-            let verdict = crate::integrations::pi::check(&config.memory);
-            print_status(&verdict, json)
+    // Status is about the pi integration, not a workspace, so it must not
+    // require one.
+    match action {
+        MemAction::Status { json } => print_status(&crate::integrations::pi::check(config), json),
+        action => {
+            let cwd = match workspace {
+                Some(path) => path,
+                None => {
+                    std::env::current_dir().context("could not determine the current directory")?
+                }
+            };
+            run_action(&vault, &cwd, action)
         }
-        action => run_action(&memory, &cwd, action),
     }
 }
 
 pub fn run_mcp(config: &Config, state_dir: Option<&Path>) -> Result<()> {
-    let memory = memory(config, state_dir)?;
+    let memory = open_memory(config, state_dir)?;
     let cwd = std::env::current_dir().context("could not determine the current directory")?;
     mcp::Server::new(memory, config.memory.agent_writes, cwd).serve()
 }
 
-fn memory(config: &Config, state_dir: Option<&Path>) -> Result<Memory> {
+fn open_memory(config: &Config, state_dir: Option<&Path>) -> Result<Memory> {
     Memory::from_config(&config.memory, state_dir)
         .context("project memory is disabled (set [memory] enabled = true)")
 }
@@ -196,7 +195,7 @@ fn run_action(memory: &Memory, cwd: &Path, action: MemAction) -> Result<()> {
                     kind: args.kind,
                     tags: (!args.tags.is_empty()).then_some(args.tags),
                     body,
-                    expected_hash: None,
+                    ..Default::default()
                 },
             )?;
             println!("{}", doc.slug);
@@ -245,17 +244,15 @@ fn run_action(memory: &Memory, cwd: &Path, action: MemAction) -> Result<()> {
             let workspace = memory
                 .existing_workspace_for(cwd)
                 .with_context(|| format!("no memory documents for {}", cwd.display()))?;
+            let doc = memory.read(&workspace, &slug)?;
             if json {
-                let doc = memory.read(&workspace, &slug)?;
                 println!("{}", serde_json::to_string_pretty(&doc)?);
             } else if raw {
-                let doc = memory.read(&workspace, &slug)?;
                 print!("{}", doc.render());
             } else {
-                let doc = memory.read(&workspace, &slug)?;
                 println!("# {} [{}] ({})", doc.title, doc.kind, doc.slug);
                 println!(
-                    "updated {} · author {} · {} tags",
+                    "updated {} | author {} | {} tags",
                     doc.updated,
                     doc.author,
                     doc.tags.len()

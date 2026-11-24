@@ -234,23 +234,20 @@ async fn wait_for_start(client: &mut TestClient) {
     );
 }
 
+async fn mark_started(client: &mut TestClient) {
+    client.chars("printf 'STARTED_MARKER\\n'").await;
+    client.key(KeyCodeMsg::Enter).await;
+    wait_for_start(client).await;
+}
+
 fn write_config(root: &Path) {
     let config = format!(
         r#"
 [workspace]
 root = "{}"
 
-[new_project]
-command = ["sh", "-c", "printf 'STARTED_MARKER\\n'; exec sh"]
-
-[pane]
-command = []
-
 [memory]
 enabled = false
-
-[logging]
-filter = "mmux=warn"
 "#,
         root.display()
     );
@@ -338,7 +335,7 @@ async fn end_to_end_session_lifecycle() {
     );
 
     create_project(&mut client, &project_dir).await;
-    wait_for_start(&mut client).await;
+    mark_started(&mut client).await;
 
     // A resize redraws at the new dimensions. Consume frames until the
     // resize redraw arrives; old content may still satisfy text checks.
@@ -463,6 +460,6 @@ async fn end_to_end_session_lifecycle() {
         restored.screen.text()
     );
     restored.key(KeyCodeMsg::Enter).await;
-    wait_for_start(&mut restored).await;
+    mark_started(&mut restored).await;
     daemon.terminate();
 }

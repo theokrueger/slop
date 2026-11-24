@@ -8,7 +8,6 @@ mod render;
 use std::path::PathBuf;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 
 use uuid::Uuid;
 
@@ -255,10 +254,7 @@ impl UiState {
     }
 
     pub fn start_projects(&mut self, active_index: Option<usize>, count: usize) {
-        self.switcher = ProjectSwitcher {
-            selected: active_index.unwrap_or(0).min(count.saturating_sub(1)),
-            ..Default::default()
-        };
+        self.switcher = project_switcher(active_index, count);
         self.start_screen(Mode::Projects);
     }
 
@@ -266,20 +262,8 @@ impl UiState {
         if self.mode == Mode::Projects {
             return;
         }
-        self.switcher = ProjectSwitcher {
-            selected: active_index.unwrap_or(0).min(count.saturating_sub(1)),
-            ..Default::default()
-        };
+        self.switcher = project_switcher(active_index, count);
         self.push_screen(Mode::Projects);
-    }
-
-    pub fn refresh_projects(&mut self, active_index: Option<usize>, count: usize) {
-        if self.mode != Mode::Projects {
-            return;
-        }
-        self.switcher.selected = active_index.unwrap_or(0).min(count.saturating_sub(1));
-        self.switcher.filter_editing = false;
-        self.switcher.pending = None;
     }
 
     pub fn open_memory(&mut self) {
@@ -365,6 +349,13 @@ impl UiState {
     }
 }
 
+fn project_switcher(active_index: Option<usize>, count: usize) -> ProjectSwitcher {
+    ProjectSwitcher {
+        selected: active_index.unwrap_or(0).min(count.saturating_sub(1)),
+        ..Default::default()
+    }
+}
+
 fn filter_matches(needle: &str, values: &[&str]) -> bool {
     let needle = needle.trim().to_lowercase();
     needle.is_empty()
@@ -404,15 +395,7 @@ pub struct Rendered {
 }
 
 /// Renders the whole UI into a fresh buffer.
-pub fn render(
-    session: &crate::session::Session,
-    ui: &UiState,
-    area: Rect,
-    clients: usize,
-    integration_warning: Option<&str>,
-) -> Rendered {
-    render::render(session, ui, area, clients, integration_warning)
-}
+pub use render::render;
 
 #[cfg(test)]
 mod tests {

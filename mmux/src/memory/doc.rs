@@ -19,7 +19,6 @@ pub fn now() -> String {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
-const FENCE_BYTES: usize = 3;
 
 /// What kind of meta-document this is. Kinds are a fixed allowlist so the UI
 /// and search can group without maintaining a taxonomy.
@@ -156,14 +155,14 @@ impl Doc {
             .find(FENCE)
             .filter(|&index| text[..index].trim().is_empty())
             .context("missing `+++` frontmatter")?;
-        let after_open = start + FENCE_BYTES;
+        let after_open = start + FENCE.len();
         let rest = &text[after_open..];
         let end = rest.find(FENCE).context("unterminated `+++` frontmatter")?;
         let frontmatter = &rest[..end];
         // `render` trims the body and adds one trailing newline; parse applies
         // the same normalization so a document survives a round-trip byte for
         // byte and `store` can report what is actually on disk.
-        let body = rest[end + FENCE_BYTES..]
+        let body = rest[end + FENCE.len()..]
             .trim_start_matches(['\r', '\n'])
             .trim_end()
             .to_owned();
@@ -269,7 +268,7 @@ impl Doc {
         format!("{}\n{frontmatter}{}\n\n{body}\n", FENCE, FENCE)
     }
 
-    /// Content hash used for optimistic concurrency (`If-Match`).
+    /// Content hash used for optimistic concurrency.
     pub fn hash(&self) -> String {
         content_hash(self.render().as_bytes())
     }
@@ -361,15 +360,6 @@ pub fn slugify(title: &str) -> String {
 
 /// FNV-1a. Used for short, stable identifiers and conflict detection; never
 /// for anything that needs cryptographic strength.
-pub fn content_hash(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
 pub fn fnv64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -377,6 +367,10 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv64(bytes))
 }
 
 #[cfg(test)]

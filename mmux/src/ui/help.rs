@@ -1,11 +1,11 @@
-//! The `C-v C-h` help screen. The text is intentionally verbatim.
+//! Help screen text.
 
 pub const TEXT: &str = r#"C-v is the prefix for all mmux commands
     h/C-h        display help
     C-d          detach this client
     <arrows>     select pane
-    C-{0,2,3}    {delete,split down,split right} current pane
-    m/C-m        open memory editor
+    C-{0,2,3}    {close,split down,split right} current pane
+    m/C-m        open memory panel
     t/C-t        open project switcher
     C-v          send C-v to pane
 

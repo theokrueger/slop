@@ -10,9 +10,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::doc::{DocKind, is_valid_slug};
+use super::doc::DocKind;
 use super::{Memory, MemoryError, Workspace};
-use crate::config::AgentWrites;
 
 /// Versions pi accepts; echoing one of them keeps the handshake valid.
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
@@ -23,12 +22,12 @@ const MAX_SEARCH_TEXT: usize = 20_000;
 
 pub struct Server {
     memory: Memory,
-    agent_writes: AgentWrites,
+    agent_writes: bool,
     cwd: PathBuf,
 }
 
 impl Server {
-    pub fn new(memory: Memory, agent_writes: AgentWrites, cwd: PathBuf) -> Self {
+    pub fn new(memory: Memory, agent_writes: bool, cwd: PathBuf) -> Self {
         Self {
             memory,
             agent_writes,
@@ -74,9 +73,8 @@ impl Server {
                 "invalid request: missing method".into(),
             ));
         };
-
-        id.as_ref()?;
-        let id = id.unwrap_or(Value::Null);
+        // A method without an id is a notification: no reply.
+        let id = id?;
         let params = request.get("params").cloned().unwrap_or(Value::Null);
 
         let result = match method {
@@ -191,7 +189,11 @@ impl Server {
                 ));
             }
             if text.len() > MAX_SEARCH_TEXT {
-                text.truncate(MAX_SEARCH_TEXT);
+                let mut end = MAX_SEARCH_TEXT;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
                 text.push_str("\n… truncated; narrow the query with kind/tag/since");
             }
             text.push_str("\nRead one with memory_read(slug).");
@@ -210,9 +212,9 @@ impl Server {
     }
 
     fn tool_write(&self, args: &Value) -> Result<(String, Value), MemoryError> {
-        if self.agent_writes == AgentWrites::Deny {
+        if !self.agent_writes {
             return Err(MemoryError::Invalid(
-                "agent writes are disabled (memory.agent_writes = deny)".into(),
+                "agent writes are disabled (memory.agent_writes = false)".into(),
             ));
         }
         let workspace = self.workspace(true)?;
@@ -242,7 +244,33 @@ impl Server {
                 let body = required_string(args, "body")?;
                 self.memory.append(&workspace, &slug, &body, None)?
             }
-            "replace" => {
+            "edit" => {
+                let slug = required_string(args, "slug")?;
+                self.memory.update(
+                    &workspace,
+                    &slug,
+                    super::Update {
+                        title: string_arg(args, "title"),
+                        kind: optional_kind(args)?,
+                        tags: args
+                            .get("tags")
+                            .is_some()
+                            .then(|| string_list(args, "tags")),
+                        body: string_arg(args, "body"),
+                        paths: args
+                            .get("paths")
+                            .is_some()
+                            .then(|| string_list(args, "paths")),
+                        supersedes: args
+                            .get("supersedes")
+                            .is_some()
+                            .then(|| string_list(args, "supersedes")),
+                        expected_hash: string_arg(args, "if_hash"),
+                    },
+                )?
+            }
+            // `replace` is the former name of `overwrite`.
+            "overwrite" | "replace" => {
                 let slug = required_string(args, "slug")?;
                 let body = required_string(args, "body")?;
                 self.memory.update(
@@ -251,19 +279,26 @@ impl Server {
                     super::Update {
                         title: string_arg(args, "title"),
                         kind: optional_kind(args)?,
-                        tags: if args.get("tags").is_some() {
-                            Some(string_list(args, "tags"))
-                        } else {
-                            None
-                        },
+                        tags: args
+                            .get("tags")
+                            .is_some()
+                            .then(|| string_list(args, "tags")),
                         body: Some(body),
+                        paths: args
+                            .get("paths")
+                            .is_some()
+                            .then(|| string_list(args, "paths")),
+                        supersedes: args
+                            .get("supersedes")
+                            .is_some()
+                            .then(|| string_list(args, "supersedes")),
                         expected_hash: string_arg(args, "if_hash"),
                     },
                 )?
             }
             other => {
                 return Err(MemoryError::Invalid(format!(
-                    "unknown mode `{other}` (expected create, append, or replace)"
+                    "unknown mode `{other}` (expected create, append, edit, or overwrite)"
                 )));
             }
         };
@@ -318,15 +353,15 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["create","append","replace"], "description": "Default create." },
-                    "slug": { "type": "string", "description": "Required for append and replace." },
+                    "mode": { "type": "string", "enum": ["create","append","edit","overwrite"], "description": "create (default), append to the body, edit selected fields, or overwrite the body." },
+                    "slug": { "type": "string", "description": "Required for append, edit, and overwrite." },
                     "title": { "type": "string" },
                     "kind": { "type": "string", "enum": ["note","decision","plan","runbook","retro","reference"] },
-                    "body": { "type": "string", "description": "Markdown body." },
+                    "body": { "type": "string", "description": "Markdown body. Required for append and overwrite; optional for edit." },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository paths this document refers to; used for staleness checks." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository paths this document refers to." },
                     "supersedes": { "type": "array", "items": { "type": "string" }, "description": "Slugs this document replaces." },
-                    "if_hash": { "type": "string", "description": "Optimistic concurrency for replace." }
+                    "if_hash": { "type": "string", "description": "Optimistic concurrency for edit and overwrite." }
                 }
             }
         }
@@ -410,26 +445,13 @@ fn optional_kind(args: &Value) -> Result<Option<DocKind>, MemoryError> {
     }
 }
 
-/// Validates a requested slug before any file access (defense in depth: the
-/// vault validates too).
-pub fn validate_slug(slug: &str) -> Result<(), MemoryError> {
-    if is_valid_slug(slug) {
-        Ok(())
-    } else {
-        Err(MemoryError::Invalid(format!("invalid slug `{slug}`")))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::doc::is_valid_slug;
 
     fn server(dir: &std::path::Path) -> Server {
-        Server::new(
-            Memory::new(dir.join("memory")),
-            AgentWrites::Explicit,
-            dir.to_path_buf(),
-        )
+        Server::new(Memory::new(dir.join("memory")), true, dir.to_path_buf())
     }
 
     fn call(server: &Server, id: i64, name: &str, arguments: Value) -> Value {
@@ -544,6 +566,66 @@ mod tests {
     }
 
     #[test]
+    fn edit_updates_fields_and_overwrite_replaces_the_body() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server(dir.path());
+        let written = call(
+            &server,
+            1,
+            "memory_write",
+            json!({
+                "title": "Restart policy",
+                "kind": "decision",
+                "body": "panes are relaunched",
+                "paths": ["src/session/pane.rs"]
+            }),
+        );
+        let slug = written["result"]["structuredContent"]["slug"]
+            .as_str()
+            .unwrap();
+
+        let edited = call(
+            &server,
+            2,
+            "memory_write",
+            json!({
+                "mode": "edit",
+                "slug": slug,
+                "title": "Restart rules",
+                "tags": ["session"]
+            }),
+        );
+        assert_eq!(edited["result"]["isError"], false, "{edited}");
+
+        let read = call(&server, 3, "memory_read", json!({ "slug": slug }));
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Restart rules"), "{text}");
+        assert!(text.contains("panes are relaunched"), "{text}");
+        assert!(text.contains("session"), "{text}");
+        assert!(text.contains("src/session/pane.rs"), "{text}");
+
+        let empty = call(
+            &server,
+            4,
+            "memory_write",
+            json!({ "mode": "edit", "slug": slug }),
+        );
+        assert_eq!(empty["result"]["isError"], true);
+
+        let overwritten = call(
+            &server,
+            5,
+            "memory_write",
+            json!({ "mode": "overwrite", "slug": slug, "body": "new body" }),
+        );
+        assert_eq!(overwritten["result"]["isError"], false, "{overwritten}");
+        let read = call(&server, 6, "memory_read", json!({ "slug": slug }));
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("new body"), "{text}");
+        assert!(!text.contains("panes are relaunched"), "{text}");
+    }
+
+    #[test]
     fn reports_tool_errors_without_breaking_the_protocol() {
         let dir = tempfile::TempDir::new().unwrap();
         let server = server(dir.path());
@@ -567,7 +649,7 @@ mod tests {
     fn deny_blocks_agent_writes_but_not_reads() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut memory_server = server(dir.path());
-        memory_server.agent_writes = AgentWrites::Deny;
+        memory_server.agent_writes = false;
         let reply = call(
             &memory_server,
             1,

@@ -1,4 +1,4 @@
-//! The operation layer shared by the CLI, the HTTP API, and the MCP server.
+//! The operation layer shared by the CLI and the MCP server.
 //! Every mutation is an explicit call; nothing here runs on a timer.
 
 use std::fs;
@@ -7,8 +7,9 @@ use serde::Serialize;
 
 use super::doc::{Doc, DocKind, DocSource, now, slugify};
 use super::search::{Query, score};
-use super::vault::{Memory, Workspace, create_private_dir};
+use super::vault::{Memory, Workspace};
 use super::{MemoryError, Result};
+use crate::fsutil::create_private_dir;
 
 /// A document to create.
 #[derive(Debug, Clone, Default)]
@@ -58,7 +59,7 @@ pub struct Hit {
     pub workspace_path: String,
 }
 
-/// A deleted document, as listed in the web UI's archive.
+/// A deleted document, as listed in the TUI archive.
 #[derive(Debug, Clone, Serialize)]
 pub struct ArchivedSummary {
     pub id: String,
@@ -83,8 +84,21 @@ pub struct Update {
     pub kind: Option<DocKind>,
     pub tags: Option<Vec<String>>,
     pub body: Option<String>,
+    pub paths: Option<Vec<String>>,
+    pub supersedes: Option<Vec<String>>,
     /// Reject the update unless the stored document has this hash.
     pub expected_hash: Option<String>,
+}
+
+impl Update {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.kind.is_none()
+            && self.tags.is_none()
+            && self.body.is_none()
+            && self.paths.is_none()
+            && self.supersedes.is_none()
+    }
 }
 
 impl Memory {
@@ -110,6 +124,11 @@ impl Memory {
     }
 
     pub fn update(&self, workspace: &Workspace, slug: &str, update: Update) -> Result<Doc> {
+        if update.is_empty() {
+            return Err(MemoryError::Invalid(
+                "nothing to update (provide title, kind, tags, body, paths, or supersedes)".into(),
+            ));
+        }
         let mut doc = self.read(workspace, slug)?;
         if let Some(expected) = &update.expected_hash
             && &doc.hash() != expected
@@ -129,6 +148,12 @@ impl Memory {
         }
         if let Some(body) = update.body {
             doc.body = normalize_body(&body);
+        }
+        if let Some(paths) = update.paths {
+            doc.paths = normalize_list(paths);
+        }
+        if let Some(supersedes) = update.supersedes {
+            doc.supersedes = normalize_list(supersedes);
         }
         doc.updated = now();
         self.store(workspace, doc).map_err(MemoryError::Other)
@@ -163,7 +188,7 @@ impl Memory {
 
     /// Deletes a document by moving it to the workspace archive. Search, the
     /// MCP server, and the CLI only look at `docs/`, so an archived document is
-    /// invisible to agents until it is restored from the web UI.
+    /// invisible to agents until it is restored from the TUI.
     pub fn archive(&self, workspace: &Workspace, slug: &str) -> Result<Doc> {
         let doc = self.read(workspace, slug)?;
         let path = self.doc_path(workspace, slug).map_err(MemoryError::Other)?;
@@ -256,7 +281,7 @@ impl Memory {
         Ok(stored)
     }
 
-    /// Permanently removes an archived document. Only the web UI calls this.
+    /// Permanently removes an archived document.
     pub fn purge_archived(&self, workspace: &Workspace, id: &str) -> Result<()> {
         let path = self
             .archive_path(workspace, id)
@@ -398,15 +423,15 @@ pub fn cutoff(since: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = since.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Ok(None);
     };
-    let (number, unit) = raw.split_at(raw.len().saturating_sub(1));
+    let mut chars = raw.chars();
+    let unit = chars.next_back().unwrap_or('\0');
+    let number = chars.as_str();
     let amount: i64 = number.parse().unwrap_or(-1);
     let duration = match unit {
-        "d" if amount >= 0 => time::Duration::days(amount),
-        "h" if amount >= 0 => time::Duration::hours(amount),
-        "m" if amount >= 0 => time::Duration::minutes(amount),
-        _ => {
-            return Ok(Some(raw.to_owned()));
-        }
+        'd' if amount >= 0 => time::Duration::days(amount),
+        'h' if amount >= 0 => time::Duration::hours(amount),
+        'm' if amount >= 0 => time::Duration::minutes(amount),
+        _ => return Ok(Some(raw.to_owned())),
     };
     let stamp = time::OffsetDateTime::now_utc() - duration;
     Ok(Some(
@@ -523,6 +548,18 @@ mod tests {
         assert_eq!(updated.body, "two");
         let appended = memory.append(&workspace, &doc.slug, "three", None).unwrap();
         assert_eq!(appended.body, "two\n\nthree");
+    }
+
+    #[test]
+    fn rejects_an_empty_update() {
+        let (_tmp, memory, workspace) = setup();
+        let doc = memory
+            .add(&workspace, new_doc("T", "one"), &Author::user())
+            .unwrap();
+        let err = memory
+            .update(&workspace, &doc.slug, Update::default())
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::Invalid(_)));
     }
 
     #[test]
@@ -692,6 +729,15 @@ mod tests {
         ));
         assert!(memory.read_archived(&workspace, "../escape").is_err());
         assert!(memory.archived(&workspace).is_ok());
+    }
+
+    #[test]
+    fn since_accepts_durations_and_rejects_garbage_without_panicking() {
+        assert!(cutoff(Some("7d")).unwrap().is_some());
+        assert!(cutoff(Some("36h")).unwrap().is_some());
+        assert!(cutoff(Some("bad")).unwrap().is_some());
+        assert!(cutoff(Some("é")).unwrap().is_some());
+        assert!(cutoff(Some(" ")).unwrap().is_none());
     }
 
     #[test]

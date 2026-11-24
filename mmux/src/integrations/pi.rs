@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::MemoryConfig;
+use crate::config::Config;
 
 /// The `mcp.json` snippet users paste, kept in one place so the log, the TUI,
 /// and the CLI cannot drift apart.
@@ -38,13 +38,6 @@ pub enum MemoryReadiness {
 }
 
 impl MemoryReadiness {
-    pub fn is_ok(&self) -> bool {
-        matches!(
-            self,
-            MemoryReadiness::Ready { .. } | MemoryReadiness::NotApplicable
-        )
-    }
-
     pub fn state_name(&self) -> &'static str {
         match self {
             MemoryReadiness::Ready { .. } => "ready",
@@ -120,23 +113,15 @@ pub struct IntegrationStatus {
     pub readiness: MemoryReadiness,
 }
 
-impl IntegrationStatus {
-    pub fn warning(&self) -> Option<&str> {
-        self.readiness
-            .message()
-            .map(|_| "pi cannot reach the mmux memory server")
-    }
-}
-
-pub fn check(config: &MemoryConfig) -> MemoryReadiness {
-    if !config.enabled {
+pub fn check(config: &Config) -> MemoryReadiness {
+    if !config.memory.enabled {
         return MemoryReadiness::NotApplicable;
     }
     if which("pi").is_none() {
         return MemoryReadiness::NotApplicable;
     }
 
-    let dir = crate::memory::vault::expand(&config.pi_agent_dir);
+    let dir = crate::fsutil::expand_tilde(&config.integrations.pi.agent_dir);
     let path = dir.join("mcp.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -169,7 +154,7 @@ pub fn check(config: &MemoryConfig) -> MemoryReadiness {
         .iter()
         .filter(|(name, entry)| looks_like_mmux(name, entry))
         .collect();
-    matches.sort_by_key(|(name, _)| name.to_string());
+    matches.sort_by(|left, right| left.0.cmp(right.0));
 
     if matches.is_empty() {
         return MemoryReadiness::Missing { config: path };
@@ -192,13 +177,6 @@ pub fn check(config: &MemoryConfig) -> MemoryReadiness {
 
     MemoryReadiness::Ready {
         server: name.clone(),
-    }
-}
-
-pub fn check_integration(config: &crate::config::Config) -> IntegrationStatus {
-    IntegrationStatus {
-        name: "pi",
-        readiness: check(&config.memory),
     }
 }
 

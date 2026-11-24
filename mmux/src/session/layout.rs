@@ -58,13 +58,6 @@ impl Layout {
         }
     }
 
-    pub fn contains(&self, pane: PaneId) -> bool {
-        match self {
-            Layout::Leaf(id) => *id == pane,
-            Layout::Split { first, second, .. } => first.contains(pane) || second.contains(pane),
-        }
-    }
-
     /// Replaces `target` with a split. `new_first` puts the new pane above or
     /// to the left of the old one.
     pub fn split(&mut self, target: PaneId, axis: Axis, new_pane: PaneId, new_first: bool) -> bool {
@@ -239,12 +232,11 @@ pub(crate) fn split_rect(area: Rect, axis: Axis, ratio: u16) -> (Rect, Rect) {
     }
 }
 
-/// Picks the nearest pane in `direction`. Candidates are ordered by whether
-/// they overlap the current pane on the perpendicular axis, then by the gap
-/// along the requested axis, then by the perpendicular center distance. The
-/// final top/left tie-break keeps navigation predictable in nested splits.
+/// Sort key for neighbor scoring.
 type NeighborScore = (u8, i64, i64, i64, i64);
 
+/// Picks the nearest pane in `direction`, preferring perpendicular overlap,
+/// then the shortest gap, then a stable top/left tie-break.
 pub fn neighbor(rects: &[(PaneId, Rect)], current: PaneId, direction: Direction) -> Option<PaneId> {
     let (_, current_rect) = rects.iter().find(|(id, _)| *id == current)?;
     let current_center = center(*current_rect);

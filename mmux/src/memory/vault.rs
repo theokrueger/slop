@@ -10,12 +10,10 @@
 //!   _history/<slug>/<utc-nanos>.md
 //! ```
 //!
-//! The registry is an optimization and a human index, not a source of truth:
-//! deleting it loses only `last_seen` timestamps, and any workspace is
-//! recreated the next time someone works in its directory.
+//! The registry is an index, not the truth: losing it only drops `last_seen`,
+//! and workspaces are recreated on demand.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::doc::{Doc, fnv64, is_valid_slug, slugify};
 use crate::config::MemoryConfig;
+use crate::fsutil::{create_private_dir, expand_tilde, write_atomic};
 
 const REGISTRY_FILE: &str = "workspaces.json";
 const WORKSPACES_DIR: &str = "workspaces";
@@ -30,7 +29,7 @@ const WORKSPACE_FILE: &str = "workspace.json";
 const DOCS_DIR: &str = "docs";
 const HISTORY_DIR: &str = "_history";
 /// Deleted documents. Never read by search, the MCP server, or the CLI; only
-/// the web UI can list, restore, or purge them.
+/// the TUI can list, restore, or purge them.
 const ARCHIVE_DIR: &str = "_archive";
 const VERSION: u32 = 1;
 
@@ -79,10 +78,7 @@ impl Memory {
         if !config.enabled {
             return None;
         }
-        let root = match &config.dir {
-            Some(dir) => expand(dir),
-            None => state_dir?.join("memory"),
-        };
+        let root = state_dir?.join("memory");
         Some(Self {
             root,
             max_doc_bytes: config.max_doc_bytes,
@@ -95,18 +91,10 @@ impl Memory {
     pub fn new(root: PathBuf) -> Self {
         let defaults = MemoryConfig::default();
         Self {
-            root: expand(&root),
+            root: expand_tilde(&root),
             max_doc_bytes: defaults.max_doc_bytes,
             history_versions: defaults.history_versions,
         }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn max_doc_bytes(&self) -> usize {
-        self.max_doc_bytes
     }
 
     /// Resolves the workspace for a working directory, creating its vault on
@@ -147,7 +135,7 @@ impl Memory {
                 path: canonical.to_string_lossy().into_owned(),
                 created: now.clone(),
             };
-            atomic_write(
+            write_atomic(
                 &dir.join(WORKSPACE_FILE),
                 serde_json::to_vec_pretty(&file)?.as_slice(),
             )?;
@@ -202,8 +190,7 @@ impl Memory {
         })
     }
 
-    /// Resolves a workspace without creating anything. Used by read-only views
-    /// (for example the archive panel) that must not mutate the registry.
+    /// Resolves a workspace without creating directories or touching the registry.
     pub fn existing_workspace_for(&self, cwd: &Path) -> Option<Workspace> {
         let canonical = canonical_or_absolute(cwd).ok()?;
         let registry = self.load_registry().ok()?;
@@ -238,19 +225,6 @@ impl Memory {
             })
             .filter(|workspace| workspace.dir.is_dir())
             .collect())
-    }
-
-    pub fn workspace_by_key(&self, key: &str) -> Result<Option<Workspace>> {
-        let registry = self.load_registry()?;
-        Ok(registry
-            .workspaces
-            .into_iter()
-            .find(|record| record.key == key)
-            .map(|record| Workspace {
-                dir: self.workspace_dir(&record.key),
-                key: record.key,
-                path: PathBuf::from(record.path),
-            }))
     }
 
     pub fn docs_dir(&self, workspace: &Workspace) -> PathBuf {
@@ -336,8 +310,7 @@ impl Memory {
         if path.exists() {
             self.keep_history(workspace, &doc.slug, &path)?;
         }
-        create_private_dir(&self.docs_dir(workspace))?;
-        atomic_write(&path, bytes.as_bytes())?;
+        write_atomic(&path, bytes.as_bytes())?;
         // Report what is actually on disk, not what we intended to write.
         let text = fs::read_to_string(&path)?;
         doc.body = Doc::parse(&text)?.body;
@@ -390,17 +363,6 @@ impl Memory {
         Ok(stamps)
     }
 
-    pub fn delete(&self, workspace: &Workspace, slug: &str) -> Result<()> {
-        let path = self.doc_path(workspace, slug)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                bail!("no document named `{slug}`")
-            }
-            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
-        }
-    }
-
     pub fn doc_count(&self, workspace: &Workspace) -> usize {
         match fs::read_dir(self.docs_dir(workspace)) {
             Ok(entries) => entries
@@ -429,9 +391,8 @@ impl Memory {
     }
 
     fn save_registry(&self, registry: &Registry) -> Result<()> {
-        create_private_dir(&self.root)?;
         let bytes = serde_json::to_vec_pretty(registry)?;
-        atomic_write(&self.root.join(REGISTRY_FILE), &bytes)
+        write_atomic(&self.root.join(REGISTRY_FILE), &bytes)
     }
 }
 
@@ -460,57 +421,6 @@ pub fn canonical_or_absolute(path: &Path) -> Result<PathBuf> {
         }
         Err(err) => Err(err).with_context(|| format!("resolving {}", path.display())),
     }
-}
-
-pub fn expand(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    PathBuf::from(shellexpand::tilde(&text).into_owned())
-}
-
-pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Write to a sibling temporary file, fsync, then rename. A crash leaves either
-/// the old document or the new one, never a truncated file.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("path has no parent directory")?;
-    create_private_dir(parent)?;
-    let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}-{stamp}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("mmux"),
-        std::process::id()
-    ));
-    {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temporary.display()))?;
-    }
-    fs::rename(&temporary, path).with_context(|| {
-        let _ = fs::remove_file(&temporary);
-        format!("replacing {}", path.display())
-    })
 }
 
 #[cfg(test)]
@@ -568,7 +478,8 @@ mod tests {
         assert_eq!(memory.load(&workspace, "a-note").unwrap().body, "second");
         assert_eq!(memory.list(&workspace).unwrap().len(), 1);
         assert_eq!(memory.history(&workspace, "a-note").unwrap().len(), 1);
-        memory.delete(&workspace, "a-note").unwrap();
+        assert_eq!(memory.doc_count(&workspace), 1);
+        fs::remove_file(memory.doc_path(&workspace, "a-note").unwrap()).unwrap();
         assert!(memory.load(&workspace, "a-note").is_err());
         assert_eq!(memory.doc_count(&workspace), 0);
     }
@@ -588,7 +499,7 @@ mod tests {
             source: None,
             paths: Vec::new(),
             supersedes: Vec::new(),
-            body: "x".repeat(memory.max_doc_bytes() + 1),
+            body: "x".repeat(memory.max_doc_bytes + 1),
             extra: Default::default(),
         };
         assert!(memory.store(&workspace, doc).is_err());

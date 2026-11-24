@@ -70,25 +70,20 @@ fn handle_normal(_ui: &mut UiState, key: &KeyEventMsg) -> Action {
 
 fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Action {
     let origin = ui.mode;
-    let restore = |ui: &mut UiState| {
-        ui.prefix = false;
-    };
+    ui.prefix = false;
 
     if is_control(key, 'v') {
-        restore(ui);
         if origin == Mode::Normal {
             return Action::Forward(vec![0x16]);
         }
         return Action::None;
     }
     if is_control(key, 't') || is_plain_char(key, 't') {
-        restore(ui);
-        u_i_open_projects(ui, session);
+        show_projects(ui, session);
         return Action::None;
     }
     // C-m is Enter on a terminal.
     if is_control(key, 'm') || is_plain_char(key, 'm') || matches!(key.code, KeyCodeMsg::Enter) {
-        restore(ui);
         ui.open_memory();
         return Action::LoadMemory;
     }
@@ -96,32 +91,26 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
         return Action::CloseClient;
     }
     if is_control(key, 'g') {
-        restore(ui);
         return Action::None;
     }
     if is_control(key, 'h') || matches!(key.code, KeyCodeMsg::Backspace) || is_plain_char(key, 'h')
     {
-        restore(ui);
         ui.open_help();
         return Action::None;
     }
 
     // Pane operations only make sense from the pane screen.
     if origin != Mode::Normal {
-        restore(ui);
         return Action::None;
     }
 
-    if is_control(key, '0') || key.is_char('0') {
-        restore(ui);
+    if is_control(key, '0') || is_plain_char(key, '0') {
         return Action::ClosePane;
     }
-    if is_control(key, '2') || key.is_char('2') {
-        restore(ui);
+    if is_control(key, '2') || is_plain_char(key, '2') {
         return Action::Split(Direction::Down);
     }
-    if is_control(key, '3') || key.is_char('3') {
-        restore(ui);
+    if is_control(key, '3') || is_plain_char(key, '3') {
         return Action::Split(Direction::Right);
     }
     let focus = match key.code {
@@ -131,7 +120,6 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
         KeyCodeMsg::Right => Some(Direction::Right),
         _ => None,
     };
-    restore(ui);
     if let Some(direction) = focus {
         return Action::Focus(direction);
     }
@@ -299,41 +287,27 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
             ui.memory.filter.clear();
             ui.memory.filter_editing = false;
             ui.memory.selected = 0;
-            if ui.memory.archived {
-                return Action::None;
-            }
-            return ui
-                .selected_memory_slug()
-                .map_or(Action::None, Action::ReadMemory);
-        }
-        if matches!(key.code, KeyCodeMsg::Enter) {
+        } else if matches!(key.code, KeyCodeMsg::Enter) {
             ui.memory.filter_editing = false;
             return Action::None;
-        }
-        if matches!(key.code, KeyCodeMsg::Backspace) {
+        } else if matches!(key.code, KeyCodeMsg::Backspace) {
             ui.memory.filter.pop();
             ui.memory.selected = 0;
-            if ui.memory.archived {
-                return Action::None;
-            }
-            return ui
-                .selected_memory_slug()
-                .map_or(Action::None, Action::ReadMemory);
-        }
-        if let KeyCodeMsg::Char(ch) = key.code
+        } else if let KeyCodeMsg::Char(ch) = key.code
             && !key.modifiers.control
             && !key.modifiers.alt
         {
             ui.memory.filter.push(ch);
             ui.memory.selected = 0;
-            if ui.memory.archived {
-                return Action::None;
-            }
-            return ui
-                .selected_memory_slug()
-                .map_or(Action::None, Action::ReadMemory);
+        } else {
+            return Action::None;
         }
-        return Action::None;
+        if ui.memory.archived {
+            return Action::None;
+        }
+        return ui
+            .selected_memory_slug()
+            .map_or(Action::None, Action::ReadMemory);
     }
 
     if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
@@ -517,7 +491,7 @@ fn default_dir(ui: &UiState, session: &Session) -> String {
         .unwrap_or_else(|| ui.default_project_dir.to_string_lossy().into_owned())
 }
 
-fn u_i_open_projects(ui: &mut UiState, session: &Session) {
+fn show_projects(ui: &mut UiState, session: &Session) {
     let projects = session.projects();
     let active = projects.iter().position(|project| project.active);
     ui.open_projects(active, projects.len());
@@ -536,22 +510,12 @@ fn is_plain_char(key: &KeyEventMsg, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PaneConfig;
     use crate::session::{Session, SessionConfig};
-    use std::collections::BTreeMap;
 
     fn session() -> (tempfile::TempDir, Session, UiState) {
         let dir = tempfile::TempDir::new().unwrap();
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
-        let config = SessionConfig::new(
-            PaneConfig {
-                command: vec!["sleep".into(), "30".into()],
-                env: BTreeMap::new(),
-            },
-            PaneConfig::shell(),
-            (24, 80),
-            None,
-        );
+        let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
             .create_project(dir.path().to_path_buf(), Some("api".into()))

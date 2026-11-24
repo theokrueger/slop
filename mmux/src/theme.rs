@@ -3,9 +3,8 @@ use serde::{Deserialize, Serialize};
 /// The global mmux accent color (status bar, focus border, menu selection).
 pub const ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0xaa, 0x75, 0x9f);
 
-/// Terminal/UI appearance. Fixed for the whole mmux session because terminal
-/// panes may start before a browser connects and applications query terminal
-/// colors at startup.
+/// Appearance. Fixed for the whole session because panes may start before a
+/// client connects and applications query terminal colors at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
@@ -40,7 +39,7 @@ pub struct Palette {
     pub background: Rgb,
     pub foreground: Rgb,
     pub cursor: Rgb,
-    /// ANSI colors 0-15, matching the browser xterm theme.
+    /// ANSI colors 0-15, matching the Solarized theme.
     pub ansi: [Rgb; 16],
 }
 

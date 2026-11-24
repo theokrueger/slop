@@ -10,6 +10,8 @@ use mmux::config::{Config, DEFAULT_CONFIG_TOML};
 use mmux::daemon;
 use mmux::memory::cli as memcli;
 
+const DEFAULT_LOG_FILTER: &str = "mmux=info";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "mmux",
@@ -76,7 +78,7 @@ async fn run() -> anyhow::Result<()> {
 
     let is_client = matches!(cli.command, None | Some(Command::Attach));
     if !is_client {
-        init_tracing(&config.logging.filter);
+        init_tracing();
     }
 
     match cli.command {
@@ -95,9 +97,9 @@ async fn run() -> anyhow::Result<()> {
     }
 }
 
-fn init_tracing(default_filter: &str) {
+fn init_tracing() {
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)

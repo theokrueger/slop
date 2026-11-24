@@ -10,5 +10,8 @@ pub use pi::{IntegrationStatus, MemoryReadiness};
 
 /// Probes every integration. Cheap enough to run once at daemon start.
 pub fn check_all(config: &crate::config::Config) -> Vec<IntegrationStatus> {
-    vec![pi::check_integration(config)]
+    vec![IntegrationStatus {
+        name: "pi",
+        readiness: pi::check(config),
+    }]
 }

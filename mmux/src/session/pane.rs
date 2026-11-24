@@ -36,12 +36,6 @@ pub struct PaneSpec {
     pub appearance: Appearance,
 }
 
-impl PaneSpec {
-    pub fn command(&self) -> &[String] {
-        &self.config.command
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneStatus {
     Running,
@@ -55,20 +49,8 @@ impl PaneStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, PaneStatus::Running)
     }
-
-    pub fn label(&self) -> String {
-        match self {
-            PaneStatus::Running => "running".into(),
-            PaneStatus::Exited { code, signal } => match (code, signal) {
-                (_, Some(signal)) => format!("exited ({signal})"),
-                (Some(code), _) => format!("exited ({code})"),
-                _ => "exited".into(),
-            },
-        }
-    }
 }
 
-/// One PTY-backed terminal.
 pub struct Pane {
     id: PaneId,
     spec: PaneSpec,
@@ -246,7 +228,7 @@ impl Pane {
             Err(err) => {
                 tracing::warn!(
                     pane = id.get(),
-                    command = ?pane.command(),
+                    command = ?pane.config().command,
                     error = %err,
                     "failed to start pane"
                 );
@@ -265,20 +247,8 @@ impl Pane {
         &self.spec.config
     }
 
-    pub fn command(&self) -> Vec<String> {
-        if self.spec.config.command.is_empty() {
-            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
-        } else {
-            self.spec.config.command.clone()
-        }
-    }
-
     pub fn display_command(&self) -> String {
-        self.command().join(" ")
-    }
-
-    pub fn cwd(&self) -> &PathBuf {
-        &self.spec.cwd
+        self.spec.config.command.join(" ")
     }
 
     pub fn status(&self) -> PaneStatus {
@@ -431,7 +401,7 @@ impl Pane {
                 }
                 tracing::info!(
                     pane = self.id.get(),
-                    command = ?self.command(),
+                    command = ?self.config().command,
                     "restarted pane command"
                 );
                 self.spawn_reader(reader, generation);
@@ -440,7 +410,7 @@ impl Pane {
             Err(err) => {
                 tracing::warn!(
                     pane = self.id.get(),
-                    command = ?self.command(),
+                    command = ?self.config().command,
                     error = %err,
                     "failed to restart pane"
                 );
@@ -465,7 +435,8 @@ impl Pane {
             .context("could not open a PTY")?;
 
         let (program, args) = spec
-            .command()
+            .config
+            .command
             .split_first()
             .map(|(program, args)| (program.as_str(), args))
             .unwrap_or(("/bin/sh", &[][..]));

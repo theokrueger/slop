@@ -70,8 +70,6 @@ pub enum SessionError {
 /// Construction parameters shared by daemon and tests.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub new_project: PaneConfig,
-    pub new_pane: PaneConfig,
     pub default_size: (u16, u16),
     pub appearance: Appearance,
     pub identity_env: BTreeMap<String, String>,
@@ -79,15 +77,8 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    pub fn new(
-        new_project: PaneConfig,
-        new_pane: PaneConfig,
-        default_size: (u16, u16),
-        state_dir: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(default_size: (u16, u16), state_dir: Option<PathBuf>) -> Self {
         Self {
-            new_project,
-            new_pane,
             default_size,
             appearance: Appearance::default(),
             identity_env: BTreeMap::new(),
@@ -171,8 +162,7 @@ impl Session {
     }
 
     /// Restores the persisted session. A damaged state file leaves the session
-    /// empty and untrusted, so a later save can never overwrite recoverable
-    /// data with an incomplete picture.
+    /// untrusted so a later save cannot overwrite recoverable data.
     pub fn restore(&mut self) -> usize {
         let Some(state_dir) = self.config.state_dir.clone() else {
             return 0;
@@ -235,8 +225,9 @@ impl Session {
                 cwd.display()
             )));
         }
-        let pane = resolve_pane_config(&self.config.new_project);
-        let layout = LayoutConfig::Leaf { pane };
+        let layout = LayoutConfig::Leaf {
+            pane: PaneConfig::shell(),
+        };
         let id = self.spawn_project(Uuid::new_v4(), name, cwd, &layout)?;
         self.active = Some(id);
         let project = self.project(id).expect("new project exists");
@@ -365,7 +356,7 @@ impl Session {
         self.projects.iter().find(|project| project.id == id)
     }
 
-    pub fn project_mut(&mut self, id: ProjectId) -> Option<&mut Project> {
+    fn project_mut(&mut self, id: ProjectId) -> Option<&mut Project> {
         self.projects.iter_mut().find(|project| project.id == id)
     }
 
@@ -373,20 +364,12 @@ impl Session {
         self.active.and_then(|id| self.project(id))
     }
 
-    pub fn active_project_mut(&mut self) -> Option<&mut Project> {
+    fn active_project_mut(&mut self) -> Option<&mut Project> {
         self.active.and_then(|id| self.project_mut(id))
-    }
-
-    pub fn active_id(&self) -> Option<ProjectId> {
-        self.active
     }
 
     pub fn active_pane(&self) -> Option<Arc<Pane>> {
         self.active_project().and_then(Project::focus_pane)
-    }
-
-    pub fn project_count(&self) -> usize {
-        self.projects.len()
     }
 
     pub fn switch_project(&mut self, id: ProjectId) -> bool {
@@ -413,7 +396,7 @@ impl Session {
         }
         let pane_id = PaneId::new(self.next_pane);
         self.next_pane += 1;
-        let config = resolve_pane_config(&self.config.new_pane);
+        let config = PaneConfig::shell();
         let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
         let pane = Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone());
 
@@ -432,8 +415,7 @@ impl Session {
                 }
             }
             _ => {
-                // An empty project has no focused leaf; the new pane becomes
-                // the root of a fresh layout.
+                // An empty project has no focused leaf; the new pane becomes the root.
                 project.layout = Some(Layout::leaf(pane_id));
             }
         }
@@ -479,17 +461,6 @@ impl Session {
         true
     }
 
-    pub fn focus_pane(&mut self, pane: PaneId) -> bool {
-        let Some(project) = self.active_project_mut() else {
-            return false;
-        };
-        if !project.panes.contains_key(&pane) {
-            return false;
-        }
-        project.focus = Some(pane);
-        true
-    }
-
     /// Applies the pane area to every pane in the active project.
     pub fn resize_active(&mut self, area: Rect) -> bool {
         let Some(project) = self.active_project_mut() else {
@@ -509,7 +480,7 @@ impl Session {
         changed
     }
 
-    pub fn remove_project(&mut self, id: ProjectId) -> Option<ProjectRecord> {
+    fn remove_project(&mut self, id: ProjectId) -> Option<ProjectRecord> {
         let index = self.projects.iter().position(|project| project.id == id)?;
         let project = self.projects.remove(index);
         for pane in project.panes.values() {
@@ -554,17 +525,22 @@ impl Session {
         }
     }
 
-    pub fn archive_project(&self, record: &ProjectRecord) -> bool {
-        let Some(state_dir) = self.config.state_dir.as_ref() else {
-            return false;
+    fn state_dir(&self) -> Result<PathBuf, SessionError> {
+        self.config
+            .state_dir
+            .clone()
+            .ok_or_else(|| SessionError::Other(anyhow::anyhow!("project persistence is disabled")))
+    }
+
+    pub fn archive_project(&mut self, id: ProjectId) -> Result<ProjectRecord, SessionError> {
+        let Some(project) = self.project(id) else {
+            return Err(SessionError::Conflict("no such project".into()));
         };
-        match persistence::archive(state_dir, record) {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not archive the project");
-                false
-            }
-        }
+        let record = project_record(project);
+        let state_dir = self.state_dir()?;
+        persistence::archive(&state_dir, &record).map_err(SessionError::Other)?;
+        let _ = self.remove_project(id);
+        Ok(record)
     }
 
     pub fn archived_projects(&self) -> Vec<ProjectRecord> {
@@ -578,12 +554,8 @@ impl Session {
     }
 
     pub fn delete_archived(&self, id: Uuid) -> Result<(), SessionError> {
-        let Some(state_dir) = self.config.state_dir.as_ref() else {
-            return Err(SessionError::Other(anyhow::anyhow!(
-                "project persistence is disabled"
-            )));
-        };
-        persistence::delete_archived(state_dir, id).map_err(SessionError::Other)
+        let state_dir = self.state_dir()?;
+        persistence::delete_archived(&state_dir, id).map_err(SessionError::Other)
     }
 
     /// Restores an archived project and makes it active.
@@ -714,21 +686,13 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn config(command: Vec<&str>, state: Option<PathBuf>) -> SessionConfig {
-        SessionConfig::new(
-            PaneConfig {
-                command: command.into_iter().map(str::to_owned).collect(),
-                env: BTreeMap::new(),
-            },
-            PaneConfig::shell(),
-            (24, 80),
-            state,
-        )
+    fn config(state: Option<PathBuf>) -> SessionConfig {
+        SessionConfig::new((24, 80), state)
     }
 
-    fn session(command: Vec<&str>) -> Session {
+    fn session() -> Session {
         let (events, _) = mpsc::unbounded_channel();
-        Session::new(config(command, None), events)
+        Session::new(config(None), events)
     }
 
     fn wait_for(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
@@ -745,7 +709,7 @@ mod tests {
     #[test]
     fn creates_a_project_and_runs_its_pane() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut session = session(vec!["sh", "-c", "pwd; sleep 10"]);
+        let mut session = session();
         let project = session
             .create_project(dir.path().to_path_buf(), None)
             .unwrap();
@@ -753,8 +717,9 @@ mod tests {
             project.name,
             dir.path().file_name().unwrap().to_string_lossy()
         );
-        assert_eq!(session.project_count(), 1);
+        assert_eq!(session.projects().len(), 1);
         let pane = session.active_pane().unwrap();
+        pane.write_input(b"pwd\n").unwrap();
         assert!(
             wait_for(
                 || pane
@@ -771,7 +736,7 @@ mod tests {
     #[test]
     fn splits_close_and_focus_by_direction() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut session = session(vec!["sleep", "10"]);
+        let mut session = session();
         session
             .create_project(dir.path().to_path_buf(), None)
             .unwrap();
@@ -794,7 +759,7 @@ mod tests {
     #[test]
     fn closing_the_last_pane_leaves_an_empty_project() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut session = session(vec!["sleep", "10"]);
+        let mut session = session();
         session
             .create_project(dir.path().to_path_buf(), None)
             .unwrap();
@@ -808,7 +773,7 @@ mod tests {
 
     #[test]
     fn rejects_a_missing_working_directory() {
-        let mut session = session(vec!["sleep", "10"]);
+        let mut session = session();
         let err = session
             .create_project(PathBuf::from("/definitely/missing/mmux"), None)
             .unwrap_err();
@@ -822,7 +787,7 @@ mod tests {
         let cwd = root.path().join("workspace");
         std::fs::create_dir_all(&cwd).unwrap();
         let (events, _) = mpsc::unbounded_channel();
-        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        let mut session = Session::new(config(Some(state.clone())), events);
         let first = session
             .create_project(cwd.clone(), Some("api".into()))
             .unwrap();
@@ -835,7 +800,7 @@ mod tests {
         session.shutdown();
 
         let (events, _) = mpsc::unbounded_channel();
-        let mut restored = Session::new(config(vec!["sleep", "30"], Some(state)), events);
+        let mut restored = Session::new(config(Some(state)), events);
         assert_eq!(restored.restore(), 2);
         assert_eq!(
             restored
@@ -845,7 +810,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["api", "web"]
         );
-        assert_eq!(restored.active_id(), Some(restored.projects()[0].id));
+        assert_eq!(
+            restored.active_project().map(|project| project.id),
+            Some(restored.projects()[0].id)
+        );
         assert_eq!(restored.active_project().unwrap().panes.len(), 2);
         let _ = second;
         restored.shutdown();
@@ -858,7 +826,7 @@ mod tests {
         let cwd = root.path().join("workspace");
         std::fs::create_dir_all(&cwd).unwrap();
         let (events, _) = mpsc::unbounded_channel();
-        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        let mut session = Session::new(config(Some(state.clone())), events);
         session.create_project(cwd, Some("empty".into())).unwrap();
         assert!(session.close_focused_pane());
         assert!(session.active_project().unwrap().panes.is_empty());
@@ -866,7 +834,7 @@ mod tests {
         session.shutdown();
 
         let (events, _) = mpsc::unbounded_channel();
-        let mut restored = Session::new(config(vec!["sleep", "30"], Some(state)), events);
+        let mut restored = Session::new(config(Some(state)), events);
         assert_eq!(restored.restore(), 1);
         let project = restored
             .projects()
@@ -887,11 +855,10 @@ mod tests {
         let cwd = root.path().join("workspace");
         std::fs::create_dir_all(&cwd).unwrap();
         let (events, _) = mpsc::unbounded_channel();
-        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        let mut session = Session::new(config(Some(state.clone())), events);
         let project = session.create_project(cwd, Some("api".into())).unwrap();
         let runtime_id = project.id;
-        let record = session.remove_project(runtime_id).unwrap();
-        assert!(session.archive_project(&record));
+        let record = session.archive_project(runtime_id).unwrap();
         assert!(session.projects().is_empty());
         assert_eq!(session.archived_projects().len(), 1);
 

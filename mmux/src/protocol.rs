@@ -77,10 +77,6 @@ impl KeyEventMsg {
             && matches!(&self.code, KeyCodeMsg::Char(c) if c.eq_ignore_ascii_case(&ch))
     }
 
-    pub fn is_char(&self, ch: char) -> bool {
-        matches!(&self.code, KeyCodeMsg::Char(c) if *c == ch)
-    }
-
     /// The bytes a terminal would receive for this key.
     pub fn to_bytes(&self) -> Vec<u8> {
         match &self.code {
