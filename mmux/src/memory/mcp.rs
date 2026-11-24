@@ -269,8 +269,7 @@ impl Server {
                     },
                 )?
             }
-            // `replace` is the former name of `overwrite`.
-            "overwrite" | "replace" => {
+            "overwrite" => {
                 let slug = required_string(args, "slug")?;
                 let body = required_string(args, "body")?;
                 self.memory.update(
@@ -623,6 +622,33 @@ mod tests {
         let text = read["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("new body"), "{text}");
         assert!(!text.contains("panes are relaunched"), "{text}");
+    }
+
+    #[test]
+    fn append_mode_appends_to_the_body() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server(dir.path());
+        let written = call(
+            &server,
+            1,
+            "memory_write",
+            json!({ "title": "T", "body": "one" }),
+        );
+        let slug = written["result"]["structuredContent"]["slug"]
+            .as_str()
+            .unwrap();
+
+        let appended = call(
+            &server,
+            2,
+            "memory_write",
+            json!({ "mode": "append", "slug": slug, "body": "two" }),
+        );
+        assert_eq!(appended["result"]["isError"], false, "{appended}");
+        let read = call(&server, 3, "memory_read", json!({ "slug": slug }));
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("one"), "{text}");
+        assert!(text.contains("two"), "{text}");
     }
 
     #[test]

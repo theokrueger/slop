@@ -11,6 +11,7 @@ pub const DEFAULT_CONFIG_TOML: &str = include_str!("../mmux.toml");
 
 pub const DEFAULT_ROWS: u16 = 30;
 pub const DEFAULT_COLS: u16 = 100;
+pub const DEFAULT_SHELL: &str = "bash";
 
 /// Top-level mmux configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -39,41 +40,7 @@ impl Config {
     fn load_file(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let error = match Self::from_toml(&text) {
-            Ok(config) => return Ok(config),
-            Err(error) => error,
-        };
-        // The previous web mmux used the same path with a different shape.
-        // Migrate only documents that actually have the old sections.
-        if looks_like_legacy_config(&text)
-            && let Some(config) = Self::from_legacy(&text)
-        {
-            eprintln!(
-                "mmux: {} uses the old web-multiplexer configuration; \
-                 using migrated settings. Regenerate it with: \
-                 mmux --print-default-config > {}",
-                path.display(),
-                path.display()
-            );
-            return Ok(config);
-        }
-        Err(error).with_context(|| format!("failed to load config {}", path.display()))
-    }
-
-    /// Best-effort migration of the previous web version's configuration.
-    /// Terminal size/palette and workspace root carry over; everything else
-    /// uses current defaults.
-    fn from_legacy(text: &str) -> Option<Self> {
-        let legacy: LegacyConfig = toml::from_str(text).ok()?;
-        let defaults = Self::default();
-        let config = Self {
-            terminal: legacy.terminal.unwrap_or(defaults.terminal),
-            workspace: legacy.workspace.unwrap_or(defaults.workspace),
-            integrations: defaults.integrations,
-            memory: defaults.memory,
-        };
-        config.validate().ok()?;
-        Some(config)
+        Self::from_toml(&text).with_context(|| format!("failed to load config {}", path.display()))
     }
 
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
@@ -102,29 +69,24 @@ impl Config {
         if self.integrations.pi.agent_dir.as_os_str().is_empty() {
             return Err("integrations.pi.agent_dir must not be empty".into());
         }
+        if self.integrations.bash.command.trim().is_empty() {
+            return Err("integrations.bash.command must not be empty".into());
+        }
+        if self
+            .integrations
+            .bash
+            .command
+            .chars()
+            .any(char::is_whitespace)
+        {
+            return Err("integrations.bash.command must be a single program name or path".into());
+        }
+        if self.integrations.bash.command.contains('\0') {
+            return Err("integrations.bash.command must not contain a NUL byte".into());
+        }
         self.memory.validate()?;
         Ok(())
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct LegacyConfig {
-    #[serde(default)]
-    terminal: Option<TerminalConfig>,
-    #[serde(default)]
-    workspace: Option<WorkspaceConfig>,
-}
-
-fn looks_like_legacy_config(text: &str) -> bool {
-    let Ok(value) = toml::from_str::<toml::Value>(text) else {
-        return false;
-    };
-    value.get("server").is_some()
-        || value.get("auth").is_some()
-        || value
-            .get("new_project")
-            .and_then(|new_project| new_project.get("panes"))
-            .is_some()
 }
 
 /// Validates a user-visible project or pane label.
@@ -165,7 +127,8 @@ impl Default for TerminalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
-    /// Root for the new-project directory prompt. `~` is expanded.
+    /// Base for relative paths; fallback when no project is active.
+    /// `~` is expanded.
     pub root: PathBuf,
 }
 
@@ -181,6 +144,22 @@ impl Default for WorkspaceConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct IntegrationsConfig {
     pub pi: PiConfig,
+    pub bash: BashConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BashConfig {
+    /// Program name or path used by the bash pane integration; no arguments.
+    pub command: String,
+}
+
+impl Default for BashConfig {
+    fn default() -> Self {
+        Self {
+            command: DEFAULT_SHELL.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -208,6 +187,9 @@ pub struct MemoryConfig {
     pub history_versions: usize,
     /// Allow agents to write through MCP. Reads are always allowed.
     pub agent_writes: bool,
+    /// Integration used to edit a memory document. It must support opening
+    /// files; currently only `emacs`.
+    pub editor: String,
 }
 
 impl Default for MemoryConfig {
@@ -217,6 +199,7 @@ impl Default for MemoryConfig {
             max_doc_bytes: 65_536,
             history_versions: 20,
             agent_writes: true,
+            editor: "emacs".into(),
         }
     }
 }
@@ -229,6 +212,9 @@ impl MemoryConfig {
         if self.history_versions > 100 {
             return Err("memory.history_versions must be at most 100".into());
         }
+        if self.editor != "emacs" {
+            return Err("memory.editor must be a file-capable integration (emacs)".into());
+        }
         Ok(())
     }
 }
@@ -237,18 +223,18 @@ impl MemoryConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaneConfig {
-    /// Program and arguments. An empty list starts `$SHELL`.
+    /// Integration this pane was opened from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+    /// Program and arguments. An empty list uses the configured shell.
     #[serde(default)]
     pub command: Vec<String>,
     /// Extra environment variables for this pane.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-}
-
-impl PaneConfig {
-    pub fn shell() -> Self {
-        Self::default()
-    }
+    /// Integration state kept across restarts (for example a session id).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -265,42 +251,6 @@ mod tests {
     fn empty_document_uses_defaults() {
         let parsed = Config::from_toml("").expect("empty config is valid");
         assert_eq!(parsed, Config::default());
-    }
-
-    #[test]
-    fn migrates_the_old_web_configuration() {
-        let text = r#"
-            [server]
-            bind = "127.0.0.1:8787"
-
-            [auth]
-            pam_service = "login"
-
-            [terminal]
-            appearance = "light"
-
-            [workspace]
-            root = "/tmp"
-
-            [[new_project.panes]]
-            slot = "top-left"
-            command = ["sh", "-c", "echo hi"]
-
-            [[new_project.panes]]
-            slot = "bottom-right"
-            command = []
-        "#;
-        assert!(Config::from_toml(text).is_err());
-        let migrated = Config::from_legacy(text).expect("legacy config migrates");
-        assert_eq!(migrated.terminal.appearance, Appearance::Light);
-        assert_eq!(migrated.workspace.root, PathBuf::from("/tmp"));
-        assert_eq!(migrated.memory, MemoryConfig::default());
-    }
-
-    #[test]
-    fn does_not_migrate_unrelated_documents() {
-        assert!(!looks_like_legacy_config("[terminal]\nnope = 1\n"));
-        assert!(!looks_like_legacy_config("not toml"));
     }
 
     #[test]
@@ -332,11 +282,22 @@ mod tests {
     }
 
     #[test]
-    fn validates_integration_paths() {
+    fn validates_integration_settings() {
         let err = Config::from_toml("[integrations.pi]\nagent_dir = \"\"\n").unwrap_err();
         assert!(
             format!("{err:#}").contains("integrations.pi.agent_dir"),
             "{err:#}"
         );
+        let err = Config::from_toml("[integrations.bash]\ncommand = \"\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("integrations.bash.command"),
+            "{err:#}"
+        );
+        let err = Config::from_toml("[integrations.bash]\ncommand = \"bash -l\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("single program"), "{err:#}");
+        let err = Config::from_toml("[memory]\neditor = \"\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("memory.editor"), "{err:#}");
+        let err = Config::from_toml("[memory]\neditor = \"pi\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("memory.editor"), "{err:#}");
     }
 }

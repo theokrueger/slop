@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Refuse absurd messages rather than allocating unbounded memory.
 const MAX_MESSAGE_BYTES: u32 = 64 * 1024 * 1024;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyModifiers {
     pub control: bool,
     pub alt: bool,
@@ -31,6 +31,66 @@ impl KeyModifiers {
 
     pub fn is_none(&self) -> bool {
         !self.control && !self.alt && !self.shift
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseKind {
+    Down,
+    Up,
+    Drag,
+    ScrollUp,
+    ScrollDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseEventMsg {
+    pub kind: MouseKind,
+    pub column: u16,
+    pub row: u16,
+    pub button: MouseButton,
+    pub modifiers: KeyModifiers,
+}
+
+impl MouseEventMsg {
+    /// Encodes an SGR mouse report for a pane-local position (1-based).
+    pub fn sgr(&self, column: u16, row: u16) -> String {
+        let mut code = match self.kind {
+            MouseKind::ScrollUp => 64,
+            MouseKind::ScrollDown => 65,
+            _ => match self.button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                MouseButton::None => 3,
+            },
+        };
+        if matches!(self.kind, MouseKind::Drag) {
+            code += 32;
+        }
+        if self.modifiers.shift {
+            code += 4;
+        }
+        if self.modifiers.alt {
+            code += 8;
+        }
+        if self.modifiers.control {
+            code += 16;
+        }
+        let suffix = if matches!(self.kind, MouseKind::Up) {
+            'm'
+        } else {
+            'M'
+        };
+        format!("\x1b[<{code};{};{}{suffix}", column.max(1), row.max(1))
     }
 }
 
@@ -211,6 +271,9 @@ pub enum ClientMessage {
     Paste {
         text: String,
     },
+    Mouse {
+        mouse: MouseEventMsg,
+    },
     Resize {
         rows: u16,
         cols: u16,
@@ -342,6 +405,39 @@ mod tests {
             },
         );
         assert_eq!(shifted.to_bytes(), b"\x1b[Z".to_vec());
+    }
+
+    #[test]
+    fn encodes_sgr_mouse_reports() {
+        let down = MouseEventMsg {
+            kind: MouseKind::Down,
+            column: 3,
+            row: 4,
+            button: MouseButton::Left,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(down.sgr(3, 4), "\x1b[<0;3;4M");
+        let up = MouseEventMsg {
+            kind: MouseKind::Up,
+            ..down
+        };
+        assert_eq!(up.sgr(3, 4), "\x1b[<0;3;4m");
+        let drag = MouseEventMsg {
+            kind: MouseKind::Drag,
+            modifiers: KeyModifiers {
+                control: false,
+                alt: false,
+                shift: true,
+            },
+            ..down
+        };
+        assert_eq!(drag.sgr(1, 2), "\x1b[<36;1;2M");
+        let scroll = MouseEventMsg {
+            kind: MouseKind::ScrollUp,
+            button: MouseButton::None,
+            ..down
+        };
+        assert_eq!(scroll.sgr(5, 6), "\x1b[<64;5;6M");
     }
 
     #[tokio::test]

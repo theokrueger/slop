@@ -52,13 +52,6 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    // SSH commonly drops COLORTERM. Force 24-bit color for applications that
-    // consult it, independently of the remote terminal's environment.
-    //
-    // SAFETY: this runs before the async runtime starts worker threads.
-    unsafe {
-        std::env::set_var("COLORTERM", "truecolor");
-    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

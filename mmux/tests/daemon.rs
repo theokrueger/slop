@@ -222,6 +222,15 @@ async fn create_project(client: &mut TestClient, dir: &Path) {
     client.ctrl('u').await;
     client.chars(&dir.to_string_lossy()).await;
     client.key(KeyCodeMsg::Enter).await;
+    assert!(
+        client
+            .wait_for_text("open pane", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    // Select the first integration (the configured shell).
+    client.key(KeyCodeMsg::Enter).await;
 }
 
 async fn wait_for_start(client: &mut TestClient) {

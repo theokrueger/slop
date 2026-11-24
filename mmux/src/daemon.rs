@@ -84,6 +84,9 @@ pub async fn run(
     let session_config = SessionConfig {
         default_size: (config.terminal.rows, config.terminal.cols),
         appearance: config.terminal.appearance,
+        shell: expand_tilde(Path::new(&config.integrations.bash.command))
+            .to_string_lossy()
+            .into_owned(),
         identity_env,
         state_dir: state_dir.clone(),
     };

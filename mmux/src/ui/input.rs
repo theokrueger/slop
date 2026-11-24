@@ -3,12 +3,13 @@
 
 use uuid::Uuid;
 
+use crate::integrations::PaneIntegration;
 use crate::protocol::{KeyCodeMsg, KeyEventMsg};
 use crate::session::layout::Direction;
 use crate::session::{ProjectId, Session};
 use crate::ui::{
-    Mode, Pending, PendingAction, Prompt, PromptKind, UiState, archived_project_visible,
-    project_visible,
+    Mode, PaneRequest, Pending, PendingAction, Prompt, PromptKind, PromptTarget, UiState,
+    archived_project_visible, project_visible,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,14 +18,21 @@ pub enum Action {
     /// Write these bytes to the focused pane.
     Forward(Vec<u8>),
     CloseClient,
-    Split(Direction),
     ClosePane,
     Focus(Direction),
     SwitchProject(ProjectId),
-    CreateProject(String),
+    BeginCreateProject(String),
+    OpenPane {
+        request: PaneRequest,
+        integration: PaneIntegration,
+    },
     ArchiveProject(ProjectId),
     RestoreProject(Uuid),
     DeleteProject(Uuid),
+    RenameProject {
+        id: ProjectId,
+        name: String,
+    },
     CreateMemory(String),
     ArchiveMemory(String),
     RestoreMemory(String),
@@ -32,6 +40,11 @@ pub enum Action {
     LoadArchives,
     LoadMemory,
     ReadMemory(String),
+    EditMemory(String),
+    RenameMemory {
+        slug: String,
+        title: String,
+    },
 }
 
 pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Action {
@@ -42,8 +55,10 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
         return handle_prefix(ui, session, key);
     }
     // The prefix is global to pane views, the project screen, and memory.
-    if matches!(ui.mode, Mode::Normal | Mode::Projects | Mode::Memory)
-        && !ui.switcher.filter_editing
+    if matches!(
+        ui.mode,
+        Mode::Normal | Mode::Projects | Mode::Memory | Mode::Integrations
+    ) && !ui.switcher.filter_editing
         && !ui.memory.filter_editing
         && is_control(key, 'v')
     {
@@ -56,6 +71,7 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
         Mode::Memory => handle_memory(ui, key),
         Mode::Help => handle_help(ui, key),
         Mode::Prompt => handle_prompt(ui, key),
+        Mode::Integrations => handle_integrations(ui, key),
     }
 }
 
@@ -108,10 +124,12 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
         return Action::ClosePane;
     }
     if is_control(key, '2') || is_plain_char(key, '2') {
-        return Action::Split(Direction::Down);
+        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
+        return Action::None;
     }
     if is_control(key, '3') || is_plain_char(key, '3') {
-        return Action::Split(Direction::Right);
+        ui.open_pane_picker(PaneRequest::Split(Direction::Right));
+        return Action::None;
     }
     let focus = match key.code {
         KeyCodeMsg::Up => Some(Direction::Up),
@@ -187,12 +205,11 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
         return Action::LoadArchives;
     }
     if is_control(key, 'n') || is_plain_char(key, 'n') {
-        ui.prompt = Some(Prompt::new(
+        ui.open_prompt(Prompt::new(
             PromptKind::NewProject,
             "new project: ",
             default_dir(ui, session),
         ));
-        ui.mode = Mode::Prompt;
         return Action::None;
     }
 
@@ -231,6 +248,20 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
                 action: PendingAction::ArchiveProject(project.id),
                 label: project.name.clone(),
             });
+        }
+        return Action::None;
+    }
+
+    if is_control(key, 'r') {
+        if !ui.switcher.archived
+            && let Some(project) = live.get(ui.switcher.selected)
+        {
+            ui.open_prompt(Prompt::rename(
+                PromptKind::RenameProject,
+                PromptTarget::Project(project.id),
+                "rename project: ",
+                project.name.clone(),
+            ));
         }
         return Action::None;
     }
@@ -324,8 +355,7 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         return Action::LoadArchives;
     }
     if is_control(key, 'n') || is_plain_char(key, 'n') {
-        ui.prompt = Some(Prompt::new(PromptKind::NewMemory, "new memory title: ", ""));
-        ui.mode = Mode::Prompt;
+        ui.open_prompt(Prompt::new(PromptKind::NewMemory, "new memory title: ", ""));
         return Action::None;
     }
 
@@ -367,6 +397,20 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         return Action::None;
     }
 
+    if is_control(key, 'r') {
+        if !ui.memory.archived
+            && let Some((slug, title)) = live.get(ui.memory.selected)
+        {
+            ui.open_prompt(Prompt::rename(
+                PromptKind::RenameMemory,
+                PromptTarget::Memory(slug.clone()),
+                "rename memory: ",
+                title.clone(),
+            ));
+        }
+        return Action::None;
+    }
+
     let mut read = false;
     match key.code {
         KeyCodeMsg::Up | KeyCodeMsg::Char('k') => {
@@ -389,7 +433,11 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
                 }
                 return Action::None;
             }
-            read = true;
+            if let Some((slug, _)) = live.get(ui.memory.selected) {
+                ui.memory.scroll = 0;
+                return Action::EditMemory(slug.clone());
+            }
+            return Action::None;
         }
         _ => {}
     }
@@ -436,6 +484,39 @@ fn handle_help(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     Action::None
 }
 
+fn handle_integrations(ui: &mut UiState, key: &KeyEventMsg) -> Action {
+    if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
+        ui.pop_screen();
+        return Action::None;
+    }
+    let count = PaneIntegration::ALL.len();
+    if matches!(key.code, KeyCodeMsg::Up) || is_plain_char(key, 'k') {
+        if let Some(picker) = ui.pane_picker.as_mut() {
+            picker.selected = picker.selected.saturating_sub(1);
+        }
+        return Action::None;
+    }
+    if matches!(key.code, KeyCodeMsg::Down) || is_plain_char(key, 'j') {
+        if let Some(picker) = ui.pane_picker.as_mut() {
+            picker.selected = (picker.selected + 1).min(count - 1);
+        }
+        return Action::None;
+    }
+    if matches!(key.code, KeyCodeMsg::Enter) {
+        let Some(picker) = ui.pane_picker.take() else {
+            ui.pop_screen();
+            return Action::None;
+        };
+        let integration = PaneIntegration::ALL[picker.selected.min(count - 1)];
+        ui.pop_screen();
+        return Action::OpenPane {
+            request: picker.request,
+            integration,
+        };
+    }
+    Action::None
+}
+
 fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     let Some(kind) = ui.prompt.as_ref().map(|prompt| prompt.kind) else {
         ui.mode = Mode::Normal;
@@ -452,14 +533,29 @@ fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     match key.code {
         KeyCodeMsg::Enter => {
             let value = prompt.text().trim().to_owned();
+            let target = prompt.target.clone();
             ui.prompt = None;
             if value.is_empty() {
                 ui.pop_screen();
                 return Action::None;
             }
             return match kind {
-                PromptKind::NewProject => Action::CreateProject(value),
+                PromptKind::NewProject => Action::BeginCreateProject(value),
                 PromptKind::NewMemory => Action::CreateMemory(value),
+                PromptKind::RenameProject => match target {
+                    Some(PromptTarget::Project(id)) => Action::RenameProject { id, name: value },
+                    _ => {
+                        ui.pop_screen();
+                        Action::None
+                    }
+                },
+                PromptKind::RenameMemory => match target {
+                    Some(PromptTarget::Memory(slug)) => Action::RenameMemory { slug, title: value },
+                    _ => {
+                        ui.pop_screen();
+                        Action::None
+                    }
+                },
             };
         }
         KeyCodeMsg::Backspace => prompt.backspace(),
@@ -518,10 +614,18 @@ mod tests {
         let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
-            .create_project(dir.path().to_path_buf(), Some("api".into()))
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
             .unwrap();
         session
-            .create_project(dir.path().to_path_buf(), Some("web".into()))
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("web".into()),
+                PaneIntegration::Bash,
+            )
             .unwrap();
         let ui = UiState::new(dir.path().to_path_buf());
         (dir, session, ui)
@@ -566,18 +670,168 @@ mod tests {
     }
 
     #[test]
+    fn canceling_the_project_prompt_returns_to_projects() {
+        let (dir, session, mut ui) = session();
+        handle_key(&mut ui, &session, &ctrl('v'));
+        handle_key(&mut ui, &session, &ctrl('t'));
+        assert_eq!(ui.mode, Mode::Projects);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n')));
+        assert_eq!(ui.mode, Mode::Prompt);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::Projects);
+        drop(dir);
+    }
+
+    #[test]
+    fn c_r_renames_the_selected_project() {
+        let (dir, session, mut ui) = session();
+        handle_key(&mut ui, &session, &ctrl('v'));
+        handle_key(&mut ui, &session, &ctrl('t'));
+        handle_key(&mut ui, &session, &ctrl('r'));
+        assert_eq!(ui.mode, Mode::Prompt);
+        let prompt = ui.prompt.as_ref().unwrap();
+        assert_eq!(prompt.kind, PromptKind::RenameProject);
+        assert_eq!(prompt.text(), "web");
+        handle_key(&mut ui, &session, &ctrl('u'));
+        for ch in "renamed".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter));
+        let Action::RenameProject { id, name } = action else {
+            panic!("expected rename action");
+        };
+        assert_eq!(name, "renamed");
+        assert_eq!(
+            session
+                .projects()
+                .iter()
+                .find(|project| project.id == id)
+                .unwrap()
+                .name,
+            "web"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn c_r_renames_the_selected_memory() {
+        let (dir, session, mut ui) = session();
+        ui.open_memory();
+        ui.memory.docs.push(crate::memory::DocSummary {
+            slug: "note".into(),
+            title: "Note".into(),
+            kind: crate::memory::DocKind::Note,
+            tags: Vec::new(),
+            created: "2026-01-01T00:00:00Z".into(),
+            updated: "2026-01-01T00:00:00Z".into(),
+            author: "user".into(),
+        });
+        handle_key(&mut ui, &session, &ctrl('r'));
+        assert_eq!(ui.mode, Mode::Prompt);
+        assert_eq!(ui.prompt.as_ref().unwrap().kind, PromptKind::RenameMemory);
+        assert_eq!(ui.prompt.as_ref().unwrap().text(), "Note");
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::RenameMemory {
+                slug: "note".into(),
+                title: "Note".into(),
+            }
+        );
+        ui.pop_screen();
+        assert_eq!(ui.mode, Mode::Memory);
+        ui.memory.archived = true;
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('r')), Action::None);
+        drop(dir);
+    }
+
+    #[test]
+    fn help_scrolls_and_closes() {
+        let (dir, session, mut ui) = session();
+        ui.open_help();
+        assert_eq!(ui.help_scroll, 0);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.help_scroll, 1);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.help_scroll, 11);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Home));
+        assert_eq!(ui.help_scroll, 0);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::End));
+        assert_eq!(ui.help_scroll, u16::MAX);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::Normal);
+        drop(dir);
+    }
+
+    #[test]
+    fn pane_picker_navigation_and_cancel() {
+        let (dir, session, mut ui) = session();
+        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
+        assert_eq!(ui.mode, Mode::Integrations);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 1);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 2);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 2);
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::OpenPane {
+                request: PaneRequest::Split(Direction::Down),
+                integration: PaneIntegration::Emacs,
+            }
+        );
+        assert_eq!(ui.mode, Mode::Normal);
+
+        ui.open_pane_picker(PaneRequest::Split(Direction::Right));
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::Normal);
+        assert!(ui.pane_picker.is_none());
+
+        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
+        handle_key(&mut ui, &session, &ctrl('v'));
+        assert!(ui.prefix);
+        assert_eq!(
+            handle_key(&mut ui, &session, &ctrl('d')),
+            Action::CloseClient
+        );
+        drop(dir);
+    }
+
+    #[test]
     fn split_and_focus_bindings() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('2'))),
-            Action::Split(Direction::Down)
+            Action::None
         );
+        assert_eq!(ui.mode, Mode::Integrations);
+        assert_eq!(
+            ui.pane_picker.as_ref().unwrap().request,
+            PaneRequest::Split(Direction::Down)
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::OpenPane {
+                request: PaneRequest::Split(Direction::Down),
+                integration: PaneIntegration::Bash,
+            }
+        );
+        assert_eq!(ui.mode, Mode::Normal);
+
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('3'))),
-            Action::Split(Direction::Right)
+            Action::None
         );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::OpenPane {
+                request: PaneRequest::Split(Direction::Right),
+                integration: PaneIntegration::Bash,
+            }
+        );
+
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Up)),
@@ -706,6 +960,38 @@ mod tests {
     }
 
     #[test]
+    fn memory_prompt_pops_back_to_the_memory_panel() {
+        let (dir, session, mut ui) = session();
+        ui.open_memory();
+        handle_key(&mut ui, &session, &ctrl('n'));
+        assert_eq!(ui.mode, Mode::Prompt);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::Memory);
+        assert!(ui.prompt.is_none());
+        drop(dir);
+    }
+
+    #[test]
+    fn enter_edits_the_selected_memory() {
+        let (dir, session, mut ui) = session();
+        ui.open_memory();
+        ui.memory.docs.push(crate::memory::DocSummary {
+            slug: "note".into(),
+            title: "Note".into(),
+            kind: crate::memory::DocKind::Note,
+            tags: Vec::new(),
+            created: "2026-01-01T00:00:00Z".into(),
+            updated: "2026-01-01T00:00:00Z".into(),
+            author: "user".into(),
+        });
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::EditMemory("note".into())
+        );
+        drop(dir);
+    }
+
+    #[test]
     fn prompt_accepts_a_directory() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
@@ -713,7 +999,7 @@ mod tests {
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n')));
         assert_eq!(ui.mode, Mode::Prompt);
         let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter));
-        assert!(matches!(action, Action::CreateProject(_)));
+        assert!(matches!(action, Action::BeginCreateProject(_)));
         drop(dir);
     }
 }

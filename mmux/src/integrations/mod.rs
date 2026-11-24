@@ -1,11 +1,12 @@
-//! Read-only probes for well-known programs that can host mmux agents.
+//! Integration checks and pane launchers.
 //!
-//! Integrations never edit another program's configuration. They report a
-//! verdict that the daemon logs and the TUI can show, together with copy-paste
-//! remediation.
+//! Probes are read-only and never edit another program's configuration. Pane
+//! launchers describe the programs a new pane can open.
 
+pub mod pane;
 pub mod pi;
 
+pub use pane::PaneIntegration;
 pub use pi::{IntegrationStatus, MemoryReadiness};
 
 /// Probes every integration. Cheap enough to run once at daemon start.

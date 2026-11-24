@@ -11,12 +11,17 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::integrations;
-use crate::memory::{Author, DocKind, Filters, Memory, NewDoc, Workspace};
-use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, write_message};
-use crate::session::{ProjectId, Session, SessionEvent};
+use crate::integrations::PaneIntegration;
+use crate::memory::{Author, DocKind, Filters, Memory, NewDoc, Update, Workspace};
+use crate::protocol::{
+    ClientMessage, MouseButton, MouseEventMsg, MouseKind, PROTOCOL_VERSION, ServerMessage,
+    write_message,
+};
+use crate::session::layout::Direction;
+use crate::session::{PaneId, ProjectId, Session, SessionEvent};
 mod tty;
 
-use crate::ui::{self, Action, ArchivedProjectItem, Mode, UiState, input::handle_key};
+use crate::ui::{self, Action, ArchivedProjectItem, Mode, PaneRequest, UiState, input::handle_key};
 use tty::Tty;
 
 type ClientId = u64;
@@ -44,6 +49,10 @@ enum ControlEvent {
         rows: u16,
         cols: u16,
     },
+    Mouse {
+        id: ClientId,
+        mouse: MouseEventMsg,
+    },
     Gone {
         id: ClientId,
     },
@@ -55,6 +64,7 @@ struct Client {
     tx: Outbound,
     tty: Tty,
     needs_redraw: bool,
+    drag_pane: Option<PaneId>,
     /// Each client has its own screen (project selector, help, memory, panes)
     /// while the session below it is shared.
     ui: UiState,
@@ -67,6 +77,7 @@ pub struct Server {
     control_tx: mpsc::UnboundedSender<ControlEvent>,
     control_rx: Option<mpsc::UnboundedReceiver<ControlEvent>>,
     memory: Option<Arc<Memory>>,
+    editor: PaneIntegration,
     workspace_root: PathBuf,
     integration_warning: Option<String>,
     view_size: (u16, u16),
@@ -86,6 +97,9 @@ impl Server {
             .into_iter()
             .find_map(|status| status.readiness.message());
         let view_size = (config.terminal.rows, config.terminal.cols);
+        let editor = PaneIntegration::parse(&config.memory.editor)
+            .filter(|integration| integration.can_edit_files())
+            .unwrap_or(PaneIntegration::Emacs);
         let memory_count = memory
             .as_ref()
             .map_or(0, |memory| count_memories(&session, memory));
@@ -96,6 +110,7 @@ impl Server {
             control_tx,
             control_rx: Some(control_rx),
             memory,
+            editor,
             workspace_root,
             integration_warning,
             view_size,
@@ -182,6 +197,7 @@ impl Server {
                         tx,
                         tty: Tty::default(),
                         needs_redraw: true,
+                        drag_pane: None,
                         ui,
                     },
                 );
@@ -226,7 +242,7 @@ impl Server {
                         }
                         self.dirty = true;
                     }
-                    Mode::Projects | Mode::Memory | Mode::Help => {}
+                    Mode::Projects | Mode::Memory | Mode::Help | Mode::Integrations => {}
                 }
             }
             ControlEvent::Resize { id, rows, cols } => {
@@ -244,6 +260,7 @@ impl Server {
                 self.clients.remove(&id);
                 self.recompute_size();
             }
+            ControlEvent::Mouse { id, mouse } => self.handle_mouse(id, mouse),
         }
     }
 
@@ -254,6 +271,91 @@ impl Server {
                     self.dirty = true;
                 }
             }
+        }
+    }
+
+    fn handle_mouse(&mut self, id: ClientId, mouse: MouseEventMsg) {
+        let Some(mode) = self.clients.get(&id).map(|client| client.ui.mode) else {
+            return;
+        };
+        if mode != Mode::Normal {
+            return;
+        }
+        let content = self.content_area();
+        let Some(project) = self.session.active_project() else {
+            return;
+        };
+        let rects = project.geometry(content);
+        let target = pane_at(&rects, mouse.column, mouse.row);
+        let drag = self.clients.get(&id).and_then(|client| client.drag_pane);
+        let (pane_id, rect) = match mouse.kind {
+            MouseKind::Down => {
+                let Some(hit) = target else {
+                    return;
+                };
+                if self.session.focus_pane(hit.0) {
+                    self.dirty = true;
+                }
+                if mouse.button == MouseButton::Left
+                    && let Some(client) = self.clients.get_mut(&id)
+                {
+                    client.drag_pane = Some(hit.0);
+                }
+                hit
+            }
+            MouseKind::Drag => {
+                let Some(pane_id) = drag else {
+                    return;
+                };
+                let Some(rect) = pane_rect(&rects, pane_id) else {
+                    return;
+                };
+                (pane_id, rect)
+            }
+            MouseKind::Up => {
+                let hit = drag
+                    .and_then(|pane_id| pane_rect(&rects, pane_id).map(|rect| (pane_id, rect)))
+                    .or(target);
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.drag_pane = None;
+                }
+                let Some(hit) = hit else {
+                    return;
+                };
+                hit
+            }
+            MouseKind::ScrollUp | MouseKind::ScrollDown => {
+                let Some(hit) = target else {
+                    return;
+                };
+                hit
+            }
+        };
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let Some(pane) = self
+            .session
+            .active_project()
+            .and_then(|project| project.panes.get(&pane_id))
+            .cloned()
+        else {
+            return;
+        };
+        let mouse_enabled = pane.with_screen(|screen| {
+            screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+        });
+        if !mouse_enabled {
+            return;
+        }
+        let right = rect.x.saturating_add(rect.width).saturating_sub(1);
+        let bottom = rect.y.saturating_add(rect.height).saturating_sub(1);
+        let column = mouse.column.clamp(rect.x, right) - rect.x + 1;
+        let row = mouse.row.clamp(rect.y, bottom) - rect.y + 1;
+        let report = mouse.sgr(column, row);
+        if let Err(err) = pane.write_input(report.as_bytes()) {
+            tracing::debug!(error = %err, "could not write mouse event to pane");
         }
     }
 
@@ -290,15 +392,35 @@ impl Server {
                 }
             }
             Action::CloseClient => self.close_client(client, "detached"),
-            Action::Split(direction) => {
-                if self.session.split_focused(direction).is_some() {
-                    self.session.save();
-                    self.resize();
-                    self.dirty = true;
-                } else {
-                    self.set_error(client, "could not split the focused pane");
+            Action::OpenPane {
+                request,
+                integration,
+            } => match request {
+                PaneRequest::NewProject { cwd } => {
+                    match self.session.create_project(cwd, None, integration) {
+                        Ok(project) => {
+                            self.refresh_memory_count();
+                            self.session.save();
+                            self.resize();
+                            if let Some(client) = self.clients.get_mut(&client) {
+                                client.ui.reset_to_project();
+                            }
+                            self.set_status(client, format!("created project {}", project.name));
+                            self.dirty = true;
+                        }
+                        Err(err) => self.set_error(client, err.to_string()),
+                    }
                 }
-            }
+                PaneRequest::Split(direction) => {
+                    if self.session.split_focused(direction, integration).is_some() {
+                        self.session.save();
+                        self.resize();
+                        self.dirty = true;
+                    } else {
+                        self.set_error(client, "could not split the focused pane");
+                    }
+                }
+            },
             Action::ClosePane => {
                 if self.session.close_focused_pane() {
                     self.session.save();
@@ -320,25 +442,11 @@ impl Server {
                     self.dirty = true;
                 }
             }
-            Action::CreateProject(value) => match self.create_project(&value) {
-                Ok(name) => {
-                    self.refresh_memory_count();
-                    if let Some(client) = self.clients.get_mut(&client) {
-                        client.ui.reset_to_project();
-                    }
-                    self.set_status(client, format!("created project {name}"));
-                    self.dirty = true;
-                }
-                Err(err) => {
-                    if let Some(client) = self.clients.get_mut(&client) {
-                        client.ui.pop_screen();
-                    }
-                    self.set_error(client, err);
-                }
-            },
+            Action::BeginCreateProject(value) => self.begin_create_project(client, &value),
             Action::ArchiveProject(id) => self.archive_project(client, id),
             Action::RestoreProject(id) => self.restore_project(client, id),
             Action::DeleteProject(id) => self.delete_project(client, id),
+            Action::RenameProject { id, name } => self.rename_project(client, id, &name),
             Action::CreateMemory(title) => self.create_memory(client, &title),
             Action::ArchiveMemory(slug) => self.archive_memory(client, &slug),
             Action::RestoreMemory(id) => self.restore_memory(client, &id),
@@ -353,23 +461,81 @@ impl Server {
                 self.load_memory_doc_for(client, &slug);
                 self.dirty = true;
             }
+            Action::EditMemory(slug) => self.edit_memory(client, &slug),
+            Action::RenameMemory { slug, title } => self.rename_memory(client, &slug, &title),
         }
     }
 
-    fn create_project(&mut self, value: &str) -> Result<String, String> {
+    fn begin_create_project(&mut self, client: ClientId, value: &str) {
+        let resolved = self.resolve_project_path(value);
+        self.pop_prompt(client);
+        match resolved {
+            Ok(cwd) => {
+                if let Some(client) = self.clients.get_mut(&client) {
+                    client.ui.open_pane_picker(PaneRequest::NewProject { cwd });
+                }
+                self.dirty = true;
+            }
+            Err(err) => self.set_error(client, err),
+        }
+    }
+
+    fn pop_prompt(&mut self, client: ClientId) {
+        if let Some(client) = self.clients.get_mut(&client)
+            && client.ui.mode == Mode::Prompt
+        {
+            client.ui.pop_screen();
+        }
+    }
+
+    fn rename_project(&mut self, client: ClientId, id: ProjectId, name: &str) {
+        let renamed = self.session.rename_project(id, name);
+        self.pop_prompt(client);
+        match renamed {
+            Ok(project) => {
+                self.session.save();
+                self.set_status(client, format!("renamed project {}", project.name));
+                self.dirty = true;
+            }
+            Err(err) => self.set_error(client, err.to_string()),
+        }
+    }
+
+    fn rename_memory(&mut self, client: ClientId, slug: &str, title: &str) {
+        self.pop_prompt(client);
+        let Some((memory, workspace)) = self.memory_context(client, false) else {
+            return;
+        };
+        match memory.update(
+            &workspace,
+            slug,
+            Update {
+                title: Some(title.to_owned()),
+                ..Default::default()
+            },
+        ) {
+            Ok(doc) => {
+                self.reload_memory_for(client);
+                self.select_memory(client, &doc.slug);
+                self.load_memory_preview_for(client);
+                self.set_status(client, format!("renamed memory {}", doc.title));
+                self.dirty = true;
+            }
+            Err(err) => self.set_memory_error(client, err.to_string()),
+        }
+    }
+
+    fn resolve_project_path(&self, value: &str) -> Result<PathBuf, String> {
         let mut path = crate::fsutil::expand_tilde(Path::new(value));
         if !path.is_absolute() {
             path = self.workspace_root.join(path);
         }
         let path =
             std::fs::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let project = self
-            .session
-            .create_project(path, None)
-            .map_err(|err| err.to_string())?;
-        self.session.save();
-        self.resize();
-        Ok(project.name)
+        if !path.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        Ok(path)
     }
 
     fn archive_project(&mut self, client: ClientId, id: ProjectId) {
@@ -529,6 +695,7 @@ impl Server {
     }
 
     fn create_memory(&mut self, client: ClientId, title: &str) {
+        self.pop_prompt(client);
         let Some((memory, workspace)) = self.memory_context(client, true) else {
             return;
         };
@@ -544,7 +711,6 @@ impl Server {
         ) {
             Ok(doc) => {
                 if let Some(c) = self.clients.get_mut(&client) {
-                    c.ui.pop_screen();
                     c.ui.memory.archived = false;
                     c.ui.memory.filter.clear();
                     c.ui.memory.filter_editing = false;
@@ -553,6 +719,7 @@ impl Server {
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
                 self.select_memory(client, &doc.slug);
+                self.refresh_memory_count();
                 self.set_status(client, format!("created memory {}", doc.slug));
                 self.dirty = true;
             }
@@ -715,8 +882,7 @@ impl Server {
         if let Some(client) = self.clients.get_mut(&id)
             && let Some(index) = client
                 .ui
-                .memory
-                .docs
+                .visible_docs()
                 .iter()
                 .position(|doc| doc.slug == slug)
         {
@@ -740,6 +906,41 @@ impl Server {
         if let Some(client) = self.clients.get_mut(&id) {
             client.ui.set_memory_error(message);
         }
+    }
+
+    fn edit_memory(&mut self, client: ClientId, slug: &str) {
+        let Some((memory, workspace)) = self.memory_context(client, false) else {
+            return;
+        };
+        let path = match memory.doc_path(&workspace, slug) {
+            Ok(path) => path,
+            Err(err) => {
+                self.set_memory_error(client, err.to_string());
+                return;
+            }
+        };
+        if !path.is_file() {
+            self.set_memory_error(
+                client,
+                format!("memory document not found: {}", path.display()),
+            );
+            return;
+        }
+        if self
+            .session
+            .split_focused_with_file(Direction::Right, self.editor, &path)
+            .is_none()
+        {
+            self.set_memory_error(client, "could not open the memory for editing");
+            return;
+        }
+        self.session.save();
+        self.resize();
+        self.dirty = true;
+        if let Some(client) = self.clients.get_mut(&client) {
+            client.ui.reset_to_project();
+        }
+        self.set_status(client, format!("editing memory {slug}"));
     }
 
     fn load_memory_preview_for(&mut self, id: ClientId) {
@@ -825,6 +1026,24 @@ impl Server {
             self.recompute_size();
         }
     }
+}
+
+fn pane_at(rects: &[(PaneId, Rect)], column: u16, row: u16) -> Option<(PaneId, Rect)> {
+    rects.iter().copied().find(|(_, rect)| {
+        rect.width > 0
+            && rect.height > 0
+            && column >= rect.x
+            && column < rect.x.saturating_add(rect.width)
+            && row >= rect.y
+            && row < rect.y.saturating_add(rect.height)
+    })
+}
+
+fn pane_rect(rects: &[(PaneId, Rect)], pane: PaneId) -> Option<Rect> {
+    rects
+        .iter()
+        .find(|(id, _)| *id == pane)
+        .map(|(_, rect)| *rect)
 }
 
 fn count_memories(session: &Session, memory: &Memory) -> usize {
@@ -920,6 +1139,11 @@ async fn connection(
                     break;
                 }
             }
+            Ok(Some(ClientMessage::Mouse { mouse })) => {
+                if control_tx.send(ControlEvent::Mouse { id, mouse }).is_err() {
+                    break;
+                }
+            }
             Ok(Some(ClientMessage::Resize { rows, cols })) => {
                 if control_tx
                     .send(ControlEvent::Resize {
@@ -960,5 +1184,32 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_at_ignores_gaps_and_outside_cells() {
+        let rects = [
+            (PaneId::new(1), Rect::new(0, 0, 10, 5)),
+            (PaneId::new(2), Rect::new(11, 0, 10, 5)),
+        ];
+        assert_eq!(
+            pane_at(&rects, 0, 0).map(|(id, _)| id),
+            Some(PaneId::new(1))
+        );
+        assert_eq!(
+            pane_at(&rects, 9, 4).map(|(id, _)| id),
+            Some(PaneId::new(1))
+        );
+        assert!(pane_at(&rects, 10, 0).is_none());
+        assert_eq!(
+            pane_at(&rects, 20, 4).map(|(id, _)| id),
+            Some(PaneId::new(2))
+        );
+        assert!(pane_at(&rects, 0, 5).is_none());
     }
 }

@@ -9,15 +9,19 @@ use std::path::Path;
 use anyhow::Context;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    KeyModifiers, MouseButton as CtMouseButton, MouseEvent, MouseEventKind,
 };
+use crossterm::style::Print;
 use crossterm::{cursor, execute, terminal};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ClientMessage, KeyCodeMsg, KeyEventMsg, KeyModifiers as KeyMods, PROTOCOL_VERSION,
-    ServerMessage, read_message, write_message,
+    ClientMessage, KeyCodeMsg, KeyEventMsg, KeyModifiers as KeyMods, MouseButton, MouseEventMsg,
+    MouseKind, PROTOCOL_VERSION, ServerMessage, read_message, write_message,
 };
+
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
 pub async fn run(socket: &Path) -> anyhow::Result<()> {
     let stream = UnixStream::connect(socket)
@@ -29,7 +33,9 @@ pub async fn run(socket: &Path) -> anyhow::Result<()> {
 pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
     // crossterm reports `(columns, rows)`; mmux's protocol uses rows first.
     let (rows, cols) = dimensions(terminal::size().context("could not read the terminal size")?);
-    let mut guard = TerminalGuard::enter()?;
+    let (gpm_tx, mut gpm_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut gpm_active = start_gpm(gpm_tx);
+    let mut guard = TerminalGuard::enter(!gpm_active)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     write_message(
@@ -106,6 +112,13 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
                             .await
                             .context("could not send paste")?;
                     }
+                    Event::Mouse(mouse) => {
+                        if let Some(mouse) = convert_mouse(mouse) {
+                            write_message(&mut writer, &ClientMessage::Mouse { mouse })
+                                .await
+                                .context("could not send mouse input")?;
+                        }
+                    }
                     Event::Resize(cols, rows) => {
                         let (rows, cols) = dimensions((cols, rows));
                         write_message(&mut writer, &ClientMessage::Resize { rows, cols })
@@ -130,6 +143,16 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
                     None => break,
                 }
             }
+            mouse = gpm_rx.recv(), if gpm_active => {
+                match mouse {
+                    Some(mouse) => {
+                        write_message(&mut writer, &ClientMessage::Mouse { mouse })
+                            .await
+                            .context("could not send mouse input")?;
+                    }
+                    None => gpm_active = false,
+                }
+            }
         }
     }
 
@@ -146,7 +169,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> anyhow::Result<Self> {
+    fn enter(mouse: bool) -> anyhow::Result<Self> {
         terminal::enable_raw_mode().context("could not enable raw mode")?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(
@@ -159,6 +182,10 @@ impl TerminalGuard {
             let _ = terminal::disable_raw_mode();
             return Err(err).context("could not initialise the terminal");
         }
+        if mouse && let Err(err) = execute!(io::stdout(), Print(MOUSE_ON)) {
+            Self { active: true }.restore();
+            return Err(err).context("could not enable mouse reporting");
+        }
         Ok(Self { active: true })
     }
 
@@ -170,6 +197,7 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         let _ = execute!(
             stdout,
+            Print(MOUSE_OFF),
             DisableBracketedPaste,
             terminal::Clear(terminal::ClearType::All),
             terminal::LeaveAlternateScreen,
@@ -189,6 +217,151 @@ impl Drop for TerminalGuard {
 /// Converts crossterm's `(columns, rows)` pair to the protocol's `(rows, cols)`.
 fn dimensions((cols, rows): (u16, u16)) -> (u16, u16) {
     (rows, cols)
+}
+
+fn convert_mouse(event: MouseEvent) -> Option<MouseEventMsg> {
+    let (kind, button) = match event.kind {
+        MouseEventKind::Down(button) => (MouseKind::Down, convert_button(button)),
+        MouseEventKind::Up(button) => (MouseKind::Up, convert_button(button)),
+        MouseEventKind::Drag(button) => (MouseKind::Drag, convert_button(button)),
+        MouseEventKind::ScrollUp => (MouseKind::ScrollUp, MouseButton::None),
+        MouseEventKind::ScrollDown => (MouseKind::ScrollDown, MouseButton::None),
+        _ => return None,
+    };
+    Some(MouseEventMsg {
+        kind,
+        column: event.column,
+        row: event.row,
+        button,
+        modifiers: convert_modifiers(event.modifiers),
+    })
+}
+
+fn convert_modifiers(modifiers: KeyModifiers) -> KeyMods {
+    KeyMods {
+        control: modifiers.contains(KeyModifiers::CONTROL),
+        alt: modifiers.contains(KeyModifiers::ALT),
+        shift: modifiers.contains(KeyModifiers::SHIFT),
+    }
+}
+
+fn convert_button(button: CtMouseButton) -> MouseButton {
+    match button {
+        CtMouseButton::Left => MouseButton::Left,
+        CtMouseButton::Right => MouseButton::Right,
+        CtMouseButton::Middle => MouseButton::Middle,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_gpm(tx: tokio::sync::mpsc::UnboundedSender<MouseEventMsg>) -> bool {
+    use std::io::Read;
+
+    if std::env::var("TERM").as_deref() != Ok("linux") {
+        return false;
+    }
+    let Some(vc) = gpm_vc() else {
+        return false;
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect("/dev/gpmctl") else {
+        return false;
+    };
+    let mut connect = Vec::with_capacity(16);
+    for field in [u16::MAX, 0, 0, u16::MAX] {
+        connect.extend_from_slice(&field.to_ne_bytes());
+    }
+    connect.extend_from_slice(&(std::process::id() as i32).to_ne_bytes());
+    connect.extend_from_slice(&vc.to_ne_bytes());
+    if stream.write_all(&connect).is_err() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("mmux-gpm".into())
+        .spawn(move || {
+            let mut bytes = [0u8; 28];
+            loop {
+                if stream.read_exact(&mut bytes).is_err() {
+                    break;
+                }
+                if let Some(mouse) = parse_gpm(&bytes)
+                    && tx.send(mouse).is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_gpm(_tx: tokio::sync::mpsc::UnboundedSender<MouseEventMsg>) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn gpm_vc() -> Option<i32> {
+    let path = std::fs::read_link("/proc/self/fd/0").ok()?;
+    let name = path.file_name()?.to_str()?;
+    name.strip_prefix("tty")?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_gpm(bytes: &[u8; 28]) -> Option<MouseEventMsg> {
+    let buttons = bytes[0];
+    let modifiers = bytes[1];
+    let x = i16::from_ne_bytes([bytes[8], bytes[9]]);
+    let y = i16::from_ne_bytes([bytes[10], bytes[11]]);
+    let event_type = u32::from_ne_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let wheel = i16::from_ne_bytes([bytes[26], bytes[27]]);
+    let column = (x.max(1) - 1) as u16;
+    let row = (y.max(1) - 1) as u16;
+    let modifiers = KeyMods {
+        control: modifiers & 4 != 0,
+        alt: modifiers & 8 != 0,
+        shift: modifiers & 1 != 0,
+    };
+    let scroll = if wheel > 0 {
+        Some(MouseKind::ScrollUp)
+    } else if wheel < 0 {
+        Some(MouseKind::ScrollDown)
+    } else if buttons & 16 != 0 {
+        Some(MouseKind::ScrollUp)
+    } else if buttons & 32 != 0 {
+        Some(MouseKind::ScrollDown)
+    } else {
+        None
+    };
+    if let Some(kind) = scroll {
+        return Some(MouseEventMsg {
+            kind,
+            column,
+            row,
+            button: MouseButton::None,
+            modifiers,
+        });
+    }
+    let kind = match event_type & 0x0f {
+        4 => MouseKind::Down,
+        8 => MouseKind::Up,
+        2 => MouseKind::Drag,
+        _ => return None,
+    };
+    let button = if buttons & 4 != 0 {
+        MouseButton::Left
+    } else if buttons & 2 != 0 {
+        MouseButton::Middle
+    } else if buttons & 1 != 0 {
+        MouseButton::Right
+    } else {
+        MouseButton::None
+    };
+    Some(MouseEventMsg {
+        kind,
+        column,
+        row,
+        button,
+        modifiers,
+    })
 }
 
 fn convert_key(key: KeyEvent) -> KeyEventMsg {
@@ -213,14 +386,7 @@ fn convert_key(key: KeyEvent) -> KeyEventMsg {
         KeyCode::Null => KeyCodeMsg::Null,
         _ => KeyCodeMsg::Other,
     };
-    KeyEventMsg::new(
-        code,
-        KeyMods {
-            control: key.modifiers.contains(KeyModifiers::CONTROL),
-            alt: key.modifiers.contains(KeyModifiers::ALT),
-            shift: key.modifiers.contains(KeyModifiers::SHIFT),
-        },
-    )
+    KeyEventMsg::new(code, convert_modifiers(key.modifiers))
 }
 
 #[cfg(test)]
@@ -229,6 +395,50 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn converts_mouse_events_to_protocol_messages() {
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(CtMouseButton::Left),
+            column: 7,
+            row: 3,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        let converted = convert_mouse(event).unwrap();
+        assert_eq!(converted.kind, MouseKind::Down);
+        assert_eq!(converted.button, MouseButton::Left);
+        assert_eq!(converted.column, 7);
+        assert_eq!(converted.row, 3);
+        assert!(converted.modifiers.control);
+        assert!(
+            convert_mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_gpm_click_and_scroll() {
+        let mut bytes = [0u8; 28];
+        bytes[0] = 4; // left button
+        bytes[8..10].copy_from_slice(&3i16.to_ne_bytes());
+        bytes[10..12].copy_from_slice(&4i16.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&4u32.to_ne_bytes());
+        let click = parse_gpm(&bytes).unwrap();
+        assert_eq!(click.kind, MouseKind::Down);
+        assert_eq!(click.button, MouseButton::Left);
+        assert_eq!((click.column, click.row), (2, 3));
+
+        bytes[0] = 0;
+        bytes[12..16].copy_from_slice(&1u32.to_ne_bytes());
+        bytes[26..28].copy_from_slice(&1i16.to_ne_bytes());
+        assert_eq!(parse_gpm(&bytes).unwrap().kind, MouseKind::ScrollUp);
     }
 
     #[test]

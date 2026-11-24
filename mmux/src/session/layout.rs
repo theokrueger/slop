@@ -136,7 +136,7 @@ impl Layout {
     pub fn to_config(&self, panes: &HashMap<PaneId, PaneConfig>) -> LayoutConfig {
         match self {
             Layout::Leaf(pane) => LayoutConfig::Leaf {
-                pane: panes.get(pane).cloned().unwrap_or_else(PaneConfig::shell),
+                pane: panes.get(pane).cloned().unwrap_or_default(),
             },
             Layout::Split {
                 axis,
@@ -387,12 +387,13 @@ mod tests {
         let mut layout = Layout::leaf(id(1));
         layout.split(id(1), Axis::Vertical, id(2), false);
         let mut panes = HashMap::new();
-        panes.insert(id(1), PaneConfig::shell());
+        panes.insert(id(1), PaneConfig::default());
         panes.insert(
             id(2),
             PaneConfig {
                 command: vec!["pi".into()],
                 env: Default::default(),
+                ..Default::default()
             },
         );
         let config = layout.to_config(&panes);

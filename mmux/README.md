@@ -79,15 +79,33 @@ literal `C-v` to the terminal.
 | `C-v C-g` | cancel the prefix |
 | `C-v C-v` | send `C-v` to the focused pane |
 | `C-v 0` | close the focused pane |
-| `C-v 2` | split below the focused pane |
-| `C-v 3` | split to the right of the focused pane |
+| `C-v 2` | open an integration below the focused pane |
+| `C-v 3` | open an integration to the right of the focused pane |
 | `C-v Up/Down/Left/Right` | move focus between panes (Ctrl optional) |
+
+### Mouse
+
+While attached, mmux enables terminal mouse reporting. On a bare Linux console
+it talks to GPM directly through `/dev/gpmctl` when `TERM=linux` and the gpm
+service is running; otherwise it uses normal terminal mouse reports.
+
+Clicking a pane focuses it. Clicks, drags, and wheel scrolling are forwarded to
+the pane under the cursor in pane-local coordinates, but only when that pane's
+application has enabled SGR mouse reporting (for example pi). A left-button
+drag stays in the pane where it started and is clamped to that pane, so text
+selection cannot span panes.
 
 All other keys, including arrows and function keys, are forwarded to the focused
 pane.
 
+Creating a project or splitting a pane opens the integration picker. The
+`bash` integration opens the configured shell (default `bash`); existing panes
+keep the shell they were opened with. `pi` opens pi with a session id owned by
+that pane and reused after daemon restarts; `emacs` opens `emacs -nw`.
+
 Each client has its own screen stack. Opening help, memory, the project
-switcher, or a prompt pushes a screen; `C-g` pops back to the previous one.
+switcher, the integration picker, or a prompt pushes a screen; `C-g` pops back
+to the previous one.
 Selecting a project from the switcher always starts a fresh stack with that
 project's pane screen.
 
@@ -96,27 +114,30 @@ edge. The focused pane's border is the accent color `#aa759f`; inactive
 pane borders are
 `#657b83`.
 
-The project switcher, memory panel, help dialog, and new-project prompt fill
-the screen above the persistent status bar; they are not floating modals.
+The project switcher, memory panel, help dialog, integration picker, and
+new-project prompt fill the screen above the persistent status bar; they are
+not floating modals.
 
 ### Project switcher
 
-Arrow keys select and `Enter` switches. `C-s` edits a live filter (`Enter`
-applies it, `C-g` clears it), `C-n` creates a project, `C-k` archives the
-selected project after a `y/n` confirmation, and `C-b` toggles the archived
-listing. In the archive, `Enter` restores the selected project after `y/n`
-and `C-k` deletes it permanently after `y/n`. `C-g` closes the switcher.
+Arrow keys select and `Enter` switches. `C-r` renames the selected project,
+`C-s` edits a live filter (`Enter` applies it, `C-g` clears it), `C-n` creates a
+project, `C-k` archives the selected project after a `y/n` confirmation, and
+`C-b` toggles the archived listing. In the archive, `Enter` restores the
+selected project after `y/n` and `C-k` deletes it permanently after `y/n`.
+`C-g` closes the switcher.
 
-New projects and split panes both start `$SHELL` in the project directory.
 
 ### Memory panel
 
 The panel lists documents for the active project's working directory and shows
-the selected document. Arrow keys select, `Enter` views, `C-s` edits a live
-filter, `C-n` creates a note, `C-k` archives the selected document after `y/n`,
-and `C-b` toggles the archived listing. In the archive, `Enter` restores the
-selected document after `y/n` and `C-k` deletes it permanently after `y/n`.
-`PgUp`/`PgDn` scroll the preview and `C-g` closes the panel.
+the selected document. Arrow keys select, `Enter` edits the selected document
+in the configured integration (default `emacs`), `C-r` renames the selected
+document, `C-s` edits a live filter, `C-n` creates a note, `C-k` archives the
+selected document after `y/n`, and `C-b` toggles the archived listing. In the
+archive, `Enter` restores the selected document after `y/n` and `C-k` deletes it
+permanently after `y/n`. `PgUp`/`PgDn` scroll the preview and `C-g` closes the
+panel.
 
 ## Project memory
 
@@ -178,12 +199,16 @@ cols = 100
 appearance = "dark"       # palette reported to programs that query colors
 
 [workspace]
-root = "~"                # default for the new-project path prompt
+root = "~"                # base for relative paths; fallback when no project is active
 
 [memory]
 enabled = true
 history_versions = 20      # revisions kept per document (0 disables)
 agent_writes = true       # allow MCP writes; reads are always allowed
+editor = "emacs"          # integration used to edit a memory document
+
+[integrations.bash]
+command = "bash"          # program behind the bash pane integration
 
 [integrations.pi]
 agent_dir = "~/.pi/agent" # read only; mmux never edits pi's config
@@ -194,27 +219,14 @@ State and memory live under `$XDG_STATE_HOME/mmux`; `--state-dir` /
 `$XDG_STATE_HOME/mmux/mmux.log`; under systemd use the journal. Logging is
 controlled by `RUST_LOG` (default `mmux=info`).
 
-## Upgrading from the web version
+## Terminal colors
 
-The previous browser-based mmux used the same config and state paths. On first
-start, mmux recognizes that configuration, keeps the terminal size/palette and
-workspace root it can map, and prints a one-line notice. Old pane commands are
-not carried over; panes run `$SHELL`. Regenerate a clean file when convenient:
-
-```sh
-mmux --print-default-config > ~/.config/mmux.toml
-```
-
-Old web projects under `$XDG_STATE_HOME/mmux/projects/` are migrated once into
-`session.json`; the old directory is left untouched. The four fixed slots are
-converted to nested split layouts. Old archived projects are not imported.
-
-## Truecolor over SSH
-
-mmux emits 24-bit RGB escape sequences and sets `COLORTERM=truecolor`, so it
-does not fall back to the 256-color palette. If the colors still look
-approximated over SSH, the outer terminal multiplexer is converting them. For
-tmux 3.2 and newer, enable RGB for the terminal you attach from:
+mmux emits 24-bit RGB escape sequences. It does not override `TERM` or
+`COLORTERM` for panes: child programs inherit the daemon's environment. Set
+those variables in the service or launching environment if you need a specific
+terminal capability. If colors look approximated over SSH, the outer terminal
+or multiplexer is converting them; for tmux 3.2 and newer, enable RGB for the
+terminal you attach from:
 
 ```tmux
 set -as terminal-features ",xterm-256color:RGB"
@@ -260,7 +272,7 @@ src/
   session/         projects, split layout, PTYs, vt100 screens
   ui/              key bindings, overlays, ratatui rendering
   memory/          plaintext vault, search, MCP server, CLI
-  integrations/    read-only probes (pi MCP readiness)
+  integrations/    pi readiness probe and pane launchers
   persistence.rs   session.json and project archive
 tests/daemon.rs    socket handshake, pane input, attach/detach, restart
 ```

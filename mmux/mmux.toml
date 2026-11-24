@@ -11,7 +11,7 @@ cols = 100
 appearance = "dark"
 
 [workspace]
-# Root used by the new-project directory prompt. `~` expands to $HOME.
+# Base for relative paths; fallback when no project is active.
 root = "~"
 
 [memory]
@@ -24,6 +24,12 @@ max_doc_bytes = 65536
 history_versions = 20
 # Allow agents to write through MCP. Reads are always allowed.
 agent_writes = true
+# Integration used to edit a memory document (must support files; emacs).
+editor = "emacs"
+
+[integrations.bash]
+# Program behind the "bash" pane integration; no arguments.
+command = "bash"
 
 [integrations.pi]
 # pi's config directory. mmux reads its mcp.json; it never writes it.

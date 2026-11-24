@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::memory::DocSummary;
 use crate::memory::ops::ArchivedSummary;
-use crate::session::{ProjectId, ProjectSummary};
+use crate::session::{ProjectId, ProjectSummary, layout::Direction};
 
 pub use input::Action;
 pub use input::handle_key;
@@ -25,6 +25,7 @@ pub enum Mode {
     Memory,
     Help,
     Prompt,
+    Integrations,
 }
 
 impl Mode {
@@ -32,9 +33,21 @@ impl Mode {
     pub fn is_fullscreen(self) -> bool {
         matches!(
             self,
-            Mode::Projects | Mode::Memory | Mode::Help | Mode::Prompt
+            Mode::Projects | Mode::Memory | Mode::Help | Mode::Prompt | Mode::Integrations
         )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneRequest {
+    NewProject { cwd: PathBuf },
+    Split(Direction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanePicker {
+    pub selected: usize,
+    pub request: PaneRequest,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,11 +104,20 @@ pub struct MemoryPanel {
 pub enum PromptKind {
     NewProject,
     NewMemory,
+    RenameProject,
+    RenameMemory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptTarget {
+    Project(ProjectId),
+    Memory(String),
 }
 
 #[derive(Debug, Clone)]
 pub struct Prompt {
     pub kind: PromptKind,
+    pub target: Option<PromptTarget>,
     pub label: String,
     pub value: Vec<char>,
     pub cursor: usize,
@@ -107,10 +129,22 @@ impl Prompt {
         let cursor = value.len();
         Self {
             kind,
+            target: None,
             label: label.into(),
             value,
             cursor,
         }
+    }
+
+    pub fn rename(
+        kind: PromptKind,
+        target: PromptTarget,
+        label: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let mut prompt = Self::new(kind, label, value);
+        prompt.target = Some(target);
+        prompt
     }
 
     pub fn text(&self) -> String {
@@ -162,6 +196,7 @@ pub struct UiState {
     pub switcher: ProjectSwitcher,
     pub memory: MemoryPanel,
     pub prompt: Option<Prompt>,
+    pub pane_picker: Option<PanePicker>,
     pub help_scroll: u16,
     pub stack: Vec<Mode>,
     pub prefix: bool,
@@ -177,6 +212,7 @@ impl UiState {
             switcher: ProjectSwitcher::default(),
             memory: MemoryPanel::default(),
             prompt: None,
+            pane_picker: None,
             help_scroll: 0,
             stack: vec![Mode::Normal],
             prefix: false,
@@ -207,12 +243,16 @@ impl UiState {
         self.mode = screen;
         self.prefix = false;
         self.prompt = None;
+        self.pane_picker = None;
         self.help_scroll = 0;
     }
 
     pub fn push_screen(&mut self, screen: Mode) {
         if self.mode == screen {
             return;
+        }
+        if self.mode == Mode::Integrations {
+            self.pane_picker = None;
         }
         self.stack.push(screen);
         self.mode = screen;
@@ -231,6 +271,7 @@ impl UiState {
             }
             Mode::Help => self.help_scroll = 0,
             Mode::Prompt => self.prompt = None,
+            Mode::Integrations => self.pane_picker = None,
             Mode::Normal => {}
         }
         self.prefix = false;
@@ -246,6 +287,7 @@ impl UiState {
         self.mode = Mode::Normal;
         self.prefix = false;
         self.prompt = None;
+        self.pane_picker = None;
         self.help_scroll = 0;
         self.switcher.filter_editing = false;
         self.switcher.pending = None;
@@ -286,6 +328,14 @@ impl UiState {
     pub fn open_prompt(&mut self, prompt: Prompt) {
         self.prompt = Some(prompt);
         self.push_screen(Mode::Prompt);
+    }
+
+    pub fn open_pane_picker(&mut self, request: PaneRequest) {
+        self.pane_picker = Some(PanePicker {
+            selected: 0,
+            request,
+        });
+        self.push_screen(Mode::Integrations);
     }
 
     pub fn close_overlay(&mut self) {

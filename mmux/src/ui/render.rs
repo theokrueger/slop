@@ -7,6 +7,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Widget, Wrap};
 
+use crate::integrations::PaneIntegration;
 use crate::memory::DocKind;
 use crate::session::{Project, Session};
 use crate::theme::ACCENT;
@@ -53,6 +54,10 @@ pub fn render(
                 None
             }
             Mode::Prompt => render_prompt(ui, content, &mut buffer),
+            Mode::Integrations => {
+                render_integrations(ui, session, content, &mut buffer);
+                None
+            }
             Mode::Normal => None,
         };
         if let Some(status) = status {
@@ -339,7 +344,13 @@ fn render_status(
             Mode::Projects => "[projects]",
             Mode::Memory => "[memory]",
             Mode::Help => "[help]",
-            Mode::Prompt => "[new project]",
+            Mode::Prompt => match ui.prompt.as_ref().map(|prompt| prompt.kind) {
+                Some(crate::ui::PromptKind::NewMemory) => "[new memory]",
+                Some(crate::ui::PromptKind::RenameProject) => "[rename project]",
+                Some(crate::ui::PromptKind::RenameMemory) => "[rename memory]",
+                _ => "[new project]",
+            },
+            Mode::Integrations => "[open pane]",
             Mode::Normal => "",
         }
     };
@@ -506,7 +517,7 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
     } else if ui.switcher.archived {
         "Enter restore | C-k delete | C-s filter | C-b back".to_owned()
     } else {
-        "C-n new | C-s filter | C-k archive | C-b archives".to_owned()
+        "C-r rename | C-n new | C-s filter | C-k archive | C-b archives".to_owned()
     };
     render_footer(buffer, chunks[2], &footer, false);
 }
@@ -581,7 +592,7 @@ fn render_memory(
     } else if ui.memory.archived {
         "Enter restore | C-k delete | C-s filter | C-b back".to_owned()
     } else {
-        "C-n new | C-s filter | C-k archive | C-b archives".to_owned()
+        "Enter edit | C-r rename | C-n new | C-s filter | C-k archive | C-b archives".to_owned()
     };
     render_footer(buffer, chunks[2], &footer, ui.memory.error.is_some());
 }
@@ -653,12 +664,45 @@ fn render_memory_preview(ui: &UiState, area: Rect, buffer: &mut Buffer) {
 }
 
 fn render_help(ui: &UiState, area: Rect, buffer: &mut Buffer) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    render_header(buffer, chunks[0], "help");
     let line_count = help::TEXT.lines().count() as u16;
-    let max_scroll = line_count.saturating_sub(area.height.max(1));
+    let max_scroll = line_count.saturating_sub(chunks[1].height.max(1));
     Paragraph::new(help::TEXT)
         .style(Style::default().fg(Color::Gray))
         .scroll((ui.help_scroll.min(max_scroll), 0))
-        .render(area, buffer);
+        .render(chunks[1], buffer);
+    render_footer(buffer, chunks[2], "Up/Down scroll | C-g close", false);
+}
+
+fn render_integrations(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    render_header(buffer, chunks[0], "open pane");
+    let items: Vec<ListItem> = PaneIntegration::ALL
+        .iter()
+        .map(|integration| ListItem::new(format!(" {}", integration.label(session.shell()))))
+        .collect();
+    let selected = ui.pane_picker.as_ref().map_or(0, |picker| picker.selected);
+    let mut state = ListState::default().with_selected(Some(selected));
+    StatefulWidget::render(
+        List::new(items)
+            .highlight_symbol("› ")
+            .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
+        chunks[1],
+        buffer,
+        &mut state,
+    );
+    render_footer(buffer, chunks[2], "Enter open | Esc cancel", false);
 }
 
 fn render_prompt(ui: &UiState, area: Rect, buffer: &mut Buffer) -> Option<(u16, u16)> {
@@ -699,7 +743,16 @@ fn render_prompt(ui: &UiState, area: Rect, buffer: &mut Buffer) -> Option<(u16, 
         Style::default().fg(Color::Gray),
     );
     let x = (input.x + 2 + (cursor - start) as u16).min(input.x + input.width.saturating_sub(1));
-    render_footer(buffer, chunks[3], "enter create | esc cancel", false);
+    let verb = match prompt.kind {
+        crate::ui::PromptKind::RenameProject | crate::ui::PromptKind::RenameMemory => "rename",
+        _ => "create",
+    };
+    render_footer(
+        buffer,
+        chunks[3],
+        &format!("enter {verb} | esc cancel"),
+        false,
+    );
     Some((x, input.y))
 }
 
@@ -723,7 +776,11 @@ mod tests {
         let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
-            .create_project(dir.path().to_path_buf(), Some("api".into()))
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
             .unwrap();
         (dir, session)
     }
@@ -809,11 +866,17 @@ mod tests {
         use crate::session::layout::Direction;
 
         let (dir, mut session) = session();
-        session.split_focused(Direction::Right).unwrap();
-        session.split_focused(Direction::Down).unwrap();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
+        session
+            .split_focused(Direction::Down, PaneIntegration::Bash)
+            .unwrap();
         let content = Rect::new(0, 0, 80, 23);
         session.focus_direction(Direction::Left, content);
-        session.split_focused(Direction::Down).unwrap();
+        session
+            .split_focused(Direction::Down, PaneIntegration::Bash)
+            .unwrap();
 
         let ui = UiState::new(dir.path().to_path_buf());
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
@@ -843,9 +906,13 @@ mod tests {
         use crate::session::layout::Direction;
 
         let (dir, mut session) = session();
-        session.split_focused(Direction::Right).unwrap();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
         session.focus_direction(Direction::Left, Rect::new(0, 0, 80, 23));
-        session.split_focused(Direction::Down).unwrap();
+        session
+            .split_focused(Direction::Down, PaneIntegration::Bash)
+            .unwrap();
 
         let ui = UiState::new(dir.path().to_path_buf());
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
@@ -863,16 +930,53 @@ mod tests {
     }
 
     #[test]
+    fn renders_the_integration_picker() {
+        let (dir, session) = session();
+        let mut ui = UiState::new(dir.path().to_path_buf());
+        ui.open_pane_picker(crate::ui::PaneRequest::Split(
+            crate::session::layout::Direction::Down,
+        ));
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let text = text(&rendered.buffer);
+        assert!(text.contains("open pane"), "{text}");
+        assert!(text.contains("bash"), "{text}");
+        assert!(text.contains("pi"), "{text}");
+        assert!(text.contains("emacs"), "{text}");
+        assert!(text.contains("Enter open"), "{text}");
+        drop(dir);
+    }
+
+    #[test]
+    fn renders_the_rename_prompt_label() {
+        let (dir, session) = session();
+        let mut ui = UiState::new(dir.path().to_path_buf());
+        ui.open_prompt(crate::ui::Prompt::rename(
+            crate::ui::PromptKind::RenameMemory,
+            crate::ui::PromptTarget::Memory("note".into()),
+            "rename memory: ",
+            "Note",
+        ));
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let text = text(&rendered.buffer);
+        assert!(text.contains("[rename memory]"), "{text}");
+        assert!(text.contains("rename memory:"), "{text}");
+        drop(dir);
+    }
+
+    #[test]
     fn renders_the_help_overlay() {
         let (dir, session) = session();
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.open_help();
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 30), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 40), 0, None);
         let text = text(&rendered.buffer);
+        assert_eq!(text.lines().next().unwrap_or_default().trim_end(), "help");
+        assert!(rendered.buffer[(0, 0)].modifier.contains(Modifier::BOLD));
         assert!(
             text.contains("C-v is the prefix for all mmux commands"),
             "{text}"
         );
+        assert!(text.contains("Up/Down scroll | C-g close"), "{text}");
         assert!(text.contains("open project switcher"), "{text}");
         assert!(text.contains("C-{0,2,3}"), "{text}");
         assert!(text.contains("C-g to cancel mmux actions"), "{text}");
@@ -908,7 +1012,11 @@ mod tests {
         let config = SessionConfig::new((24, 80), None);
         let mut session = Session::new(config, events);
         session
-            .create_project(dir.path().to_path_buf(), Some("api".into()))
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
             .unwrap();
         let pane = session.active_pane().unwrap();
         pane.write_input(b"printf 'PANE_MARKER\\n'\n").unwrap();

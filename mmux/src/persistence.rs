@@ -3,7 +3,7 @@
 //! restore starts fresh panes from these definitions; resolved `--session-id`
 //! values let programs that support them resume.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,13 +79,7 @@ pub fn load(state_dir: &Path) -> Result<Option<SessionRecord>> {
     let path = session_path(state_dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(record) = migrate_legacy_web_state(state_dir) {
-                save(state_dir, &record)?;
-                return Ok(Some(record));
-            }
-            return Ok(None);
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
     };
     let file: SessionFile =
@@ -114,136 +108,6 @@ pub fn load(state_dir: &Path) -> Result<Option<SessionRecord>> {
 pub struct SessionRecord {
     pub active: Option<Uuid>,
     pub projects: Vec<ProjectRecord>,
-}
-
-// Migration from the previous web multiplexer: read `projects/index.json` and
-// each project's four fixed slots once, then write `session.json` and leave the
-// old directory alone.
-
-#[derive(Debug, Deserialize)]
-struct LegacyIndex {
-    version: u32,
-    projects: Vec<Uuid>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LegacyProject {
-    version: u32,
-    id: Uuid,
-    name: String,
-    cwd: String,
-    #[serde(default)]
-    panes: Vec<LegacyPane>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LegacyPane {
-    #[serde(default)]
-    slot: String,
-    #[serde(default)]
-    command: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-}
-
-fn migrate_legacy_web_state(state_dir: &Path) -> Option<SessionRecord> {
-    let index_path = state_dir.join("projects").join("index.json");
-    let index: LegacyIndex = fs::read(&index_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<LegacyIndex>(&bytes).ok())?;
-    if index.version != 1 {
-        tracing::warn!(
-            path = %index_path.display(),
-            version = index.version,
-            "not migrating unsupported legacy project index"
-        );
-        return None;
-    }
-
-    let mut projects = Vec::new();
-    for id in index.projects {
-        let path = state_dir
-            .join("projects")
-            .join(id.to_string())
-            .join("project.json");
-        let project: LegacyProject = match fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<LegacyProject>(&bytes).ok())
-        {
-            Some(project) if project.id == id && project.version == 1 => project,
-            Some(_) => {
-                tracing::warn!(path = %path.display(), "legacy project id or version mismatch");
-                continue;
-            }
-            None => {
-                tracing::warn!(path = %path.display(), "could not read legacy project");
-                continue;
-            }
-        };
-        projects.push(ProjectRecord {
-            id: project.id,
-            name: project.name,
-            cwd: project.cwd,
-            layout: legacy_layout(project.panes),
-        });
-    }
-    if projects.is_empty() {
-        return None;
-    }
-    tracing::info!(
-        projects = projects.len(),
-        state = %state_dir.display(),
-        "migrated projects from the previous mmux"
-    );
-    Some(SessionRecord {
-        active: projects.first().map(|project| project.id),
-        projects,
-    })
-}
-
-fn legacy_layout(panes: Vec<LegacyPane>) -> LayoutConfig {
-    let mut top_left = None;
-    let mut top_right = None;
-    let mut bottom_left = None;
-    let mut bottom_right = None;
-    for pane in panes {
-        let config = PaneConfig {
-            command: pane.command,
-            env: pane.env,
-        };
-        match pane.slot.as_str() {
-            "top-left" => top_left = Some(config),
-            "top-right" => top_right = Some(config),
-            "bottom-left" => bottom_left = Some(config),
-            "bottom-right" => bottom_right = Some(config),
-            other => tracing::warn!(slot = other, "ignoring unknown legacy pane slot"),
-        }
-    }
-    let left = legacy_column(top_left, bottom_left);
-    let right = legacy_column(top_right, bottom_right);
-    match (left, right) {
-        (Some(first), Some(second)) => LayoutConfig::Split {
-            axis: AxisConfig::Vertical,
-            ratio: 50,
-            first: Box::new(first),
-            second: Box::new(second),
-        },
-        (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => LayoutConfig::Empty,
-    }
-}
-
-fn legacy_column(top: Option<PaneConfig>, bottom: Option<PaneConfig>) -> Option<LayoutConfig> {
-    match (top, bottom) {
-        (Some(first), Some(second)) => Some(LayoutConfig::Split {
-            axis: AxisConfig::Horizontal,
-            ratio: 50,
-            first: Box::new(LayoutConfig::Leaf { pane: first }),
-            second: Box::new(LayoutConfig::Leaf { pane: second }),
-        }),
-        (Some(pane), None) | (None, Some(pane)) => Some(LayoutConfig::Leaf { pane }),
-        (None, None) => None,
-    }
 }
 
 pub fn save(state_dir: &Path, record: &SessionRecord) -> Result<()> {
@@ -294,7 +158,6 @@ pub fn load_archive(state_dir: &Path) -> Result<Vec<ProjectRecord>> {
             continue;
         };
         let Ok(project) = serde_json::from_slice::<ProjectRecord>(&bytes) else {
-            // Old web archives use a different schema.
             continue;
         };
         if project.id != id || validate_layout(&project.layout).is_err() {
@@ -337,6 +200,7 @@ fn validate_layout(layout: &LayoutConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::PaneConfig;
+    use std::collections::BTreeMap;
 
     fn record() -> ProjectRecord {
         ProjectRecord {
@@ -350,10 +214,12 @@ mod tests {
                     pane: PaneConfig {
                         command: vec!["pi".into()],
                         env: Default::default(),
+                        integration: Some("pi".into()),
+                        metadata: BTreeMap::from([("session_id".into(), "01a1e1ab".into())]),
                     },
                 }),
                 second: Box::new(LayoutConfig::Leaf {
-                    pane: PaneConfig::shell(),
+                    pane: PaneConfig::default(),
                 }),
             },
         }
@@ -384,50 +250,6 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::write(session_path(dir.path()), "not json").unwrap();
         assert!(load(dir.path()).is_err());
-    }
-
-    #[test]
-    fn migrates_the_previous_web_project_state() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let projects = dir.path().join("projects");
-        let id = Uuid::new_v4();
-        std::fs::create_dir_all(projects.join(id.to_string())).unwrap();
-        std::fs::write(
-            projects.join("index.json"),
-            serde_json::json!({ "version": 1, "projects": [id] }).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            projects.join(id.to_string()).join("project.json"),
-            serde_json::json!({
-                "version": 1,
-                "id": id,
-                "name": "api",
-                "cwd": "/tmp/api",
-                "panes": [
-                    { "slot": "top-left", "command": ["pi"] },
-                    { "slot": "bottom-left", "command": [] }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let record = load(dir.path()).unwrap().expect("legacy state migrates");
-        assert_eq!(record.projects.len(), 1);
-        assert_eq!(record.projects[0].name, "api");
-        assert_eq!(record.projects[0].id, id);
-        match &record.projects[0].layout {
-            LayoutConfig::Split { axis, first, .. } => {
-                assert_eq!(*axis, AxisConfig::Horizontal);
-                assert!(matches!(
-                    first.as_ref(),
-                    LayoutConfig::Leaf { pane } if pane.command == vec!["pi"]
-                ));
-            }
-            other => panic!("unexpected layout: {other:?}"),
-        }
-        assert!(session_path(dir.path()).is_file());
     }
 
     #[test]

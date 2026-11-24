@@ -15,14 +15,14 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{PaneConfig, validate_label};
+use crate::config::{DEFAULT_SHELL, PaneConfig, validate_label};
+use crate::integrations::PaneIntegration;
 use crate::persistence::{self, LayoutConfig, ProjectRecord, SessionRecord};
 use crate::session::layout::{Axis, Direction, Layout, neighbor};
-use crate::session::pane::{Pane, PaneSpec, resolve_command};
+use crate::session::pane::{Pane, PaneSpec};
 use crate::theme::Appearance;
 
 const MAX_PANES_PER_PROJECT: usize = 32;
-pub const SESSION_ID_PLACEHOLDER: &str = "{session_id}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectId(u64);
@@ -72,6 +72,7 @@ pub enum SessionError {
 pub struct SessionConfig {
     pub default_size: (u16, u16),
     pub appearance: Appearance,
+    pub shell: String,
     pub identity_env: BTreeMap<String, String>,
     pub state_dir: Option<PathBuf>,
 }
@@ -81,6 +82,7 @@ impl SessionConfig {
         Self {
             default_size,
             appearance: Appearance::default(),
+            shell: DEFAULT_SHELL.into(),
             identity_env: BTreeMap::new(),
             state_dir,
         }
@@ -217,6 +219,7 @@ impl Session {
         &mut self,
         cwd: PathBuf,
         name: Option<String>,
+        integration: PaneIntegration,
     ) -> Result<ProjectSummary, SessionError> {
         let name = resolve_project_name(name, &cwd)?;
         if !cwd.is_dir() {
@@ -226,12 +229,27 @@ impl Session {
             )));
         }
         let layout = LayoutConfig::Leaf {
-            pane: PaneConfig::shell(),
+            pane: integration.create(),
         };
         let id = self.spawn_project(Uuid::new_v4(), name, cwd, &layout)?;
         self.active = Some(id);
         let project = self.project(id).expect("new project exists");
         Ok(project.summary(true))
+    }
+
+    pub fn rename_project(
+        &mut self,
+        id: ProjectId,
+        name: &str,
+    ) -> Result<ProjectSummary, SessionError> {
+        let name = name.trim();
+        validate_label(name).map_err(SessionError::InvalidName)?;
+        let active = self.active == Some(id);
+        let Some(project) = self.project_mut(id) else {
+            return Err(SessionError::Conflict("no such project".into()));
+        };
+        project.name = name.to_owned();
+        Ok(project.summary(active))
     }
 
     fn spawn_project(
@@ -251,7 +269,7 @@ impl Session {
         let layout = Layout::from_config(layout, &mut |config| {
             let pane_id = PaneId::new(next_pane);
             next_pane += 1;
-            configs.insert(pane_id, resolve_pane_config(config));
+            configs.insert(pane_id, config.clone());
             pane_id
         });
         self.next_pane = next_pane;
@@ -270,8 +288,6 @@ impl Session {
                 .cloned()
                 .ok_or_else(|| SessionError::Other(anyhow::anyhow!("missing pane config")))?;
             let spec = self.pane_spec(project_id, &name, &cwd, *pane_id, &config);
-            let mut spec = spec;
-            spec.config.command = resolve_command(&spec.config.command)?;
             panes.insert(
                 *pane_id,
                 Pane::spawn(
@@ -304,13 +320,21 @@ impl Session {
         pane_id: PaneId,
         config: &PaneConfig,
     ) -> PaneSpec {
-        let mut env = self.identity_env(project_id, name, cwd, pane_id, config);
+        let mut config = config.clone();
+        if let Some(id) = config.integration.clone() {
+            match PaneIntegration::parse(&id) {
+                Some(integration) => integration.apply(&mut config),
+                None => tracing::warn!(integration = %id, "unknown pane integration"),
+            }
+        }
+        let mut env = self.identity_env(project_id, name, cwd, pane_id, &config);
         env.extend(config.env.clone());
         PaneSpec {
-            config: config.clone(),
+            config,
             env,
             cwd: cwd.to_path_buf(),
             appearance: self.config.appearance,
+            shell: self.config.shell.clone(),
         }
     }
 
@@ -372,6 +396,10 @@ impl Session {
         self.active_project().and_then(Project::focus_pane)
     }
 
+    pub fn shell(&self) -> &str {
+        &self.config.shell
+    }
+
     pub fn switch_project(&mut self, id: ProjectId) -> bool {
         if self.project(id).is_none() {
             return false;
@@ -380,7 +408,25 @@ impl Session {
         true
     }
 
-    pub fn split_focused(&mut self, direction: Direction) -> Option<PaneId> {
+    pub fn split_focused(
+        &mut self,
+        direction: Direction,
+        integration: PaneIntegration,
+    ) -> Option<PaneId> {
+        self.split_focused_config(direction, integration.create())
+    }
+
+    /// Splits the focused pane and opens `path` with an editor integration.
+    pub fn split_focused_with_file(
+        &mut self,
+        direction: Direction,
+        integration: PaneIntegration,
+        path: &Path,
+    ) -> Option<PaneId> {
+        self.split_focused_config(direction, integration.edit_file(path)?)
+    }
+
+    fn split_focused_config(&mut self, direction: Direction, config: PaneConfig) -> Option<PaneId> {
         let (project_id, name, cwd, target, pane_count) = {
             let project = self.active_project()?;
             (
@@ -396,7 +442,6 @@ impl Session {
         }
         let pane_id = PaneId::new(self.next_pane);
         self.next_pane += 1;
-        let config = PaneConfig::shell();
         let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
         let pane = Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone());
 
@@ -459,6 +504,18 @@ impl Session {
         };
         project.focus = Some(next);
         true
+    }
+
+    pub fn focus_pane(&mut self, pane: PaneId) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        if !project.panes.contains_key(&pane) {
+            return false;
+        }
+        let changed = project.focus != Some(pane);
+        project.focus = Some(pane);
+        changed
     }
 
     /// Applies the pane area to every pane in the active project.
@@ -625,24 +682,6 @@ fn project_record(project: &Project) -> ProjectRecord {
     }
 }
 
-/// Replaces `{session_id}` in a pane command with a fresh UUID. Commands that
-/// do not contain the placeholder are left untouched.
-pub fn resolve_pane_config(pane: &PaneConfig) -> PaneConfig {
-    if !pane
-        .command
-        .iter()
-        .any(|arg| arg.contains(SESSION_ID_PLACEHOLDER))
-    {
-        return pane.clone();
-    }
-    let id = Uuid::new_v4().to_string();
-    let mut resolved = pane.clone();
-    for arg in &mut resolved.command {
-        *arg = arg.replace(SESSION_ID_PLACEHOLDER, &id);
-    }
-    resolved
-}
-
 fn session_id_in(command: &[String]) -> Option<String> {
     command
         .iter()
@@ -711,7 +750,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let mut session = session();
         let project = session
-            .create_project(dir.path().to_path_buf(), None)
+            .create_project(dir.path().to_path_buf(), None, PaneIntegration::Bash)
             .unwrap();
         assert_eq!(
             project.name,
@@ -734,16 +773,91 @@ mod tests {
     }
 
     #[test]
+    fn uses_the_configured_shell_for_new_panes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let mut config = config(None);
+        config.shell = "/bin/sh".into();
+        let mut session = Session::new(config, events);
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("shell".into()),
+                PaneIntegration::Bash,
+            )
+            .unwrap();
+        let pane = session.active_pane().unwrap();
+        assert_eq!(pane.config().command, vec!["/bin/sh"]);
+        session.shutdown();
+    }
+
+    #[test]
+    fn unknown_integration_keeps_the_stored_command() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = root.path().join("state");
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let record = SessionRecord {
+            active: None,
+            projects: vec![ProjectRecord {
+                id: Uuid::new_v4(),
+                name: "custom".into(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                layout: LayoutConfig::Leaf {
+                    pane: PaneConfig {
+                        integration: Some("unknown".into()),
+                        command: vec!["sh".to_owned(), "-c".to_owned(), "sleep 5".to_owned()],
+                        ..Default::default()
+                    },
+                },
+            }],
+        };
+        persistence::save(&state, &record).unwrap();
+
+        let (events, _) = mpsc::unbounded_channel();
+        let mut session = Session::new(config(Some(state)), events);
+        assert_eq!(session.restore(), 1);
+        let pane = session.active_pane().unwrap();
+        assert_eq!(
+            pane.config().command,
+            vec!["sh".to_owned(), "-c".to_owned(), "sleep 5".to_owned()]
+        );
+        session.shutdown();
+    }
+
+    #[test]
+    fn renames_a_project() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = session();
+        let project = session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
+            .unwrap();
+        let renamed = session.rename_project(project.id, "renamed").unwrap();
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(session.project(project.id).unwrap().name, "renamed");
+        assert!(session.rename_project(project.id, "  ").is_err());
+        session.shutdown();
+    }
+
+    #[test]
     fn splits_close_and_focus_by_direction() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut session = session();
         session
-            .create_project(dir.path().to_path_buf(), None)
+            .create_project(dir.path().to_path_buf(), None, PaneIntegration::Bash)
             .unwrap();
         let first = session.active_project().unwrap().focus.unwrap();
-        let right = session.split_focused(Direction::Right).unwrap();
+        let right = session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
         assert_eq!(session.active_project().unwrap().focus, Some(right));
-        let down = session.split_focused(Direction::Down).unwrap();
+        let down = session
+            .split_focused(Direction::Down, PaneIntegration::Bash)
+            .unwrap();
         assert_eq!(session.active_project().unwrap().focus, Some(down));
 
         let area = Rect::new(0, 0, 80, 24);
@@ -761,7 +875,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let mut session = session();
         session
-            .create_project(dir.path().to_path_buf(), None)
+            .create_project(dir.path().to_path_buf(), None, PaneIntegration::Bash)
             .unwrap();
         assert!(session.close_focused_pane());
         let project = session.active_project().unwrap();
@@ -775,7 +889,11 @@ mod tests {
     fn rejects_a_missing_working_directory() {
         let mut session = session();
         let err = session
-            .create_project(PathBuf::from("/definitely/missing/mmux"), None)
+            .create_project(
+                PathBuf::from("/definitely/missing/mmux"),
+                None,
+                PaneIntegration::Bash,
+            )
             .unwrap_err();
         assert!(matches!(err, SessionError::Conflict(_)));
     }
@@ -789,11 +907,13 @@ mod tests {
         let (events, _) = mpsc::unbounded_channel();
         let mut session = Session::new(config(Some(state.clone())), events);
         let first = session
-            .create_project(cwd.clone(), Some("api".into()))
+            .create_project(cwd.clone(), Some("api".into()), PaneIntegration::Bash)
             .unwrap();
-        session.split_focused(Direction::Right).unwrap();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
         let second = session
-            .create_project(cwd.clone(), Some("web".into()))
+            .create_project(cwd.clone(), Some("web".into()), PaneIntegration::Bash)
             .unwrap();
         session.switch_project(first.id);
         assert!(session.save());
@@ -827,7 +947,9 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let (events, _) = mpsc::unbounded_channel();
         let mut session = Session::new(config(Some(state.clone())), events);
-        session.create_project(cwd, Some("empty".into())).unwrap();
+        session
+            .create_project(cwd, Some("empty".into()), PaneIntegration::Bash)
+            .unwrap();
         assert!(session.close_focused_pane());
         assert!(session.active_project().unwrap().panes.is_empty());
         assert!(session.save());
@@ -843,7 +965,11 @@ mod tests {
             .unwrap();
         restored.switch_project(project.id);
         assert!(restored.active_project().unwrap().panes.is_empty());
-        assert!(restored.split_focused(Direction::Down).is_some());
+        assert!(
+            restored
+                .split_focused(Direction::Down, PaneIntegration::Bash)
+                .is_some()
+        );
         assert_eq!(restored.active_project().unwrap().panes.len(), 1);
         restored.shutdown();
     }
@@ -856,7 +982,9 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let (events, _) = mpsc::unbounded_channel();
         let mut session = Session::new(config(Some(state.clone())), events);
-        let project = session.create_project(cwd, Some("api".into())).unwrap();
+        let project = session
+            .create_project(cwd, Some("api".into()), PaneIntegration::Bash)
+            .unwrap();
         let runtime_id = project.id;
         let record = session.archive_project(runtime_id).unwrap();
         assert!(session.projects().is_empty());
@@ -867,16 +995,5 @@ mod tests {
         assert!(session.archived_projects().is_empty());
         assert_eq!(session.projects().len(), 1);
         session.shutdown();
-    }
-
-    #[test]
-    fn resolves_session_placeholders_once() {
-        let pane = PaneConfig {
-            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-            env: BTreeMap::new(),
-        };
-        let resolved = resolve_pane_config(&pane);
-        assert!(resolved.command[2].parse::<Uuid>().is_ok());
-        assert_eq!(resolve_pane_config(&resolved), resolved);
     }
 }

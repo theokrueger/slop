@@ -34,6 +34,7 @@ pub struct PaneSpec {
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
     pub appearance: Appearance,
+    pub shell: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub struct Pane {
     process: Mutex<Option<Process>>,
     next_generation: AtomicU64,
     closed: AtomicBool,
+    reopen: AtomicBool,
     events: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -200,7 +202,8 @@ impl Pane {
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> Arc<Self> {
         if spec.config.command.is_empty() {
-            spec.config.command = resolve_command(&[]).unwrap_or_else(|_| vec!["/bin/sh".into()]);
+            spec.config.command =
+                resolve_command(&[], &spec.shell).unwrap_or_else(|_| vec!["/bin/sh".into()]);
         }
         let (rows, cols) = sanitize_size(size.0, size.1);
         let parser = Parser::new_with_callbacks(rows, cols, 0, PaneCallbacks::new(spec.appearance));
@@ -215,6 +218,7 @@ impl Pane {
             process: Mutex::new(None),
             next_generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            reopen: AtomicBool::new(true),
             events,
         });
 
@@ -438,8 +442,7 @@ impl Pane {
             .config
             .command
             .split_first()
-            .map(|(program, args)| (program.as_str(), args))
-            .unwrap_or(("/bin/sh", &[][..]));
+            .expect("pane command is resolved");
 
         let mut command = CommandBuilder::new(program);
         for arg in args {
@@ -449,8 +452,6 @@ impl Pane {
         for (key, value) in &spec.env {
             command.env(key, value);
         }
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "mmux");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
 
@@ -530,11 +531,14 @@ impl Pane {
                     Some(process) => process.child.try_wait(),
                     None => {
                         drop(process);
-                        if pane.is_closed() {
+                        // A natural exit reopens the pane; `closed` is set by
+                        // an intentional close and `reopen` is cleared when the
+                        // program cannot be started at all.
+                        if pane.is_closed() || !pane.reopen.load(Ordering::Acquire) {
                             return;
                         }
                         std::thread::sleep(RESTART_DELAY);
-                        if !pane.is_closed() {
+                        if !pane.is_closed() && pane.reopen.load(Ordering::Acquire) {
                             pane.restart_process();
                         }
                         continue;
@@ -560,6 +564,7 @@ impl Pane {
     }
 
     fn fail(&self, err: &anyhow::Error) {
+        self.reopen.store(false, Ordering::Release);
         let message = format!(
             "\r\nmmux: could not start `{}`\r\n{}: {err}\r\n",
             self.display_command(),
@@ -603,19 +608,19 @@ fn sanitize_size(rows: u16, cols: u16) -> (std::num::NonZeroU16, std::num::NonZe
     (rows, cols)
 }
 
-/// Resolves an empty command to the user's shell.
-pub fn resolve_command(command: &[String]) -> anyhow::Result<Vec<String>> {
+/// Resolves an empty command to the configured shell.
+pub fn resolve_command(command: &[String], shell: &str) -> anyhow::Result<Vec<String>> {
     if !command.is_empty() {
         return Ok(command.to_vec());
     }
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    if shell.contains('\0') {
-        return Err(anyhow!("$SHELL contains a NUL byte"));
+    let shell = shell.trim();
+    if shell.is_empty() {
+        return Err(anyhow!("the default shell is empty"));
     }
-    Ok(vec![shell])
+    if shell.contains('\0') {
+        return Err(anyhow!("the default shell contains a NUL byte"));
+    }
+    Ok(vec![shell.to_owned()])
 }
 
 #[cfg(test)]
@@ -629,16 +634,49 @@ mod tests {
             config: PaneConfig {
                 command: command.into_iter().map(str::to_owned).collect(),
                 env: BTreeMap::new(),
+                ..Default::default()
             },
             env: BTreeMap::new(),
             cwd: cwd.to_path_buf(),
             appearance: Appearance::Dark,
+            shell: crate::config::DEFAULT_SHELL.into(),
         }
     }
 
     fn test_pane(command: Vec<&str>, cwd: &std::path::Path) -> Arc<Pane> {
         let (events, _) = mpsc::unbounded_channel();
         Pane::spawn(PaneId::new(1), spec(command, cwd), (24, 80), events)
+    }
+
+    fn marker_pane(dir: &std::path::Path, marker: &std::path::Path) -> Arc<Pane> {
+        let (events, _) = mpsc::unbounded_channel();
+        let mut env = BTreeMap::new();
+        env.insert("MARKER".into(), marker.to_string_lossy().into_owned());
+        Pane::spawn(
+            PaneId::new(1),
+            PaneSpec {
+                config: PaneConfig {
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "echo start >> \"$MARKER\"; exec bash".into(),
+                    ],
+                    ..Default::default()
+                },
+                env,
+                cwd: dir.to_path_buf(),
+                appearance: Appearance::Dark,
+                shell: crate::config::DEFAULT_SHELL.into(),
+            },
+            (24, 80),
+            events,
+        )
+    }
+
+    fn starts(marker: &std::path::Path) -> usize {
+        std::fs::read_to_string(marker)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
     }
 
     fn wait_for(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
@@ -735,6 +773,34 @@ mod tests {
     }
 
     #[test]
+    fn reopens_a_shell_after_it_exits() {
+        let dir = cwd();
+        let marker = dir.path().join("starts");
+        let pane = marker_pane(dir.path(), &marker);
+        assert!(wait_for(|| starts(&marker) == 1, Duration::from_secs(5)));
+        pane.write_input(b"exit\n").unwrap();
+        assert!(
+            wait_for(|| starts(&marker) >= 2, Duration::from_secs(5)),
+            "starts: {}",
+            starts(&marker)
+        );
+        pane.kill();
+    }
+
+    #[test]
+    fn an_intentional_close_does_not_reopen() {
+        let dir = cwd();
+        let marker = dir.path().join("starts");
+        let pane = marker_pane(dir.path(), &marker);
+        assert!(wait_for(|| starts(&marker) == 1, Duration::from_secs(5)));
+        pane.terminate();
+        assert!(wait_for(|| !pane.is_running(), Duration::from_secs(5)));
+        std::thread::sleep(RESTART_DELAY + Duration::from_millis(200));
+        assert_eq!(starts(&marker), 1);
+        pane.kill();
+    }
+
+    #[test]
     fn missing_program_is_reported_in_the_pane() {
         let dir = cwd();
         let pane = test_pane(vec!["definitely-not-a-real-program-mmux"], dir.path());
@@ -746,6 +812,13 @@ mod tests {
             pane.status(),
             PaneStatus::Exited { code: None, .. }
         ));
+        std::thread::sleep(RESTART_DELAY * 2 + Duration::from_millis(100));
+        assert_eq!(
+            pane.contents().matches("mmux: could not start").count(),
+            1,
+            "contents: {:?}",
+            pane.contents()
+        );
         pane.kill();
     }
 
@@ -760,7 +833,7 @@ mod tests {
 
     #[test]
     fn empty_command_uses_the_shell() {
-        let resolved = resolve_command(&[]).unwrap();
+        let resolved = resolve_command(&[], crate::config::DEFAULT_SHELL).unwrap();
         assert!(!resolved.is_empty());
         let dir = cwd();
         let pane = test_pane(vec![], dir.path());
