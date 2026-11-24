@@ -6,11 +6,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt;
 use hyper_util::rt::TokioIo;
 use tracing::{debug, info, warn};
 
@@ -24,11 +25,17 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger bodies are streamed through unrewritten instead of buffered.
 const REWRITE_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
+/// How long a response body may take to arrive before it is streamed
+/// unrewritten. This keeps a slow or endless chunked page from delaying the
+/// response just because it could have been rewritten.
+const REWRITE_BUFFER_TIMEOUT: Duration = Duration::from_secs(2);
+
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
+const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 
 pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let method = req.method().clone();
@@ -58,18 +65,9 @@ pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Respon
 
     // Captured before the request is forwarded, for the access log: enough to
     // tell why an upstream rejected a request (CSRF headers, session cookie).
-    let referer = header(req.headers(), header::REFERER);
-    let origin = header(req.headers(), header::ORIGIN);
-    let credentials = if req.headers().contains_key(header::COOKIE) {
-        "cookie"
-    } else if req.headers().contains_key(header::AUTHORIZATION) {
-        "authorization"
-    } else {
-        "none"
-    };
-    // Cookie names only; values are session secrets. Duplicates here mean the
-    // browser holds a stale cookie the upstream may pick over the fresh one.
-    let cookie_names = cookie_names(req.headers());
+    // Only built when debug logging is enabled; fingerprinting cookies is not
+    // worth the cost on every proxied request.
+    let access = tracing::enabled!(tracing::Level::DEBUG).then(|| access_log(req.headers()));
 
     let client_ip = req
         .extensions()
@@ -88,24 +86,52 @@ pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Respon
     };
     match result {
         Ok(response) => {
-            debug!(
-                group = %route.group,
-                method = %method,
-                %path,
-                status = response.status().as_u16(),
-                referer,
-                origin,
-                credentials,
-                cookie_names,
-                set_cookie = %set_cookie_description(response.headers()),
-                "proxied"
-            );
+            if let Some(access) = &access {
+                debug!(
+                    group = %route.group,
+                    method = %method,
+                    %path,
+                    status = response.status().as_u16(),
+                    referer = %access.referer,
+                    origin = %access.origin,
+                    credentials = access.credentials,
+                    cookie_names = %access.cookies,
+                    set_cookie = %set_cookie_description(response.headers()),
+                    "proxied"
+                );
+            }
             response
         }
         Err(error) => {
             warn!(group = %route.group, %error, "upstream request failed");
             (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response()
         }
+    }
+}
+
+#[derive(Debug)]
+struct AccessLog {
+    referer: String,
+    origin: String,
+    credentials: &'static str,
+    cookies: String,
+}
+
+fn access_log(headers: &HeaderMap) -> AccessLog {
+    AccessLog {
+        referer: header(headers, header::REFERER),
+        origin: header(headers, header::ORIGIN),
+        credentials: if headers.contains_key(header::COOKIE) {
+            "cookie"
+        } else if headers.contains_key(header::AUTHORIZATION) {
+            "authorization"
+        } else {
+            "none"
+        },
+        // Cookie names only; values are session secrets. Duplicates here mean
+        // the browser holds a stale cookie the upstream may pick over the
+        // fresh one.
+        cookies: cookie_names(headers),
     }
 }
 
@@ -200,6 +226,7 @@ async fn forward_upgrade(
     let mut request = Request::new(body);
     *request.version_mut() = hyper::Version::HTTP_11;
     copy_upstream_headers(request.headers_mut(), &parts, route, client_ip, proto, true)?;
+    let head = parts.method == http::Method::HEAD;
     *request.method_mut() = parts.method;
     *request.uri_mut() = uri;
 
@@ -210,7 +237,7 @@ async fn forward_upgrade(
 
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         // The upstream declined the upgrade; relay its response as a normal one.
-        return Ok(relay_response(response, route).await);
+        return Ok(relay_response(response, route, head).await);
     }
 
     let upstream = hyper::upgrade::on(&mut response);
@@ -261,6 +288,7 @@ async fn forward(
         proto,
         false,
     )?;
+    let head = parts.method == http::Method::HEAD;
     *request.method_mut() = parts.method;
     *request.uri_mut() = uri;
 
@@ -269,7 +297,7 @@ async fn forward(
         .context("upstream timed out")?
         .context("upstream request failed")?;
 
-    Ok(relay_response(response, route).await)
+    Ok(relay_response(response, route, head).await)
 }
 
 /// Copies end-to-end request headers to `target` and adds the forwarding
@@ -305,8 +333,9 @@ fn copy_upstream_headers(
     );
 
     // The host the client used, for deciding whether `Origin`/`Referer` are
-    // same-origin. HTTP/2 carries it as `:authority` rather than `Host`.
-    // Apps that validate those headers against `X-Forwarded-Host` want them
+    // same-origin and for `X-Forwarded-Host`. HTTP/2 carries it as `:authority`
+    // rather than `Host`, and the authority wins when both are present. Apps
+    // that validate `Origin`/`Referer` against `X-Forwarded-Host` want them
     // untouched, apart from the default port: qBittorrent compares host and
     // port, and browsers omit `:443` from `Origin`/`Referer`.
     let public_host = parts
@@ -317,12 +346,13 @@ fn copy_upstream_headers(
             source
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
-        });
+        })
+        .filter(|host| !host.is_empty());
     if route.preserve_origin() {
-        canonicalize_default_port(target, header::ORIGIN, proto);
-        canonicalize_default_port(target, header::REFERER, proto);
+        canonicalize_default_port(target, header::ORIGIN);
+        canonicalize_default_port(target, header::REFERER);
     } else {
-        rewrite_origin_headers(target, route, public_host);
+        rewrite_origin_headers(target, route, public_host, proto);
     }
 
     if let Some(ip) = client_ip {
@@ -333,14 +363,8 @@ fn copy_upstream_headers(
             HeaderValue::from_str(&ip).context("invalid client IP")?,
         );
     }
-    if let Some(host) = source.get(header::HOST) {
-        if let Ok(value) =
-            HeaderValue::from_str(strip_default_port(host.to_str().unwrap_or_default(), proto))
-        {
-            target.insert(X_FORWARDED_HOST, value);
-        }
-    } else if let Some(authority) = parts.uri.authority()
-        && let Ok(value) = HeaderValue::from_str(strip_default_port(authority.as_str(), proto))
+    if let Some(host) = public_host
+        && let Ok(value) = HeaderValue::from_str(strip_default_port(host, proto))
     {
         target.insert(X_FORWARDED_HOST, value);
     }
@@ -359,6 +383,7 @@ fn copy_upstream_headers(
 async fn relay_response(
     response: hyper::Response<hyper::body::Incoming>,
     route: &Route,
+    head: bool,
 ) -> Response {
     let prefix = route.rewrite_prefix();
     let (parts, body) = response.into_parts();
@@ -371,44 +396,61 @@ async fn relay_response(
             .and_then(|value| rewrite_location(value, prefix, &route.host, route.https))
     });
 
-    if let Some(prefix) = prefix
+    // A HEAD response has no body to rewrite, but its `Content-Length`
+    // describes the body of the equivalent GET and must survive.
+    if !head
+        && let Some(prefix) = prefix
         && rewrite_candidate(parts.status, &parts.headers)
     {
-        let bytes = match axum::body::to_bytes(Body::new(body), REWRITE_BODY_LIMIT).await {
-            Ok(bytes) => bytes,
+        match buffer_body(Body::new(body), REWRITE_BODY_LIMIT).await {
+            Ok(RewriteBody::Streamed(body)) => {
+                debug!(
+                    group = %route.group,
+                    prefix,
+                    "response too large or slow to rewrite; streaming"
+                );
+                return relay(parts, body, location, route);
+            }
+            Ok(RewriteBody::Complete(bytes)) => {
+                if let Some(bytes) = rewrite_body(&bytes, prefix) {
+                    debug!(
+                        group = %route.group,
+                        prefix,
+                        bytes = bytes.len(),
+                        "rewrote response body"
+                    );
+                    let length = bytes.len();
+                    let mut response = relay(parts, Body::from(bytes), location, route);
+                    let headers = response.headers_mut();
+                    // The body changed, so its length and validators are stale.
+                    headers.remove(header::CONTENT_ENCODING);
+                    headers.remove(header::ETAG);
+                    headers.remove(header::LAST_MODIFIED);
+                    headers.remove(CONTENT_MD5);
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+                    return response;
+                }
+                // Nothing needed rewriting; keep the upstream bytes and their
+                // validators intact.
+                return relay(parts, Body::from(bytes), location, route);
+            }
             Err(error) => {
                 warn!(group = %route.group, %error, "buffering response for rewriting");
                 return (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response();
             }
-        };
-        let bytes = rewrite_body(&bytes, prefix);
-        debug!(
-            group = %route.group,
-            prefix,
-            bytes = bytes.len(),
-            "rewrote response body"
-        );
-        let length = bytes.len();
-        let mut response = Response::new(Body::from(bytes));
-        *response.status_mut() = parts.status;
-        *response.version_mut() = parts.version;
-        copy_headers(&parts.headers, response.headers_mut());
-        if let Some(namespace) = route.cookie_prefix() {
-            namespace_response_cookies(response.headers_mut(), namespace);
         }
-        let headers = response.headers_mut();
-        // The body changed, so its length and validators are stale.
-        headers.remove(header::CONTENT_ENCODING);
-        headers.remove(header::ETAG);
-        headers.remove(HeaderName::from_static("content-md5"));
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-        if let Some(location) = location {
-            headers.insert(header::LOCATION, location);
-        }
-        return response;
     }
 
-    let mut response = Response::new(Body::new(body));
+    relay(parts, Body::new(body), location, route)
+}
+
+fn relay(
+    parts: http::response::Parts,
+    body: Body,
+    location: Option<HeaderValue>,
+    route: &Route,
+) -> Response {
+    let mut response = Response::new(body);
     *response.status_mut() = parts.status;
     *response.version_mut() = parts.version;
     copy_headers(&parts.headers, response.headers_mut());
@@ -419,6 +461,57 @@ async fn relay_response(
         response.headers_mut().insert(header::LOCATION, location);
     }
     response
+}
+
+/// A body buffered for rewriting, or replayed as a stream when it is too large
+/// or takes too long.
+enum RewriteBody {
+    Complete(Vec<u8>),
+    Streamed(Body),
+}
+
+/// Buffer a response body up to `limit` bytes and for at most
+/// [`REWRITE_BUFFER_TIMEOUT`]. Once either bound is exceeded, the bytes already
+/// read are replayed in front of the remaining stream so the response can still
+/// be relayed unmodified. Data-frame trailers are dropped by
+/// `into_data_stream` on both paths, which is acceptable for the text responses
+/// we rewrite.
+async fn buffer_body(body: Body, limit: usize) -> Result<RewriteBody, axum::Error> {
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut size: usize = 0;
+    let deadline = tokio::time::Instant::now() + REWRITE_BUFFER_TIMEOUT;
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(chunk)) => chunk?,
+            Ok(None) => break,
+            Err(_) => {
+                let replay =
+                    futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+                return Ok(RewriteBody::Streamed(Body::from_stream(
+                    replay.chain(stream),
+                )));
+            }
+        };
+        if size.saturating_add(chunk.len()) > limit {
+            let replay = futures_util::stream::iter(
+                chunks
+                    .into_iter()
+                    .chain(std::iter::once(chunk))
+                    .map(Ok::<_, axum::Error>),
+            );
+            return Ok(RewriteBody::Streamed(Body::from_stream(
+                replay.chain(stream),
+            )));
+        }
+        size += chunk.len();
+        chunks.push(chunk);
+    }
+    let mut bytes = Vec::with_capacity(size);
+    for chunk in chunks {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(RewriteBody::Complete(bytes))
 }
 
 /// Renames this group's cookies into the group namespace on the way to the
@@ -495,17 +588,18 @@ fn namespace_request_cookies(target: &mut HeaderMap, namespace: &str) {
     }
 }
 
-/// Whether a response body can be rewritten: a plain 200 of a text format,
-/// small enough to buffer.
+/// Whether a response body can be rewritten: a plain 200 of an HTML or CSS
+/// document. A declared length above the buffer limit is relayed untouched; a
+/// body without a length is still buffered up to the limit.
 fn rewrite_candidate(status: StatusCode, headers: &HeaderMap) -> bool {
     if status != StatusCode::OK || headers.contains_key(header::CONTENT_ENCODING) {
         return false;
     }
-    let length = headers
+    let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if length.is_none_or(|length| length > REWRITE_BODY_LIMIT) {
+    if declared.is_some_and(|length| length > REWRITE_BODY_LIMIT) {
         return false;
     }
     let Some(content_type) = headers
@@ -522,24 +616,15 @@ fn rewrite_candidate(status: StatusCode, headers: &HeaderMap) -> bool {
         .to_ascii_lowercase();
     matches!(
         mime.as_str(),
-        "text/html"
-            | "text/css"
-            | "application/javascript"
-            | "text/javascript"
-            | "application/x-javascript"
-            | "application/json"
-            | "text/json"
-    ) || mime.ends_with("+json")
+        "text/html" | "application/xhtml+xml" | "text/css"
+    )
 }
 
-fn rewrite_body(bytes: &[u8], prefix: &str) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return bytes.to_vec();
-    };
-    match rewrite_absolute_paths(text, prefix) {
-        Some(rewritten) => rewritten.into_bytes(),
-        None => bytes.to_vec(),
-    }
+/// Rewrite absolute paths in `bytes`. `None` means the body was not valid UTF-8
+/// or contained nothing to rewrite, so the caller can keep it as-is.
+fn rewrite_body(bytes: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    rewrite_absolute_paths(text, prefix).map(String::into_bytes)
 }
 
 /// Prefixes root-absolute URLs in a document: values of HTML attributes
@@ -586,6 +671,9 @@ fn attribute_target(bytes: &[u8], i: usize) -> Option<usize> {
             continue;
         }
         let mut at = i + attribute.len();
+        while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
+            at += 1;
+        }
         if bytes.get(at) != Some(&b'=') {
             continue;
         }
@@ -597,8 +685,7 @@ fn attribute_target(bytes: &[u8], i: usize) -> Option<usize> {
             continue;
         }
         at += 1;
-        if bytes.get(at) == Some(&b'/') && bytes.get(at + 1).is_some_and(|byte| is_path_byte(*byte))
-        {
+        if starts_root_path(bytes, at) {
             return Some(at);
         }
     }
@@ -610,6 +697,10 @@ fn url_target(bytes: &[u8], i: usize) -> Option<usize> {
     if i + 5 > bytes.len() || !bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
         return None;
     }
+    // Require a boundary so `curl(` is not mistaken for the CSS function.
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')) {
+        return None;
+    }
     let mut at = i + 4;
     while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
         at += 1;
@@ -617,36 +708,26 @@ fn url_target(bytes: &[u8], i: usize) -> Option<usize> {
     if matches!(bytes.get(at), Some(b'"') | Some(b'\'')) {
         at += 1;
     }
-    (bytes.get(at) == Some(&b'/') && bytes.get(at + 1).is_some_and(|byte| is_path_byte(*byte)))
-        .then_some(at)
+    starts_root_path(bytes, at).then_some(at)
 }
 
-fn is_path_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'.' | b'_'
-                | b'~'
-                | b'%'
-                | b'@'
-                | b'!'
-                | b'&'
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'-'
-        )
+/// Whether a URL value starts with a root-absolute path. Protocol-relative
+/// URLs (`//cdn.example/x`) are left alone, but `/` itself is rewritten so an
+/// app's own home link points at its prefix.
+fn starts_root_path(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at) == Some(&b'/') && bytes.get(at + 1) != Some(&b'/')
 }
 
-/// Whether `/x` still needs the prefix, i.e. it is not already `/prefix/...`.
+/// Whether `/x` still needs the prefix, i.e. it is not already `/prefix/...`,
+/// `/prefix?query`, or `/prefix#fragment`.
 fn needs_prefix(path: &str, prefix: &str) -> bool {
     match path.strip_prefix(prefix) {
-        Some(rest) => !(rest.is_empty() || rest.starts_with('/')),
+        Some(rest) => {
+            !rest.is_empty()
+                && !rest.starts_with('/')
+                && !rest.starts_with('?')
+                && !rest.starts_with('#')
+        }
         None => true,
     }
 }
@@ -664,13 +745,17 @@ fn rewrite_location(
     } else {
         let uri = location.parse::<Uri>().ok()?;
         let scheme = if upstream_https { "https" } else { "http" };
-        if uri.scheme_str() != Some(scheme) {
+        if !uri
+            .scheme_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(scheme))
+        {
             return None;
         }
-        if !uri
-            .authority()
-            .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(upstream_host))
-        {
+        let same_host = uri.authority().is_some_and(|authority| {
+            strip_default_port(authority.as_str(), scheme)
+                .eq_ignore_ascii_case(strip_default_port(upstream_host, scheme))
+        });
+        if !same_host {
             return None;
         }
         uri.path_and_query()?.as_str().to_owned()
@@ -708,24 +793,32 @@ fn strip_default_port<'a>(host: &'a str, proto: &str) -> &'a str {
 }
 
 /// Applies the same canonicalization to an `Origin` or `Referer` value, keeping
-/// the rest of the URL (scheme, path, query) as the client sent it.
-fn canonicalize_default_port(headers: &mut HeaderMap, name: HeaderName, proto: &str) {
+/// the rest of the URL (scheme, path, query) as the client sent it. The default
+/// port is chosen from the URI's own scheme, not the listener's, so a value
+/// that is already cross-scheme is not silently rewritten.
+fn canonicalize_default_port(headers: &mut HeaderMap, name: HeaderName) {
     let Some(value) = headers.get(&name).and_then(|value| value.to_str().ok()) else {
         return;
     };
     let Ok(uri) = value.parse::<Uri>() else {
         return;
     };
-    let Some(authority) = uri.authority() else {
-        return;
-    };
-    let default = if proto == "https" { 443 } else { 80 };
-    if authority.port_u16() != Some(default) {
-        return;
-    }
     let Some(scheme) = uri.scheme_str() else {
         return;
     };
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return;
+    };
+    let Some(authority) = uri.authority() else {
+        return;
+    };
+    if authority.port_u16() != Some(default) {
+        return;
+    }
     let suffix = format!(":{default}");
     let host = authority
         .as_str()
@@ -745,7 +838,12 @@ fn canonicalize_default_port(headers: &mut HeaderMap, name: HeaderName, proto: &
 /// requests, so CSRF checks that compare them against the rewritten `Host`
 /// header keep working. Cross-origin values are left untouched: rewriting
 /// those would let any site bypass the upstream's CSRF protection.
-fn rewrite_origin_headers(headers: &mut HeaderMap, route: &Route, public_host: Option<&str>) {
+fn rewrite_origin_headers(
+    headers: &mut HeaderMap,
+    route: &Route,
+    public_host: Option<&str>,
+    proto: &'static str,
+) {
     let Some(public_host) = public_host else {
         return;
     };
@@ -757,7 +855,7 @@ fn rewrite_origin_headers(headers: &mut HeaderMap, route: &Route, public_host: O
             .to_str()
             .ok()
             .and_then(|value| value.parse::<Uri>().ok())
-            .is_some_and(|uri| same_authority(&uri, public_host))
+            .is_some_and(|uri| same_authority(&uri, public_host, proto))
     {
         match HeaderValue::from_str(&origin) {
             Ok(value) => {
@@ -774,7 +872,7 @@ fn rewrite_origin_headers(headers: &mut HeaderMap, route: &Route, public_host: O
             .to_str()
             .ok()
             .and_then(|value| value.parse::<Uri>().ok())
-        && same_authority(&uri, public_host)
+        && same_authority(&uri, public_host, proto)
     {
         let path = uri.path_and_query().map_or("/", |pq| pq.as_str());
         match format!("{origin}{path}").parse::<HeaderValue>() {
@@ -789,22 +887,30 @@ fn rewrite_origin_headers(headers: &mut HeaderMap, route: &Route, public_host: O
 }
 
 /// Whether `uri` points at the authority the client used to reach rpanel.
-fn same_authority(uri: &Uri, public_host: &str) -> bool {
-    uri.authority()
-        .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(public_host))
+/// Browsers omit the default port from `Origin`/`Referer`, while `Host` may
+/// still carry it, so both sides are canonicalized before comparing. A
+/// different scheme is cross-origin even when host and port match: on a TLS
+/// listener, `http://host` must not be treated as same-origin.
+fn same_authority(uri: &Uri, public_host: &str, proto: &str) -> bool {
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    // A relative `Referer` has no scheme and is treated as same-origin.
+    if let Some(scheme) = uri.scheme_str()
+        && !scheme.eq_ignore_ascii_case(proto)
+    {
+        return false;
+    }
+    strip_default_port(authority.as_str(), proto)
+        .eq_ignore_ascii_case(strip_default_port(public_host, proto))
 }
 
-/// Redirects a bare prefix to its trailing-slash form when both an exact
-/// route and a wildcard route exist for that prefix. This keeps relative
-/// asset and API URLs resolving under the prefix.
+/// Redirects a bare prefix to its trailing-slash form when a wildcard route
+/// exists for that prefix. This keeps relative asset and API URLs resolving
+/// under the wildcard, even when no exact route was configured for the bare
+/// prefix.
 fn trailing_slash_redirect(routes: &[Route], path: &str, query: Option<&str>) -> Option<String> {
     if path.ends_with('/') {
-        return None;
-    }
-    let exact = routes
-        .iter()
-        .any(|route| !route.is_wildcard() && route.capture(path).is_some());
-    if !exact {
         return None;
     }
     let with_slash = format!("{path}/");
@@ -888,6 +994,18 @@ fn append_forwarded(headers: &mut HeaderMap, name: HeaderName, value: &str) {
 mod tests {
     use super::*;
 
+    fn empty_group(host: &str, https: bool) -> crate::config::Group {
+        crate::config::Group {
+            host: host.into(),
+            https,
+            paths: Default::default(),
+            forwarded_prefix: false,
+            rewrite: false,
+            preserve_origin: false,
+            cookie_namespace: false,
+        }
+    }
+
     #[test]
     fn redirects_bare_prefix_to_trailing_slash() {
         let group = crate::config::Group {
@@ -920,6 +1038,27 @@ mod tests {
             None
         );
         assert_eq!(trailing_slash_redirect(&routes, "/other", None), None);
+
+        // A wildcard route is enough on its own: the bare prefix redirects
+        // instead of 404ing.
+        let only_wildcard = crate::route::build_routes(&indexmap::IndexMap::from([(
+            "qbit".to_string(),
+            crate::config::Group {
+                host: "nastty.local:8080".into(),
+                https: true,
+                paths: [("/qbittorrent/*".to_string(), "/*".to_string())]
+                    .into_iter()
+                    .collect(),
+                forwarded_prefix: false,
+                rewrite: false,
+                preserve_origin: false,
+                cookie_namespace: false,
+            },
+        )]));
+        assert_eq!(
+            trailing_slash_redirect(&only_wildcard, "/qbittorrent", None).as_deref(),
+            Some("/qbittorrent/")
+        );
     }
 
     #[test]
@@ -946,15 +1085,7 @@ mod tests {
 
     #[test]
     fn rewrites_origin_and_referer_to_upstream() {
-        let group = crate::config::Group {
-            host: "nastty.local:8080".into(),
-            https: true,
-            paths: Default::default(),
-            forwarded_prefix: false,
-            rewrite: false,
-            preserve_origin: false,
-            cookie_namespace: false,
-        };
+        let group = empty_group("nastty.local:8080", true);
         let route = Route::new("qbit", &group, "/qbittorrent/*", "/*");
         let mut headers = HeaderMap::new();
         headers.insert(header::ORIGIN, HeaderValue::from_static("https://cow"));
@@ -963,7 +1094,7 @@ mod tests {
             HeaderValue::from_static("https://cow/qbittorrent/"),
         );
 
-        rewrite_origin_headers(&mut headers, &route, Some("cow"));
+        rewrite_origin_headers(&mut headers, &route, Some("cow"), "https");
 
         assert_eq!(headers[header::ORIGIN], "https://nastty.local:8080");
         assert_eq!(
@@ -974,15 +1105,7 @@ mod tests {
 
     #[test]
     fn leaves_cross_origin_headers_untouched() {
-        let group = crate::config::Group {
-            host: "nastty.local:8080".into(),
-            https: true,
-            paths: Default::default(),
-            forwarded_prefix: false,
-            rewrite: false,
-            preserve_origin: false,
-            cookie_namespace: false,
-        };
+        let group = empty_group("nastty.local:8080", true);
         let route = Route::new("qbit", &group, "/qbittorrent/*", "/*");
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -994,7 +1117,7 @@ mod tests {
             HeaderValue::from_static("https://evil.test/qbittorrent/"),
         );
 
-        rewrite_origin_headers(&mut headers, &route, Some("cow"));
+        rewrite_origin_headers(&mut headers, &route, Some("cow"), "https");
 
         assert_eq!(headers[header::ORIGIN], "https://evil.test");
         assert_eq!(headers[header::REFERER], "https://evil.test/qbittorrent/");
@@ -1089,9 +1212,41 @@ mod tests {
 
     #[test]
     fn leaves_urls_that_do_not_need_a_prefix() {
-        let mixed = r#"<a href="//cdn.test/x">a</a><a href="/app/keep">b</a><a href="/">c</a>"#;
+        let mixed = r#"<a href="//cdn.test/x">a</a><a href="/app/keep">b</a>"#;
         assert_eq!(rewrite_absolute_paths(mixed, "/app"), None);
         assert_eq!(rewrite_absolute_paths("no urls here", "/app"), None);
+        // An already-prefixed path with a query or fragment is left alone.
+        assert_eq!(
+            rewrite_absolute_paths(r#"<a href="/app?x=1">a</a>"#, "/app"),
+            None
+        );
+        assert_eq!(
+            rewrite_absolute_paths(r#"<a href="/app#top">a</a>"#, "/app"),
+            None
+        );
+        // `/` is the app's own root, not the panel's, so it gets the prefix.
+        assert_eq!(
+            rewrite_absolute_paths(r#"<a href="/">c</a>"#, "/app").unwrap(),
+            r#"<a href="/app/">c</a>"#
+        );
+    }
+
+    #[test]
+    fn accepts_whitespace_around_the_attribute_equals_sign() {
+        let html = r#"<a href = "/x"><img src='/y'>"#;
+        assert_eq!(
+            rewrite_absolute_paths(html, "/app").unwrap(),
+            r#"<a href = "/app/x"><img src='/app/y'>"#
+        );
+    }
+
+    #[test]
+    fn does_not_mistake_identifier_text_for_a_css_url() {
+        assert_eq!(rewrite_absolute_paths("curl(/x)", "/app"), None);
+        assert_eq!(
+            rewrite_absolute_paths("background:url(/x)", "/app").unwrap(),
+            "background:url(/app/x)"
+        );
     }
 
     #[test]
@@ -1112,11 +1267,23 @@ mod tests {
             header::REFERER,
             HeaderValue::from_static("https://cow:443/qbittorrent/?x=1"),
         );
-        canonicalize_default_port(&mut headers, header::ORIGIN, "https");
-        canonicalize_default_port(&mut headers, header::REFERER, "https");
+        canonicalize_default_port(&mut headers, header::ORIGIN);
+        canonicalize_default_port(&mut headers, header::REFERER);
 
         assert_eq!(headers[header::ORIGIN], "https://cow");
         assert_eq!(headers[header::REFERER], "https://cow/qbittorrent/?x=1");
+
+        // The default port is chosen from the value's own scheme.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://cow:80"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("http://cow:443/x"),
+        );
+        canonicalize_default_port(&mut headers, header::ORIGIN);
+        canonicalize_default_port(&mut headers, header::REFERER);
+        assert_eq!(headers[header::ORIGIN], "http://cow");
+        assert_eq!(headers[header::REFERER], "http://cow:443/x");
 
         // Non-default ports and cross-site origins are left alone.
         let mut headers = HeaderMap::new();
@@ -1125,8 +1292,8 @@ mod tests {
             header::REFERER,
             HeaderValue::from_static("https://evil.test:443/x"),
         );
-        canonicalize_default_port(&mut headers, header::ORIGIN, "https");
-        canonicalize_default_port(&mut headers, header::REFERER, "https");
+        canonicalize_default_port(&mut headers, header::ORIGIN);
+        canonicalize_default_port(&mut headers, header::REFERER);
         assert_eq!(headers[header::ORIGIN], "https://cow:8443");
         // Default ports are canonical everywhere; a cross-site origin stays
         // cross-site, so this does not weaken the check.
@@ -1185,8 +1352,80 @@ mod tests {
             redirect("https://nas:8080/login?x=1").unwrap(),
             "/app/login?x=1"
         );
+        // URI schemes are case-insensitive.
+        assert_eq!(redirect("HTTPS://nas:8080/login").unwrap(), "/app/login");
         assert!(redirect("/app/login").is_none());
+        // An already-prefixed path with a query or fragment must not be
+        // prefixed twice.
+        assert!(redirect("/app?x=1").is_none());
+        assert!(redirect("/app#top").is_none());
+        assert!(redirect("https://nas:8080/app?x=1").is_none());
         assert!(redirect("https://elsewhere.test/login").is_none());
         assert!(redirect("relative/login").is_none());
+        // The upstream's own default port is omitted from the comparison.
+        let redirect_with_port =
+            |location: &str| rewrite_location(location, "/app", "nas:443", true);
+        assert_eq!(
+            redirect_with_port("https://nas/login").unwrap(),
+            "/app/login"
+        );
+    }
+
+    #[test]
+    fn compares_same_origin_without_the_default_port() {
+        // A TLS listener proxying to an ordinary HTTP upstream, so the
+        // listener scheme is used for same-origin checks and the upstream
+        // scheme for the rewritten origin.
+        let group = empty_group("127.0.0.1:8080", false);
+        let route = Route::new("app", &group, "/app/*", "/*");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://cow"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://cow/app/"),
+        );
+
+        // `Host: cow:443` while the browser omits `:443` from `Origin`.
+        rewrite_origin_headers(&mut headers, &route, Some("cow:443"), "https");
+
+        assert_eq!(headers[header::ORIGIN], "http://127.0.0.1:8080");
+        assert_eq!(headers[header::REFERER], "http://127.0.0.1:8080/app/");
+    }
+
+    #[test]
+    fn does_not_rewrite_a_cross_scheme_origin() {
+        // Same host, different scheme: an http page must not be accepted as
+        // same-origin by an https listener.
+        let group = empty_group("127.0.0.1:8080", false);
+        let route = Route::new("app", &group, "/app/*", "/*");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://cow"));
+        headers.insert(header::REFERER, HeaderValue::from_static("http://cow/app/"));
+
+        rewrite_origin_headers(&mut headers, &route, Some("cow"), "https");
+
+        assert_eq!(headers[header::ORIGIN], "http://cow");
+        assert_eq!(headers[header::REFERER], "http://cow/app/");
+    }
+
+    #[test]
+    fn prefers_the_authority_over_the_host_header() {
+        let group = empty_group("127.0.0.1:8080", false);
+        let route = Route::new("app", &group, "/app/*", "/*");
+        let request = Request::builder()
+            .uri("https://cow:443/app/x")
+            .header(header::HOST, "evil.test")
+            .header(header::ORIGIN, "https://cow")
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = request.into_parts();
+
+        let mut target = HeaderMap::new();
+        copy_upstream_headers(&mut target, &parts, &route, None, "https", false).unwrap();
+
+        // HTTP/2 carries the public host in `:authority`; a mismatched `Host`
+        // header must not influence forwarding or same-origin checks.
+        assert_eq!(target[X_FORWARDED_HOST], "cow");
+        assert_eq!(target[header::ORIGIN], "http://127.0.0.1:8080");
     }
 }

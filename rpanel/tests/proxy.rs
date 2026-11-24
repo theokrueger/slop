@@ -2,15 +2,16 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, Request},
-    http::{HeaderMap, StatusCode, header},
-    routing::{any, get},
+    http::{HeaderMap, Method, StatusCode, header},
+    routing::any,
 };
+use futures_util::stream;
 use rpanel::{
+    app::router,
     config::Config,
     net::NetworkHistory,
-    panel, proxy,
     route::build_routes,
     state::{AppState, PanelState, build_client},
 };
@@ -68,7 +69,7 @@ fn state(config: Config) -> Arc<AppState> {
 }
 
 fn app(state: Arc<AppState>) -> Router {
-    Router::new().fallback(proxy::handler).with_state(state)
+    router(state)
 }
 
 #[test]
@@ -272,10 +273,7 @@ groups: {}
         client: build_client(false).unwrap(),
         panel: Some(panel_state),
     });
-    let app = Router::new()
-        .route("/", get(panel::handler))
-        .fallback(proxy::handler)
-        .with_state(state);
+    let app = app(state);
 
     let request = Request::builder().uri("/").body(Body::empty()).unwrap();
     let response = app.oneshot(request).await.unwrap();
@@ -525,4 +523,227 @@ groups:
 
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(String::from_utf8_lossy(&body), "cookie=other=1; SID=fresh");
+}
+
+/// An upstream that sends a chunked HTML response with no `Content-Length`.
+async fn upstream_chunked_html(chunks: Vec<Bytes>) -> String {
+    let app = Router::new().fallback(any(move |_request: Request| {
+        let chunks = chunks.clone();
+        async move {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html")],
+                Body::from_stream(stream::iter(
+                    chunks.into_iter().map(Ok::<_, std::io::Error>),
+                )),
+            )
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr.to_string()
+}
+
+#[tokio::test]
+async fn rewrites_chunked_html_without_a_content_length() {
+    let host =
+        upstream_chunked_html(vec![Bytes::from_static(br#"<link href="/css/style.css">"#)]).await;
+    let config = Config::parse(&format!(
+        r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{host}"
+    rewrite: true
+    paths:
+      "/app/*": "/*"
+"#
+    ))
+    .unwrap();
+
+    let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
+    let response = app(state(config)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#"href="/app/css/style.css""#), "{text}");
+}
+
+#[tokio::test]
+async fn streams_responses_larger_than_the_rewrite_buffer() {
+    const CHUNK: usize = 1024 * 1024;
+    let chunks: Vec<Bytes> = (0..5u8)
+        .map(|marker| Bytes::from(vec![b'a' + marker; CHUNK]))
+        .collect();
+    let expected: Vec<u8> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.iter().copied())
+        .collect();
+    let host = upstream_chunked_html(chunks).await;
+    let config = Config::parse(&format!(
+        r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{host}"
+    rewrite: true
+    paths:
+      "/app/*": "/*"
+"#
+    ))
+    .unwrap();
+
+    let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
+    let response = app(state(config)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), expected.as_slice());
+}
+
+/// An upstream that reports the length of the equivalent GET for a HEAD.
+async fn upstream_head_and_get() -> String {
+    let mut page = String::from(r#"<link href="/x">"#);
+    page.push_str(&"x".repeat(1024 - page.len()));
+    let app = Router::new().fallback(any(move |request: Request| {
+        let page = page.clone();
+        async move {
+            let body = if request.method() == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(page)
+            };
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html"),
+                    (header::CONTENT_LENGTH, "1024"),
+                ],
+                body,
+            )
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr.to_string()
+}
+
+#[tokio::test]
+async fn head_responses_keep_the_upstream_content_length() {
+    let host = upstream_head_and_get().await;
+    let config = Config::parse(&format!(
+        r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{host}"
+    rewrite: true
+    paths:
+      "/app/*": "/*"
+"#
+    ))
+    .unwrap();
+
+    let request = Request::builder()
+        .method("HEAD")
+        .uri("/app/")
+        .body(Body::empty())
+        .unwrap();
+    let response = app(state(config.clone())).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "1024");
+
+    // The equivalent GET is rewritten, so the HEAD assertion above proves the
+    // body was deliberately skipped rather than never being a candidate.
+    let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
+    let response = app(state(config)).oneshot(request).await.unwrap();
+    let length = response.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#"href="/app/x""#), "{text}");
+    assert_eq!(length, "1028");
+}
+
+/// An upstream that serves JavaScript with a string the rewriter would alter.
+async fn upstream_javascript() -> String {
+    let app = Router::new().fallback(any(|_request: Request| async move {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/javascript"),
+                (header::LOCATION, "/login"),
+            ],
+            r#"const css = "url(/x)";"#,
+        )
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr.to_string()
+}
+
+#[tokio::test]
+async fn leaves_javascript_responses_untouched() {
+    let host = upstream_javascript().await;
+    let config = Config::parse(&format!(
+        r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{host}"
+    rewrite: true
+    paths:
+      "/app/*": "/*"
+"#
+    ))
+    .unwrap();
+
+    let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
+    let response = app(state(config)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // Redirects are rewritten regardless of the body type.
+    assert_eq!(response.headers()[header::LOCATION], "/app/login");
+
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&body), r#"const css = "url(/x)";"#);
+}
+
+#[tokio::test]
+async fn redirects_a_bare_prefix_when_only_a_wildcard_route_exists() {
+    let config = Config::parse(
+        r#"
+server: { allow_insecure: true }
+groups:
+  app:
+    host: "127.0.0.1:1"
+    paths:
+      "/app/*": "/*"
+"#,
+    )
+    .unwrap();
+
+    let request = Request::builder()
+        .uri("/app?x=1")
+        .body(Body::empty())
+        .unwrap();
+    let response = app(state(config)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(response.headers()[header::LOCATION], "/app/?x=1");
 }

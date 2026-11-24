@@ -14,6 +14,9 @@ const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// month window can still be computed between polls.
 pub const RETENTION: Duration = Duration::from_secs(32 * 24 * 60 * 60);
 
+/// How often network counters are sampled for the panel.
+pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// History is saved at most this often.
 pub const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -90,26 +93,14 @@ impl NetworkHistory {
     /// History that lives only in memory.
     pub fn new(max_age: Duration) -> Self {
         Self {
-            inner: Mutex::new(History {
-                samples: Vec::new(),
-                lifetime: Transfer::default(),
-                max_age,
-                path: None,
-                dirty: false,
-            }),
+            inner: Mutex::new(History::new(max_age, None)),
         }
     }
 
     /// Load the history stored at `path` (if it exists) and persist future
     /// samples there.
     pub fn with_state(max_age: Duration, path: PathBuf) -> Self {
-        let mut history = History {
-            samples: Vec::new(),
-            lifetime: Transfer::default(),
-            max_age,
-            path: Some(path.clone()),
-            dirty: false,
-        };
+        let mut history = History::new(max_age, Some(path.clone()));
         match load(&path) {
             Ok(saved) => history.restore(saved),
             Err(err) if err.kind() != io::ErrorKind::NotFound => {
@@ -199,6 +190,16 @@ impl NetworkHistory {
 }
 
 impl History {
+    fn new(max_age: Duration, path: Option<PathBuf>) -> Self {
+        Self {
+            samples: Vec::new(),
+            lifetime: Transfer::default(),
+            max_age,
+            path,
+            dirty: false,
+        }
+    }
+
     fn restore(&mut self, saved: Saved) {
         if saved.version != STATE_VERSION {
             tracing::warn!(

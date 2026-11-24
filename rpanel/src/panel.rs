@@ -17,9 +17,9 @@ pub async fn handler(State(state): State<Arc<AppState>>) -> Response {
     let Some(panel) = state.panel.as_ref() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "panel unavailable\n").into_response();
     };
-    let status = status::collect(&panel.config.status).await;
+    let system = status::collect(&panel.config.status).await;
     let stats = panel.network.snapshot();
-    let mut response = Html(render(&panel.config, &status, &stats)).into_response();
+    let mut response = Html(render(&panel.config, &system, &stats)).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(

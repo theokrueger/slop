@@ -65,7 +65,8 @@ pub struct PanelConfig {
     #[serde(default)]
     pub status: StatusConfig,
     /// File that stores the network history across restarts. Defaults to the
-    /// platform state directory (`~/.local/state/rpanel/network.yaml`).
+    /// platform state directory (`~/.local/state/rpanel/network.yaml`). Only
+    /// used when the panel and its network status are enabled.
     pub network_state: Option<PathBuf>,
     /// Display name -> URL, rendered in configuration order.
     #[serde(default)]
@@ -151,9 +152,10 @@ pub struct Group {
     /// subpath (e.g. apps behind a path-prefix reverse proxy).
     #[serde(default)]
     pub forwarded_prefix: bool,
-    /// Rewrite root-absolute URLs in proxied responses to the incoming path
-    /// prefix, like nginx `sub_filter`/`proxy_redirect`. For upstreams that
-    /// emit `/css/...` or `"/api/..."` instead of relative paths.
+    /// Rewrite root-absolute URLs in HTML/XHTML attributes and CSS `url(/x)`
+    /// to the incoming path prefix, like nginx `sub_filter`/`proxy_redirect`.
+    /// For upstreams that emit `/css/...` instead of relative paths. Bodies
+    /// are only buffered when they are HTML/XHTML or CSS.
     #[serde(default)]
     pub rewrite: bool,
     /// Forward `Origin` and `Referer` unchanged instead of rewriting them to

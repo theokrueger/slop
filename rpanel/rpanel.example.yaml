@@ -3,13 +3,15 @@
 
 server:
   # Append logs here. Omit to log to stdout.
-  log: "/var/log/rpanel.log"
+  # log: "/var/log/rpanel.log"
   host: 127.0.0.1
-  port: 80
+  # 443 needs the bind capability described in the README; 80 is the default.
+  port: 443
   # Serve plain HTTP. When false, cert and key are required.
   allow_insecure: false
   # Accept invalid upstream TLS certificates (self-signed, wrong hostname).
   allow_insecure_upstream: false
+  # Adjust these paths for your install (they must be readable by the service).
   cert: "/etc/rpanel/cert.pem"
   key: "/etc/rpanel/key.pem"
 
@@ -31,17 +33,18 @@ panel:
   links:
     Tary: "/tary/"
     Name: "/name/"
-  # Where the network history is persisted. Defaults to the platform state
-  # directory (~/.local/state/rpanel/network.yaml).
+  # Where the network history is persisted. Only used when the panel and
+  # status.network are enabled. Defaults to the platform state directory
+  # (~/.local/state/rpanel/network.yaml).
   # network_state: "/home/me/.local/state/rpanel/network.yaml"
 
 groups:
   "Name":
     host: "127.0.0.1:8080"
     https: false
-    # Rewrite root-absolute URLs in HTML attributes (href="/x", src="/x") and
-    # CSS url(/x) to this group's prefix, for upstreams without a base path.
-    # Script contents are left untouched.
+    # Rewrite root-absolute URLs in HTML/XHTML attributes (href="/x",
+    # src="/x") and CSS url(/x) to this group's prefix, for upstreams without a
+    # base path. JavaScript and JSON are left untouched.
     # rewrite: true
     # Forward Origin/Referer unchanged for apps that validate them against
     # X-Forwarded-Host (reverse-proxy aware, e.g. qBittorrent).
@@ -50,7 +53,6 @@ groups:
     # same origin cannot shadow them (avoids login loops from a stale session).
     # cookie_namespace: true
     paths:
-      "/name": "/"
       "/name/*": "/*"
   "Tary":
     host: "cow.local:3001"
@@ -58,7 +60,6 @@ groups:
     # Send X-Forwarded-Prefix for apps served under a path prefix.
     forwarded_prefix: true
     paths:
-      "/tary": "/"
       "/tary/*": "/*"
   "API":
     host: "127.0.0.1:8081"

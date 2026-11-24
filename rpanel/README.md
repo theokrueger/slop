@@ -60,7 +60,7 @@ See [`rpanel.example.yaml`](rpanel.example.yaml) for a complete example.
 | `status.uptime` | `true` | System uptime. |
 | `status.network` | `true` | Current speed and throughput windows. |
 | `status.status` | `[]` | systemd units to report. |
-| `network_state` | state dir | File that keeps the network history across restarts. |
+| `network_state` | state dir | File that keeps the network history across restarts. Only used when the panel and `status.network` are enabled. |
 | `links` | `{}` | Display name -> URL, rendered in order. |
 
 `status.status` entries are either a unit name (`tary`) or a mapping for a user
@@ -73,19 +73,21 @@ status:
     user: true
 ```
 
-Network counters are sampled every 10 seconds. The panel shows the current
-upload/download speed for "Now", and the total bytes transferred for the last
-5 minutes, hour, day, month, and all time. Loopback interfaces are excluded.
+Network counters are sampled every 10 seconds while the panel is enabled and
+`status.network` is on. The panel shows the current upload/download speed for
+"Now", and the total bytes transferred for the last 5 minutes, hour, day,
+month, and all time. Loopback interfaces are excluded.
 
 The history is written to `panel.network_state` (by default
 `~/.local/state/rpanel/network.yaml`, or the platform state directory) every
 minute and on shutdown, so the windows and the all-time total survive restarts
-and reboots. Set `network_state` to override the location.
+and reboots. Set `network_state` to override the location. When the panel or
+`status.network` is disabled, the history is kept in memory only.
 
 ### `groups`
 
-Each group has an upstream `host`, an `https` flag, a `forwarded_prefix` flag,
-and a map of incoming path patterns to upstream path patterns.
+Each group has an upstream `host`, optional flags, and a map of incoming path
+patterns to upstream path patterns.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -93,7 +95,7 @@ and a map of incoming path patterns to upstream path patterns.
 | `https` | `false` | Connect to the upstream over TLS. |
 | `paths` | `{}` | Incoming path pattern -> upstream path pattern. |
 | `forwarded_prefix` | `false` | Send `X-Forwarded-Prefix` with the matched incoming path prefix (no trailing slash). |
-| `rewrite` | `false` | Rewrite root-absolute URLs in responses to the group's path prefix. |
+| `rewrite` | `false` | Rewrite root-absolute URLs in HTML/XHTML and CSS responses to the group's path prefix. |
 | `preserve_origin` | `false` | Forward `Origin`/`Referer` unchanged instead of rewriting them to the upstream origin. |
 | `cookie_namespace` | `false` | Keep the group's cookies under `rp_<prefix>_<name>` so apps on the same origin cannot shadow each other's sessions. |
 
@@ -103,14 +105,12 @@ groups:
     host: "127.0.0.1:8080"
     https: false
     paths:
-      "/name": "/"
       "/name/*": "/*"
   "Tary":
     host: "cow.local:3001"
     https: false
     forwarded_prefix: true
     paths:
-      "/tary": "/"
       "/tary/*": "/*"
   "API":
     host: "127.0.0.1:8081"
@@ -126,10 +126,12 @@ Path matching:
   `/api/*` matches `/api/request` with capture `request`.
 - The wildcard is substituted into the upstream pattern:
   `/api/request` -> `/v1/request`, and `/name/request` -> `/request`.
-- Exact routes win over wildcards; longer wildcard prefixes win over shorter
-  ones.
-- If both `/x` and `/x/*` are configured, a request for `/x` is redirected
-  (308) to `/x/` so relative URLs resolve under the wildcard route.
+- If `/x/*` is configured, a request for `/x` (without the trailing slash)
+  is redirected (308) to `/x/` so relative URLs resolve under the wildcard
+  route. This redirect runs before route matching, so an exact `/x` route
+  alongside it is shadowed.
+- Among the routes that still match, exact routes win over wildcards, and
+  longer wildcard prefixes win over shorter ones.
 - Query strings are preserved.
 - Unmatched paths return `404`.
 
@@ -143,10 +145,20 @@ client-supplied value), `X-Forwarded-Host`, `X-Forwarded-Proto`, and
 - HTTPS upstreams use the platform's native root certificates.
 - For same-origin requests, `Origin` and `Referer` are rewritten to the
   upstream origin so upstream CSRF checks keep working. Cross-origin values
-  are forwarded unchanged, so the upstream still rejects them.
+  are forwarded unchanged, so the upstream still rejects them. A default port
+  on `Host` (`:443` or `:80`) does not prevent same-origin detection, but a
+  different scheme does (an `http://host` origin is not accepted by an HTTPS
+  listener).
 - `X-Forwarded-For` appends the client address to any value the client sent. If
   rpanel is directly exposed to untrusted clients and an upstream trusts that
   header for authorization, strip or ignore it upstream.
+- The public scheme used for `X-Forwarded-Proto` and same-origin checks
+  comes from `server.allow_insecure`; rpanel overwrites any client-supplied
+  `X-Forwarded-Proto` and does not trust one from an upstream proxy. Run
+  rpanel as the TLS terminator if you need HTTPS.
+- The panel has no authentication. `server.host` defaults to `127.0.0.1`;
+  if you expose rpanel, anyone who can reach it can see the panel and its
+  links.
 - The panel is served with `Content-Security-Policy`, `X-Content-Type-Options`,
   and `Referrer-Policy` headers and is never cached.
 - Storage reporting omits virtual filesystems such as `proc`, `sysfs`, and
@@ -174,12 +186,17 @@ client-supplied value), `X-Forwarded-Host`, `X-Forwarded-Proto`, and
   `proxy_redirect` do for upstreams that do not support a base path. It
   prefixes root-absolute URLs in HTML attribute values (`href="/x"`,
   `src="/x"`, `action`, `poster`) and in CSS `url(/x)`, and rewrites
-  `Location` redirects that point at the upstream root. Requests to that group
-  drop `Accept-Encoding` so bodies arrive uncompressed, and bodies over 4 MiB
-  are streamed through unmodified. Script strings are deliberately not
-  rewritten: touching every quoted `"/` corrupts regex literals in vendored
-  libraries (qBittorrent's MooTools broke this way), and paths built in
-  JavaScript are better handled by the app's own base-path setting.
+  `Location` redirects that point at the upstream root. `href="/"` becomes the
+  group's prefix root, while protocol-relative URLs (`//cdn.example/x`) are
+  left alone. Responses are only rewritten when they are `text/html`,
+  `application/xhtml+xml`, or `text/css`; JavaScript and JSON are never
+  touched. Requests to that group drop `Accept-Encoding` so bodies arrive
+  uncompressed, and responses larger than 4 MiB, or that take longer than 2
+  seconds to arrive, are streamed through unmodified. Within HTML, only quoted
+  attribute values and CSS `url()` are rewritten; bare quoted strings are left
+  alone, because touching every quoted `"/` corrupts regex literals in
+  vendored libraries (qBittorrent's MooTools broke this way), and paths built
+  in JavaScript are better handled by the app's own base-path setting.
 - The server shuts down gracefully on Ctrl-C or SIGTERM.
 
 ## Tests

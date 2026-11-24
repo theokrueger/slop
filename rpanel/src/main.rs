@@ -1,16 +1,16 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use axum::{Router, routing::get};
+use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use rpanel::{
+    app::router,
     config::{Config, ServerConfig},
-    net::{NetworkHistory, RETENTION, spawn_sampler},
-    panel, proxy,
+    net::{NetworkHistory, RETENTION, SAMPLE_INTERVAL, save, spawn_sampler},
     route::build_routes,
     state::{AppState, PanelState, build_client},
 };
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
     let network = Arc::new(network_history(&config));
 
     if config.panel.enable && config.panel.status.network {
-        spawn_sampler(network.clone(), Duration::from_secs(10));
+        spawn_sampler(network.clone(), SAMPLE_INTERVAL);
     }
 
     let panel_state = config.panel.enable.then(|| {
@@ -101,29 +101,13 @@ async fn main() -> Result<()> {
         panel: panel_state,
     });
 
-    let mut app = Router::new();
-    if state.panel.is_some() {
-        app = app.route("/", get(panel::handler));
-    }
-    let app = app.fallback(proxy::handler).with_state(state);
-
+    let app = router(state);
     let handle = axum_server::Handle::<SocketAddr>::new();
     spawn_shutdown(handle.clone());
-
-    if let Some(tls) = tls {
-        axum_server::tls_rustls::bind_rustls(addr, tls)
-            .handle(handle)
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await?;
-    } else {
-        axum_server::bind(addr)
-            .handle(handle)
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await?;
-    }
+    serve(addr, tls, app, handle).await?;
 
     // Persist the last few samples collected before shutting down.
-    rpanel::net::save(&network);
+    save(&network);
 
     Ok(())
 }
@@ -143,13 +127,17 @@ fn default_state_path() -> PathBuf {
 }
 
 fn network_history(config: &Config) -> NetworkHistory {
-    match &config.panel.network_state {
-        Some(path) => NetworkHistory::with_state(RETENTION, path.clone()),
-        None if config.panel.enable && config.panel.status.network => {
-            NetworkHistory::with_state(RETENTION, default_state_path())
-        }
-        None => NetworkHistory::new(RETENTION),
+    // Only persist when the panel will actually sample network counters;
+    // otherwise there is nothing to remember across restarts.
+    if !config.panel.enable || !config.panel.status.network {
+        return NetworkHistory::new(RETENTION);
     }
+    let path = config
+        .panel
+        .network_state
+        .clone()
+        .unwrap_or_else(default_state_path);
+    NetworkHistory::with_state(RETENTION, path)
 }
 
 fn init_logging(server: &ServerConfig) -> Result<Option<WorkerGuard>> {
@@ -194,6 +182,30 @@ async fn resolve_addr(server: &ServerConfig) -> Result<SocketAddr> {
         .or_else(|| addrs.first())
         .copied()
         .with_context(|| format!("no address found for {}:{}", server.host, server.port))
+}
+
+async fn serve(
+    addr: SocketAddr,
+    tls: Option<RustlsConfig>,
+    app: Router,
+    handle: axum_server::Handle<SocketAddr>,
+) -> Result<()> {
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    match tls {
+        Some(tls) => {
+            axum_server::tls_rustls::bind_rustls(addr, tls)
+                .handle(handle)
+                .serve(service)
+                .await?;
+        }
+        None => {
+            axum_server::bind(addr)
+                .handle(handle)
+                .serve(service)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 fn spawn_shutdown(handle: axum_server::Handle<SocketAddr>) {
