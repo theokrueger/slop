@@ -42,6 +42,7 @@ The default config path is =~/.config/tproxy.yaml= (or
 #+begin_src sh
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}"
 touch "${XDG_CONFIG_HOME:-$HOME/.config}/tproxy.yaml"
+chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/tproxy.yaml"
 #+end_src
 
 Then run =tproxy useradd= and =tproxy modeladd=. Alternatively, use =-c FILE=
@@ -130,18 +131,19 @@ rewritten back to the alias.
 * Usage dashboard
 
 =GET /= serves a self-contained HTML dashboard that graphs request counts per
-user and model in hourly bins over the last 30 days. =GET /usage.json= returns
-the underlying hourly buckets. Neither endpoint requires authentication, so
-anyone who can reach the server can see user names and model usage; restrict
-access with a firewall or reverse proxy if that is not acceptable.
+user and model in hourly bins for ranges up to the last 30 days. =GET
+/usage.json= returns the underlying hourly buckets. Neither endpoint requires
+authentication, so anyone who can reach the server can see user names and
+model usage; restrict access with a firewall or reverse proxy if that is not
+acceptable.
 
 A request is counted once it has been forwarded to an upstream, including
 upstream error responses. Counters live in memory and are flushed every 5
 minutes as append-only updates to =$XDG_DATA_HOME/tproxy_usage.json.log=,
 compacted into =$XDG_DATA_HOME/tproxy_usage.json= when the journal grows
-large, when expired buckets are pruned, and on shutdown. The default directory
-is =~/.local/share=. Both files use mode =0600=, and buckets older than 30
-days are pruned.
+large, when expired buckets are pruned, at startup, and on shutdown. The
+default directory is =~/.local/share=. Both files use mode =0600=, and buckets
+older than 30 days are pruned.
 
 * Reverse proxy
 
@@ -168,7 +170,8 @@ For public exposure:
 - Use the generated keys from =tproxy useradd=. Short user keys produce a
   startup warning.
 - Remote upstream connections must use HTTPS. Loopback HTTP upstreams are
-  allowed unless explicitly overridden.
+  allowed automatically. =server.allow_insecure_upstream: true= permits remote
+  plaintext HTTP but logs a warning for each such model at startup.
 - Restrict the listening port with a firewall; bind to loopback when possible.
 - The usage dashboard at =/= and =/usage.json= is public and exposes user
   names and model usage. Block it at the reverse proxy or firewall if the

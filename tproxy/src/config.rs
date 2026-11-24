@@ -188,68 +188,7 @@ impl Config {
             bail!("server.max_concurrency must be greater than zero");
         }
         for (alias, model) in &self.models {
-            if alias.trim().is_empty() {
-                bail!("model alias cannot be empty");
-            }
-            let url = reqwest::Url::parse(&model.endpoint)
-                .with_context(|| format!("invalid endpoint for model {alias:?}"))?;
-            if !matches!(url.scheme(), "http" | "https") {
-                bail!("model {alias:?} endpoint must use http or https");
-            }
-            if !url.username().is_empty() || url.password().is_some() {
-                bail!("model {alias:?} endpoint must not contain credentials; use api_key");
-            }
-            if url.query().is_some() || url.fragment().is_some() {
-                bail!("model {alias:?} endpoint must not contain a query string or fragment");
-            }
-            if url.scheme() == "http"
-                && !self.server.allow_insecure_upstream
-                && !is_loopback_host(url.host_str().unwrap_or_default())
-            {
-                bail!(
-                    "model {alias:?} uses plaintext HTTP; use HTTPS or set server.allow_insecure_upstream: true"
-                );
-            }
-            if model.context_window == 0 {
-                bail!("model {alias:?} context_window must be greater than zero");
-            }
-            if model.max_tokens == 0 {
-                bail!("model {alias:?} max_tokens must be greater than zero");
-            }
-            if model.input.is_empty()
-                || model
-                    .input
-                    .iter()
-                    .any(|input| !matches!(input.as_str(), "text" | "image"))
-            {
-                bail!("model {alias:?} input must contain only text or image");
-            }
-            if let Some(name) = &model.name
-                && name.trim().is_empty()
-            {
-                bail!("model {alias:?} name cannot be empty");
-            }
-            if let Some(modelname) = &model.modelname
-                && modelname.trim().is_empty()
-            {
-                bail!("model {alias:?} modelname cannot be empty");
-            }
-            if let Some(api_key) = &model.api_key
-                && api_key.trim().is_empty()
-            {
-                bail!("model {alias:?} api_key cannot be empty");
-            }
-            if [
-                model.cost.input,
-                model.cost.output,
-                model.cost.cache_read,
-                model.cost.cache_write,
-            ]
-            .iter()
-            .any(|cost| !cost.is_finite() || *cost < 0.0)
-            {
-                bail!("model {alias:?} cost values must be finite and non-negative");
-            }
+            self.validate_model(alias, model)?;
         }
         let mut owners = BTreeMap::new();
         for (name, key) in &self.users {
@@ -269,11 +208,86 @@ impl Config {
         Ok(())
     }
 
+    /// Validate one model. Used by [`Self::validate`] and by the CLI, which
+    /// needs to check a model before inserting it.
+    pub(crate) fn validate_model(&self, alias: &str, model: &Model) -> Result<()> {
+        if alias.trim().is_empty() {
+            bail!("model alias cannot be empty");
+        }
+        let url = reqwest::Url::parse(&model.endpoint)
+            .with_context(|| format!("invalid endpoint for model {alias:?}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("model {alias:?} endpoint must use http or https");
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!("model {alias:?} endpoint must not contain credentials; use api_key");
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!("model {alias:?} endpoint must not contain a query string or fragment");
+        }
+        if url.scheme() == "http"
+            && !self.server.allow_insecure_upstream
+            && !is_loopback_host(url.host_str().unwrap_or_default())
+        {
+            bail!(
+                "model {alias:?} uses plaintext HTTP; use HTTPS or set server.allow_insecure_upstream: true"
+            );
+        }
+        if model.context_window == 0 {
+            bail!("model {alias:?} context_window must be greater than zero");
+        }
+        if model.max_tokens == 0 {
+            bail!("model {alias:?} max_tokens must be greater than zero");
+        }
+        if model.input.is_empty()
+            || model
+                .input
+                .iter()
+                .any(|input| !matches!(input.as_str(), "text" | "image"))
+        {
+            bail!("model {alias:?} input must contain only text or image");
+        }
+        if let Some(name) = &model.name
+            && name.trim().is_empty()
+        {
+            bail!("model {alias:?} name cannot be empty");
+        }
+        if let Some(modelname) = &model.modelname
+            && modelname.trim().is_empty()
+        {
+            bail!("model {alias:?} modelname cannot be empty");
+        }
+        if let Some(api_key) = &model.api_key
+            && api_key.trim().is_empty()
+        {
+            bail!("model {alias:?} api_key cannot be empty");
+        }
+        if [
+            model.cost.input,
+            model.cost.output,
+            model.cost.cache_read,
+            model.cost.cache_write,
+        ]
+        .iter()
+        .any(|cost| !cost.is_finite() || *cost < 0.0)
+        {
+            bail!("model {alias:?} cost values must be finite and non-negative");
+        }
+        Ok(())
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let text = serde_yaml_ng::to_string(self).context("serialize config")?;
         write_atomic(path, text.as_bytes())
     }
+}
+
+/// Whether an upstream endpoint uses plaintext HTTP to a non-loopback host.
+pub fn is_remote_plaintext_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "http" && url.host_str().is_some_and(|host| !is_loopback_host(host))
+    })
 }
 
 /// Whether an upstream host is loopback. `Url::host_str` keeps the brackets
@@ -417,6 +431,17 @@ users:
         config.server.host = "127.0.0.1".into();
         config.server.port = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn detects_remote_plaintext_endpoints() {
+        assert!(is_remote_plaintext_endpoint("http://example.com/v1"));
+        assert!(is_remote_plaintext_endpoint("HTTP://example.com/v1"));
+        assert!(!is_remote_plaintext_endpoint("https://example.com/v1"));
+        assert!(!is_remote_plaintext_endpoint("http://127.0.0.1:8080/v1"));
+        assert!(!is_remote_plaintext_endpoint("http://localhost/v1"));
+        assert!(!is_remote_plaintext_endpoint("http://[::1]:8080/v1"));
+        assert!(!is_remote_plaintext_endpoint("not a url"));
     }
 
     #[test]

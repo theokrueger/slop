@@ -1,4 +1,7 @@
-use crate::{config::Config, usage::Usage};
+use crate::{
+    config::Config,
+    usage::{Snapshot, Usage},
+};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -234,15 +237,8 @@ async fn dashboard() -> Html<&'static str> {
     Html(DASHBOARD)
 }
 
-async fn usage_json(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let body = serde_json::to_vec(&state.usage.snapshot_now())
-        .map_err(|e| ApiError::internal(format!("serialize usage: {e}")))?;
-    let mut response = Response::new(Body::from(body));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Ok(response)
+async fn usage_json(State(state): State<AppState>) -> Json<Snapshot> {
+    Json(state.usage.snapshot_now())
 }
 
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -278,7 +274,7 @@ async fn forward(State(state): State<AppState>, request: Request) -> Result<Resp
     let alias = payload
         .get("model")
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad_request("missing model field"))?
+        .ok_or_else(|| ApiError::bad_request("missing or non-string model field"))?
         .to_string();
     let model = state
         .config

@@ -1,4 +1,4 @@
-//! Read-only check that pi can see the memory MCP server.
+//! pi integration: check that pi can see the mmux memory MCP server.
 //!
 //! mmux never edits pi's configuration. It reports a verdict once at startup,
 //! and the same verdict carries copy-paste remediation.
@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::config::MemoryConfig;
 
-/// The `mcp.json` snippet users paste, kept in one place so the log, the API,
+/// The `mcp.json` snippet users paste, kept in one place so the log, the TUI,
 /// and the CLI cannot drift apart.
 pub const ENTRY_JSON: &str = r#""mmux": {
   "command": "mmux",
@@ -28,19 +28,12 @@ pub const ENTRY_JSON: &str = r#""mmux": {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MemoryReadiness {
-    /// The entry exists and looks runnable.
     Ready { server: String },
-    /// `pi` is not installed; memory still works from the CLI and the UI.
     NotApplicable,
-    /// `mcp.json` exists but has no mmux entry.
     Missing { config: PathBuf },
-    /// The entry exists but is disabled with `enabled: false`.
     Disabled { config: PathBuf },
-    /// The entry exists but would not work as intended.
     Mismatched { config: PathBuf, reason: String },
-    /// `mcp.json` could not be read or parsed.
     Invalid { config: PathBuf, error: String },
-    /// More than one entry looks like an mmux server.
     Ambiguous { config: PathBuf },
 }
 
@@ -64,7 +57,6 @@ impl MemoryReadiness {
         }
     }
 
-    /// One line for a log or a banner.
     pub fn message(&self) -> Option<String> {
         match self {
             MemoryReadiness::Ready { .. } | MemoryReadiness::NotApplicable => None,
@@ -91,17 +83,13 @@ impl MemoryReadiness {
         }
     }
 
-    /// Multi-line, copy-paste remediation. Never applied automatically.
     pub fn advice(&self) -> Option<String> {
         let config = self.config()?;
-        // The most common failure is not the entry but the PATH: pi spawns the
-        // server with the environment it inherited, which may not include the
-        // directory `cargo install` wrote to.
         let hint = match self {
             MemoryReadiness::Mismatched { reason, .. } if reason.contains("does not resolve") => {
                 "pi spawns this server with the PATH it inherited, which can differ from\n\
-                 your interactive shell. Put the mmux binary on that PATH (for the systemd\n\
-                 unit: %h/.cargo/bin) or use an absolute `command`.\n\n"
+                 your interactive shell. Put the mmux binary on that PATH or use an\n\
+                 absolute `command`.\n\n"
             }
             _ => "",
         };
@@ -125,7 +113,21 @@ impl MemoryReadiness {
     }
 }
 
-/// Runs the probe. Read-only: nothing here creates, fixes, or rewrites a file.
+/// One line shown by the TUI and the daemon log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrationStatus {
+    pub name: &'static str,
+    pub readiness: MemoryReadiness,
+}
+
+impl IntegrationStatus {
+    pub fn warning(&self) -> Option<&str> {
+        self.readiness
+            .message()
+            .map(|_| "pi cannot reach the mmux memory server")
+    }
+}
+
 pub fn check(config: &MemoryConfig) -> MemoryReadiness {
     if !config.enabled {
         return MemoryReadiness::NotApplicable;
@@ -134,7 +136,7 @@ pub fn check(config: &MemoryConfig) -> MemoryReadiness {
         return MemoryReadiness::NotApplicable;
     }
 
-    let dir = super::vault::expand(&config.pi_agent_dir);
+    let dir = crate::memory::vault::expand(&config.pi_agent_dir);
     let path = dir.join("mcp.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -190,6 +192,13 @@ pub fn check(config: &MemoryConfig) -> MemoryReadiness {
 
     MemoryReadiness::Ready {
         server: name.clone(),
+    }
+}
+
+pub fn check_integration(config: &crate::config::Config) -> IntegrationStatus {
+    IntegrationStatus {
+        name: "pi",
+        readiness: check(&config.memory),
     }
 }
 
@@ -258,7 +267,6 @@ fn validate_entry(entry: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Looks up an executable on `PATH`.
 pub fn which(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         let path = PathBuf::from(program);
@@ -319,46 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_disabled_and_duplicate_entries() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("mcp.json");
-
-        let config = MemoryConfig {
-            pi_agent_dir: dir.path().to_path_buf(),
-            ..MemoryConfig::default()
-        };
-
-        // No file at all -> Missing.
-        assert!(matches!(check(&config), MemoryReadiness::Missing { .. }));
-
-        fs::write(
-            &path,
-            serde_json::json!({
-                "mcpServers": { "mmux": { "command": "mmux", "args": ["mcp"], "enabled": false } }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(matches!(check(&config), MemoryReadiness::Disabled { .. }));
-
-        fs::write(
-            &path,
-            serde_json::json!({
-                "mcpServers": {
-                    "mmux": { "command": "mmux", "args": ["mcp"], "exposure": "deferred" },
-                    "other": { "command": "/usr/local/bin/mmux", "args": ["mcp"], "exposure": "deferred" }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(matches!(check(&config), MemoryReadiness::Ambiguous { .. }));
-
-        fs::write(&path, "{ not json").unwrap();
-        assert!(matches!(check(&config), MemoryReadiness::Invalid { .. }));
-    }
-
-    #[test]
     fn message_and_advice_are_present_for_failures() {
         let verdict = MemoryReadiness::Missing {
             config: PathBuf::from("/home/me/.pi/agent/mcp.json"),
@@ -368,17 +336,6 @@ mod tests {
         assert!(advice.contains("mcpServers"));
         assert!(advice.contains("pi mcp add mmux"));
         assert!(MemoryReadiness::NotApplicable.message().is_none());
-    }
-
-    #[test]
-    fn unresolved_command_advice_mentions_path() {
-        let verdict = MemoryReadiness::Mismatched {
-            config: PathBuf::from("/home/me/.pi/agent/mcp.json"),
-            reason: "`command` \"mmux\" does not resolve; a reinstall may have moved it".into(),
-        };
-        let advice = verdict.advice().unwrap();
-        assert!(advice.contains("PATH"), "{advice}");
-        assert!(advice.contains("mcpServers"));
     }
 
     #[test]

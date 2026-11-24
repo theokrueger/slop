@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -13,23 +11,19 @@ pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config.example.toml");
 
 pub const DEFAULT_ROWS: u16 = 30;
 pub const DEFAULT_COLS: u16 = 100;
-
-/// Default `tracing` filter when `[logging].filter` is unset and `RUST_LOG` is
-/// absent. `tower_http` is noisy at `info`, so it stays at `warn`.
-pub const DEFAULT_LOG_FILTER: &str = "mmux=info,tower_http=warn";
+pub const DEFAULT_LOG_FILTER: &str = "mmux=info";
 
 /// Top-level mmux configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct Config {
-    pub server: ServerConfig,
-    pub auth: AuthConfig,
-    pub workspace: WorkspaceConfig,
     pub terminal: TerminalConfig,
+    pub workspace: WorkspaceConfig,
+    pub new_project: NewProjectConfig,
+    pub pane: PaneDefaults,
     pub logging: LoggingConfig,
     pub memory: MemoryConfig,
-    pub new_project: NewProjectConfig,
 }
 
 impl Config {
@@ -48,10 +42,56 @@ impl Config {
     fn load_file(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
+        if let Ok(config) = Self::from_toml(&text) {
+            return Ok(config);
+        }
+        // The previous web-based mmux used the same config path with a
+        // different shape. Keep upgrading painless without silently accepting
+        // arbitrary unknown keys: only a document that actually has the old
+        // sections is migrated.
+        if looks_like_legacy_config(&text)
+            && let Some(config) = Self::from_legacy(&text)
+        {
+            eprintln!(
+                "mmux: {} uses the old web-multiplexer configuration; \
+                 using migrated settings. Regenerate it with: \
+                 mmux --print-default-config > {}",
+                path.display(),
+                path.display()
+            );
+            return Ok(config);
+        }
         Self::from_toml(&text).with_context(|| format!("failed to load config {}", path.display()))
     }
 
-    /// Parses and validates a TOML document.
+    /// Best-effort migration of the previous web version's configuration. The
+    /// new layout is one pane per project, so the first old pane's command is
+    /// kept; every other old pane is left in the backed-up file.
+    fn from_legacy(text: &str) -> Option<Self> {
+        let legacy: LegacyConfig = toml::from_str(text).ok()?;
+        let defaults = Self::default();
+        let first_pane = legacy
+            .new_project
+            .and_then(|new_project| new_project.panes.into_iter().next());
+        let (command, pane) = match first_pane {
+            Some(pane) => (
+                pane.command,
+                (!pane.env.is_empty()).then_some(PaneTemplate { env: pane.env }),
+            ),
+            None => (defaults.new_project.command.clone(), None),
+        };
+        let config = Self {
+            terminal: legacy.terminal.unwrap_or(defaults.terminal),
+            workspace: legacy.workspace.unwrap_or(defaults.workspace),
+            new_project: NewProjectConfig { command, pane },
+            pane: defaults.pane,
+            logging: legacy.logging.unwrap_or(defaults.logging),
+            memory: legacy.memory.unwrap_or(defaults.memory),
+        };
+        config.validate().ok()?;
+        Some(config)
+    }
+
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text).context("invalid TOML")?;
         config
@@ -72,55 +112,81 @@ impl Config {
         if !(10..=1000).contains(&self.terminal.cols) {
             return Err("terminal.cols must be between 10 and 1000".into());
         }
-        if !(1..=24 * 365).contains(&self.auth.session_hours) {
-            return Err("auth.session_hours must be between 1 and 8760".into());
-        }
-        if self.auth.pam_service.trim().is_empty() {
-            return Err("auth.pam_service must not be empty".into());
-        }
         if self.logging.filter.trim().is_empty() {
             return Err("logging.filter must not be empty".into());
         }
-        self.memory.validate()?;
         if self.workspace.root.as_os_str().is_empty() {
             return Err("workspace.root must not be empty".into());
         }
-        if self.new_project.panes.is_empty() {
-            return Err("new_project.panes must contain at least one pane".into());
-        }
-
-        let mut slots = std::collections::HashSet::new();
-        for (index, pane) in self.new_project.panes.iter().enumerate() {
-            if !slots.insert(pane.slot) {
-                return Err(format!(
-                    "new_project.panes[{index}] uses slot `{}` more than once",
-                    pane.slot
-                ));
-            }
-            if let Some(program) = pane.command.first() {
-                if program.is_empty() {
-                    return Err(format!(
-                        "new_project.panes[{index}].command must not start with an empty string"
-                    ));
-                }
-                if pane.command.iter().any(|arg| arg.contains('\0')) {
-                    return Err(format!(
-                        "new_project.panes[{index}].command contains a NUL byte"
-                    ));
-                }
-            }
-            if pane
-                .env
-                .keys()
-                .any(|key| key.is_empty() || key.contains('='))
-            {
-                return Err(format!(
-                    "new_project.panes[{index}].env contains an invalid variable name"
-                ));
+        validate_command("new_project.command", &self.new_project.command)?;
+        validate_command("pane.command", &self.pane.command)?;
+        for (index, pane) in [&self.new_project.pane, &self.pane.pane].iter().enumerate() {
+            if let Some(pane) = pane {
+                validate_env(&format!("pane[{index}].env"), &pane.env)?;
             }
         }
+        self.memory.validate()?;
         Ok(())
     }
+}
+
+fn validate_command(name: &str, command: &[String]) -> Result<(), String> {
+    if let Some(program) = command.first() {
+        if program.is_empty() {
+            return Err(format!("{name} must not start with an empty string"));
+        }
+        if command.iter().any(|arg| arg.contains('\0')) {
+            return Err(format!("{name} contains a NUL byte"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_env(name: &str, env: &BTreeMap<String, String>) -> Result<(), String> {
+    if env.keys().any(|key| key.is_empty() || key.contains('=')) {
+        return Err(format!("{name} contains an invalid variable name"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LegacyConfig {
+    #[serde(default)]
+    terminal: Option<TerminalConfig>,
+    #[serde(default)]
+    workspace: Option<WorkspaceConfig>,
+    #[serde(default)]
+    new_project: Option<LegacyNewProject>,
+    #[serde(default)]
+    memory: Option<MemoryConfig>,
+    #[serde(default)]
+    logging: Option<LoggingConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LegacyNewProject {
+    #[serde(default)]
+    panes: Vec<LegacyPane>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LegacyPane {
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+fn looks_like_legacy_config(text: &str) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    value.get("server").is_some()
+        || value.get("auth").is_some()
+        || value
+            .get("new_project")
+            .and_then(|new_project| new_project.get("panes"))
+            .is_some()
 }
 
 /// Validates a user-visible project or pane label.
@@ -140,38 +206,20 @@ pub fn validate_label(label: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ServerConfig {
-    /// Address to listen on. Keep this on loopback and use a TLS
-    /// reverse proxy (or an SSH tunnel) for remote access.
-    pub bind: SocketAddr,
-    /// Mark the session cookie `Secure`. Enable when served over HTTPS.
-    pub secure_cookies: bool,
+pub struct TerminalConfig {
+    /// Size used before the first client reports its viewport.
+    pub rows: u16,
+    pub cols: u16,
+    /// Fixed palette reported to child programs that query terminal colors.
+    pub appearance: Appearance,
 }
 
-impl Default for ServerConfig {
+impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
-            secure_cookies: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AuthConfig {
-    /// PAM service used to verify Linux credentials. The service must allow
-    /// password authentication for the user mmux runs as.
-    pub pam_service: String,
-    /// Session lifetime, refreshed on use.
-    pub session_hours: u64,
-}
-
-impl Default for AuthConfig {
-    fn default() -> Self {
-        Self {
-            pam_service: "login".into(),
-            session_hours: 24,
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            appearance: Appearance::Dark,
         }
     }
 }
@@ -179,8 +227,7 @@ impl Default for AuthConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
-    /// Interactive directory picker is confined to this subtree.
-    /// `~` is expanded. Set to `/` to browse the whole filesystem.
+    /// Root for the new-project directory prompt. `~` is expanded.
     pub root: PathBuf,
 }
 
@@ -195,9 +242,6 @@ impl Default for WorkspaceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoggingConfig {
-    /// `tracing` environment-filter syntax, for example `"mmux=info"`.
-    /// Configuration belongs in this file, not in the service environment;
-    /// `RUST_LOG` still overrides it for one-off debugging.
     pub filter: String,
 }
 
@@ -211,21 +255,65 @@ impl Default for LoggingConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct NewProjectConfig {
+    /// Command for the first pane of a new project. An empty command starts
+    /// `$SHELL`. `{session_id}` is replaced once per pane.
+    pub command: Vec<String>,
+    /// Optional per-pane environment variables for that first pane.
+    pub pane: Option<PaneTemplate>,
+}
+
+impl Default for NewProjectConfig {
+    fn default() -> Self {
+        Self {
+            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
+            pane: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaneDefaults {
+    /// Command used when splitting a pane. An empty command starts `$SHELL`.
+    pub command: Vec<String>,
+    /// Optional environment variables for split panes.
+    pub pane: Option<PaneTemplate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaneTemplate {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// A pane definition, used by the config template and by persisted layouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneConfig {
+    /// Program and arguments. An empty list starts `$SHELL`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Extra environment variables for this pane.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl PaneConfig {
+    pub fn shell() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MemoryConfig {
-    /// Master switch for the document vault, the MCP server, and history
-    /// capture. `false` leaves every pane and every other feature untouched.
     pub enabled: bool,
-    /// Vault root. `None` uses `$XDG_STATE_HOME/mmux/memory`.
     pub dir: Option<PathBuf>,
-    /// Largest document the CLI, UI, or MCP will write.
     pub max_doc_bytes: usize,
-    /// Previous revisions kept per document. `0` keeps no history.
     pub history_versions: usize,
-    /// Whether agents may write. `explicit` allows writes when the user asks;
-    /// `deny` rejects every MCP write.
     pub agent_writes: AgentWrites,
-    /// pi's configuration directory. Read-only: mmux never writes here; it is
-    /// only used to probe whether the MCP entry is present.
     pub pi_agent_dir: PathBuf,
 }
 
@@ -264,120 +352,11 @@ impl MemoryConfig {
     }
 }
 
-/// Who may write memory documents over MCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentWrites {
-    /// Writes are allowed; the tool description asks the agent to use them
-    /// only when the user asks.
     Explicit,
-    /// Every agent-originated write is rejected with an error.
     Deny,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TerminalConfig {
-    /// Initial pane size before a client negotiates its viewport.
-    pub rows: u16,
-    pub cols: u16,
-    /// Fixed UI and terminal appearance. Applications query terminal colors at
-    /// startup, before a browser may be connected, so this cannot follow the
-    /// browser's light/dark preference per client.
-    #[serde(default)]
-    pub appearance: Appearance,
-}
-
-impl Default for TerminalConfig {
-    fn default() -> Self {
-        Self {
-            rows: DEFAULT_ROWS,
-            cols: DEFAULT_COLS,
-            appearance: Appearance::Dark,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NewProjectConfig {
-    /// Panes started, in the selected working directory, for every new project.
-    pub panes: Vec<PaneConfig>,
-}
-
-impl Default for NewProjectConfig {
-    fn default() -> Self {
-        Self {
-            panes: default_panes(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PaneConfig {
-    pub slot: Slot,
-    /// Program and arguments. An empty list starts `$SHELL`.
-    #[serde(default)]
-    pub command: Vec<String>,
-    /// Extra environment variables for this pane.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-}
-
-/// One of the four cells of the pane grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Slot {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-impl Slot {
-    pub const ALL: [Slot; 4] = [
-        Slot::TopLeft,
-        Slot::TopRight,
-        Slot::BottomLeft,
-        Slot::BottomRight,
-    ];
-}
-
-impl fmt::Display for Slot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Slot::TopLeft => "top-left",
-            Slot::TopRight => "top-right",
-            Slot::BottomLeft => "bottom-left",
-            Slot::BottomRight => "bottom-right",
-        })
-    }
-}
-
-fn default_panes() -> Vec<PaneConfig> {
-    vec![
-        PaneConfig {
-            slot: Slot::TopLeft,
-            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-            env: BTreeMap::new(),
-        },
-        PaneConfig {
-            slot: Slot::BottomLeft,
-            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-            env: BTreeMap::new(),
-        },
-        PaneConfig {
-            slot: Slot::TopRight,
-            command: vec!["emacs".into(), "-nw".into()],
-            env: BTreeMap::new(),
-        },
-        PaneConfig {
-            slot: Slot::BottomRight,
-            command: Vec::new(),
-            env: BTreeMap::new(),
-        },
-    ]
 }
 
 #[cfg(test)]
@@ -391,62 +370,67 @@ mod tests {
     }
 
     #[test]
-    fn default_config_path_is_the_user_config_file() {
-        let path = Config::default_path().unwrap();
-        assert!(path.ends_with(Path::new(".config/mmux.toml")), "{path:?}");
-    }
-
-    #[test]
-    fn empty_document_uses_defaults_except_required_new_project() {
-        // `new_project` has a serde default, so an empty document is valid.
+    fn empty_document_uses_defaults() {
         let parsed = Config::from_toml("").expect("empty config is valid");
         assert_eq!(parsed, Config::default());
     }
 
     #[test]
-    fn rejects_duplicate_slots() {
+    fn migrates_the_old_web_configuration() {
         let text = r#"
+            [server]
+            bind = "127.0.0.1:8787"
+
+            [auth]
+            pam_service = "login"
+
+            [terminal]
+            appearance = "light"
+
+            [workspace]
+            root = "/tmp"
+
             [[new_project.panes]]
             slot = "top-left"
+            command = ["sh", "-c", "echo hi"]
+
             [[new_project.panes]]
-            slot = "top-left"
+            slot = "bottom-right"
+            command = []
         "#;
-        let err = Config::from_toml(text).unwrap_err().to_string();
-        assert!(err.contains("more than once"), "{err}");
+        assert!(Config::from_toml(text).is_err());
+        let migrated = Config::from_legacy(text).expect("legacy config migrates");
+        assert_eq!(migrated.new_project.command, vec!["sh", "-c", "echo hi"]);
+        assert_eq!(migrated.terminal.appearance, Appearance::Light);
+        assert_eq!(migrated.workspace.root, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn does_not_migrate_unrelated_documents() {
+        assert!(!looks_like_legacy_config("[terminal]\nnope = 1\n"));
+        assert!(!looks_like_legacy_config("not toml"));
     }
 
     #[test]
     fn rejects_out_of_range_sizes() {
-        let text = "[terminal]\nrows = 2\n";
-        let err = Config::from_toml(text).unwrap_err().to_string();
-        assert!(err.contains("terminal.rows"), "{err}");
+        let err = Config::from_toml("[terminal]\nrows = 2\n").unwrap_err();
+        assert!(format!("{err:#}").contains("terminal.rows"));
     }
 
     #[test]
     fn unknown_keys_are_rejected() {
         let err = format!(
             "{:#}",
-            Config::from_toml("[server]\nprot = 1\n").unwrap_err()
+            Config::from_toml("[terminal]\nprot = 1\n").unwrap_err()
         );
         assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]
-    fn pane_names_are_no_longer_configurable() {
-        let text = r#"
-            [[new_project.panes]]
-            slot = "top-left"
-            name = "legacy"
-        "#;
-        let err = format!("{:#}", Config::from_toml(text).unwrap_err());
-        assert!(err.contains("unknown field"), "{err}");
-    }
-
-    #[test]
-    fn slot_round_trips_through_serde() {
-        for slot in Slot::ALL {
-            let json = serde_json::to_string(&slot).unwrap();
-            assert_eq!(serde_json::from_str::<Slot>(&json).unwrap(), slot);
-        }
+    fn validates_commands_and_env() {
+        let err = Config::from_toml("[new_project]\ncommand = [\"\"]\n").unwrap_err();
+        assert!(format!("{err:#}").contains("empty string"));
+        let err = Config::from_toml("[pane.pane.env]\n\"BAD=1\" = \"x\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("invalid variable"));
     }
 }

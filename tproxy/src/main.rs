@@ -8,7 +8,8 @@ use std::{
 use tokio::net::lookup_host;
 use tproxy::{
     cli,
-    config::{Config, default_path, warn_if_insecure},
+    config::{Config, default_path, is_remote_plaintext_endpoint, warn_if_insecure},
+    fs_util::create_parent,
     proxy::{self, AppState},
     usage::Usage,
 };
@@ -33,7 +34,10 @@ enum Command {
     Serve,
     /// Add a user and print their API key.
     #[command(name = "useradd")]
-    UserAdd { name: String },
+    UserAdd {
+        /// Name of the user to add.
+        name: String,
+    },
     /// Interactively add a model.
     #[command(name = "modeladd")]
     ModelAdd,
@@ -47,16 +51,19 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(&path).await,
         Command::UserAdd { name } => {
+            let name = name.trim();
             let mut config = Config::load(&path)?;
-            let key = cli::add_user(&mut config, &name)?;
+            let key = cli::add_user(&mut config, name)?;
             config.save(&path)?;
             println!("user {name} added\nAPI key: {key}");
             Ok(())
         }
         Command::ModelAdd => {
             let mut config = Config::load(&path)?;
-            cli::prompt_model(&mut config)?;
-            config.save(&path)
+            let alias = cli::prompt_model(&mut config)?;
+            config.save(&path)?;
+            println!("added model {alias}");
+            Ok(())
         }
     }
 }
@@ -69,8 +76,11 @@ async fn serve(path: &Path) -> Result<()> {
     warn_if_insecure(path);
 
     for (alias, model) in &config.models {
-        if model.endpoint.starts_with("http://") {
-            tracing::warn!(model = alias, "upstream endpoint uses plaintext HTTP");
+        if is_remote_plaintext_endpoint(&model.endpoint) {
+            tracing::warn!(
+                model = alias,
+                "upstream endpoint uses remote plaintext HTTP"
+            );
         }
     }
     for (name, key) in &config.users {
@@ -154,10 +164,7 @@ fn init_logging(path: Option<&Path>) -> Result<Option<WorkerGuard>> {
 
     match path {
         Some(path) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-            }
+            create_parent(path)?;
             let file = fs::OpenOptions::new()
                 .create(true)
                 .append(true)

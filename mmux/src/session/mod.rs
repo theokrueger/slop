@@ -1,28 +1,33 @@
+//! The live session: projects, pane layouts, and the PTYs behind them.
+//!
+//! A session is owned by the daemon and never by a client. Panes keep running
+//! (and keep parsing output) while no client is attached.
+
+pub mod layout;
 pub mod pane;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use ratatui::layout::Rect;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{PaneConfig, Slot, validate_label};
-use crate::persistence::{self, ProjectRecord};
+use crate::config::{PaneConfig, validate_label};
+use crate::persistence::{self, LayoutConfig, ProjectRecord, SessionRecord};
+use crate::session::layout::{Axis, Direction, Layout, neighbor};
+use crate::session::pane::{Pane, PaneSpec, resolve_command};
 use crate::theme::Appearance;
-use pane::{Pane, PaneSpec, PaneStatusView, resolve_command};
 
-/// A project identifier. Unique for the lifetime of the mmux server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+const MAX_PANES_PER_PROJECT: usize = 32;
+pub const SESSION_ID_PLACEHOLDER: &str = "{session_id}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectId(u64);
 
-/// A pane identifier. Unique for the lifetime of the mmux server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(u64);
 
 impl ProjectId {
@@ -45,23 +50,11 @@ impl PaneId {
     }
 }
 
-/// Broadcast whenever the shape of the session changes. Clients re-fetch the
-/// authoritative state in response, which keeps the protocol idempotent.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// Events produced by background pane threads.
+#[derive(Debug, Clone)]
 pub enum SessionEvent {
-    ProjectsChanged,
-    PaneExited {
-        project_id: ProjectId,
-        pane_id: PaneId,
-    },
-    PaneRestarted {
-        project_id: ProjectId,
-        pane_id: PaneId,
-    },
-    /// Vault files changed outside this process (an agent over MCP, or
-    /// `mmux mem` from a shell). Clients re-fetch their memory list.
-    MemoryChanged,
+    PaneOutput { pane: PaneId },
+    PaneStatus { pane: PaneId },
 }
 
 #[derive(Debug, Error)]
@@ -74,271 +67,283 @@ pub enum SessionError {
     Other(#[from] anyhow::Error),
 }
 
-/// Serialized view of a project. IDs are opaque to the browser.
-#[derive(Debug, Clone, Serialize)]
-pub struct ProjectView {
-    pub id: ProjectId,
-    pub name: String,
-    pub cwd: String,
-    pub panes: Vec<PaneView>,
+/// Construction parameters shared by daemon and tests.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub new_project: PaneConfig,
+    pub new_pane: PaneConfig,
+    pub default_size: (u16, u16),
+    pub appearance: Appearance,
+    pub identity_env: BTreeMap<String, String>,
+    pub state_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PaneView {
-    pub id: PaneId,
-    pub slot: Slot,
-    pub status: PaneStatusView,
-    pub command: String,
-}
-
-/// Owns all projects and panes. Dropping browser connections never touches this.
-pub struct SessionStore {
-    template: Vec<PaneConfig>,
-    default_size: (u16, u16),
-    appearance: Appearance,
-    projects: RwLock<Vec<Project>>,
-    events: broadcast::Sender<SessionEvent>,
-    next_project: AtomicU64,
-    next_pane: AtomicU64,
-    state_dir: Option<PathBuf>,
-    /// False after a failed load, so a partial or corrupt state is never
-    /// overwritten by a save based on an incomplete in-memory picture.
-    state_trusted: AtomicBool,
-    /// Records that failed to start. Keep them in the index so a later restart
-    /// can retry instead of losing the project definition.
-    unrestored: Mutex<Vec<ProjectRecord>>,
-    persist_lock: Mutex<()>,
-    /// Static identity variables handed to every pane (currently `MMUX_CONFIG`
-    /// when the server was started with a non-default config file). Settings
-    /// never travel through the environment.
-    identity_env: BTreeMap<String, String>,
-}
-
-struct Project {
-    id: ProjectId,
-    /// Stable identity for the project's persistence directory.
-    storage_id: Uuid,
-    name: String,
-    cwd: PathBuf,
-    panes: Vec<Arc<Pane>>,
-    /// Pane definitions used to create this project; replayed after restart.
-    pane_configs: Vec<PaneConfig>,
-}
-
-impl SessionStore {
-    /// In-memory store, used by tests and by callers without persistence.
-    pub fn new(template: Vec<PaneConfig>, default_size: (u16, u16)) -> Self {
-        Self::build(template, default_size, None)
-    }
-
-    /// Store that saves projects under `state_dir` and can restore them.
-    pub fn with_state_dir(
-        template: Vec<PaneConfig>,
-        default_size: (u16, u16),
-        state_dir: PathBuf,
-    ) -> Self {
-        Self::build(template, default_size, Some(state_dir))
-    }
-
-    fn build(
-        template: Vec<PaneConfig>,
+impl SessionConfig {
+    pub fn new(
+        new_project: PaneConfig,
+        new_pane: PaneConfig,
         default_size: (u16, u16),
         state_dir: Option<PathBuf>,
     ) -> Self {
-        let (events, _) = broadcast::channel(256);
         Self {
-            template,
+            new_project,
+            new_pane,
             default_size,
             appearance: Appearance::default(),
-            projects: RwLock::new(Vec::new()),
-            events,
-            next_project: AtomicU64::new(1),
-            next_pane: AtomicU64::new(1),
+            identity_env: BTreeMap::new(),
             state_dir,
-            state_trusted: AtomicBool::new(true),
-            unrestored: Mutex::new(Vec::new()),
-            persist_lock: Mutex::new(()),
-            identity_env: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectSummary {
+    pub id: ProjectId,
+    pub name: String,
+    pub cwd: PathBuf,
+    pub pane_count: usize,
+    pub active: bool,
+}
+
+pub struct Project {
+    pub id: ProjectId,
+    /// Stable identity for persistence and the project archive.
+    pub storage_id: Uuid,
+    pub name: String,
+    pub cwd: PathBuf,
+    pub layout: Option<Layout>,
+    pub panes: HashMap<PaneId, Arc<Pane>>,
+    pub focus: Option<PaneId>,
+}
+
+impl Project {
+    pub fn summary(&self, active: bool) -> ProjectSummary {
+        ProjectSummary {
+            id: self.id,
+            name: self.name.clone(),
+            cwd: self.cwd.clone(),
+            pane_count: self.panes.len(),
+            active,
         }
     }
 
-    /// Adds identity variables (not settings) to every pane this store spawns.
-    pub fn with_identity_env(mut self, env: BTreeMap<String, String>) -> Self {
-        self.identity_env = env;
-        self
+    pub fn focus_pane(&self) -> Option<Arc<Pane>> {
+        self.focus.and_then(|pane| self.panes.get(&pane).cloned())
     }
 
-    pub fn with_appearance(mut self, appearance: Appearance) -> Self {
-        self.appearance = appearance;
-        self
+    pub fn geometry(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        self.layout
+            .as_ref()
+            .map(|layout| layout.geometry(area))
+            .unwrap_or_default()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
-        self.events.subscribe()
+    fn pane_configs(&self) -> HashMap<PaneId, PaneConfig> {
+        self.panes
+            .iter()
+            .map(|(id, pane)| (*id, pane.config().clone()))
+            .collect()
+    }
+}
+
+/// Owns every project and pane. Dropping clients never touches this.
+pub struct Session {
+    projects: Vec<Project>,
+    active: Option<ProjectId>,
+    config: SessionConfig,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    next_project: u64,
+    next_pane: u64,
+    state_trusted: bool,
+}
+
+impl Session {
+    pub fn new(config: SessionConfig, events: mpsc::UnboundedSender<SessionEvent>) -> Self {
+        Self {
+            projects: Vec::new(),
+            active: None,
+            config,
+            events,
+            next_project: 1,
+            next_pane: 1,
+            state_trusted: true,
+        }
     }
 
-    /// The application-wide change bus. Used by the memory watcher to wake
-    /// connected browsers; every event means "re-fetch the authoritative state".
-    pub fn event_sender(&self) -> broadcast::Sender<SessionEvent> {
-        self.events.clone()
-    }
-
-    /// Restores persisted projects before the server starts accepting clients.
-    /// Returns the number of projects restored.
-    pub async fn restore(&self) -> usize {
-        let Some(state_dir) = self.state_dir.as_ref() else {
+    /// Restores the persisted session. A damaged state file leaves the session
+    /// empty and untrusted, so a later save can never overwrite recoverable
+    /// data with an incomplete picture.
+    pub fn restore(&mut self) -> usize {
+        let Some(state_dir) = self.config.state_dir.clone() else {
             return 0;
         };
-        let records = match persistence::load(state_dir) {
-            Ok(records) => records,
+        let record = match persistence::load(&state_dir) {
+            Ok(Some(record)) => record,
+            Ok(None) => return 0,
             Err(err) => {
-                self.state_trusted.store(false, Ordering::Relaxed);
+                self.state_trusted = false;
                 tracing::error!(
                     error = %err,
                     state = %state_dir.display(),
-                    "could not restore projects; refusing to overwrite state"
+                    "could not restore the session; refusing to overwrite it"
                 );
                 return 0;
             }
         };
-        self.state_trusted.store(true, Ordering::Relaxed);
 
         let mut restored = 0;
-        let mut needs_save = false;
-        for record in records {
-            let retry = record.clone();
-            match self.restore_project(record).await {
-                Ok(resolved_sessions) => {
+        for project in record.projects {
+            let active = Some(project.id) == record.active;
+            match self.spawn_record(project) {
+                Ok(id) => {
                     restored += 1;
-                    needs_save |= resolved_sessions;
+                    if active {
+                        self.active = Some(id);
+                    }
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "could not restore saved project; keeping it");
-                    self.unrestored.lock().await.push(retry);
-                    needs_save = true;
+                    tracing::warn!(error = %err, "could not restore a saved project; keeping it");
+                    self.state_trusted = false;
                 }
             }
         }
-        if needs_save {
-            // Older state may still contain placeholders; persist the resolved
-            // commands so the same session IDs are used next time.
-            self.persist().await;
-        }
-        if restored > 0 {
-            tracing::info!(restored, state = %state_dir.display(), "restored projects");
+        if self.active.is_none() {
+            self.active = self.projects.first().map(|project| project.id);
         }
         restored
     }
 
-    /// Returns whether any session placeholders were resolved.
-    async fn restore_project(&self, record: ProjectRecord) -> Result<bool, SessionError> {
+    fn spawn_record(&mut self, record: ProjectRecord) -> Result<ProjectId, SessionError> {
         let cwd = PathBuf::from(&record.cwd);
         let name = if validate_label(&record.name).is_ok() {
             record.name.trim().to_owned()
         } else {
             default_project_name(&cwd)
         };
-        let panes = resolve_session_ids(&record.panes);
-        let resolved_sessions = panes != record.panes;
-        self.spawn_project(record.id, name, cwd, &panes).await?;
-        Ok(resolved_sessions)
+        self.spawn_project(record.id, name, cwd, &record.layout)
     }
 
-    /// Creates a project in `cwd`, spawning the configured template panes.
-    pub async fn create_project(
-        &self,
-        name: Option<String>,
+    pub fn create_project(
+        &mut self,
         cwd: PathBuf,
-    ) -> Result<ProjectView, SessionError> {
+        name: Option<String>,
+    ) -> Result<ProjectSummary, SessionError> {
         let name = resolve_project_name(name, &cwd)?;
-        let panes = resolve_session_ids(&self.template);
-        let view = self
-            .spawn_project(Uuid::new_v4(), name, cwd, &panes)
-            .await?;
-        self.persist().await;
-        Ok(view)
+        if !cwd.is_dir() {
+            return Err(SessionError::Conflict(format!(
+                "not a directory: {}",
+                cwd.display()
+            )));
+        }
+        let pane = resolve_pane_config(&self.config.new_project);
+        let layout = LayoutConfig::Leaf { pane };
+        let id = self.spawn_project(Uuid::new_v4(), name, cwd, &layout)?;
+        self.active = Some(id);
+        let project = self.project(id).expect("new project exists");
+        Ok(project.summary(true))
     }
 
-    async fn spawn_project(
-        &self,
+    fn spawn_project(
+        &mut self,
         storage_id: Uuid,
         name: String,
         cwd: PathBuf,
-        pane_configs: &[PaneConfig],
-    ) -> Result<ProjectView, SessionError> {
-        let project_id = ProjectId::new(self.next_project.fetch_add(1, Ordering::Relaxed));
+        layout: &LayoutConfig,
+    ) -> Result<ProjectId, SessionError> {
+        let project_id = ProjectId::new(self.next_project);
+        self.next_project += 1;
 
-        // Resolve every command before spawning anything, so a bad template
-        // cannot leave a partially-created project behind.
-        let specs: Vec<(Slot, PaneSpec)> = pane_configs
-            .iter()
-            .map(|config| {
-                let command = resolve_command(&config.command)?;
-                let mut env =
-                    self.pane_identity_env(project_id, &name, &cwd, config.slot, &command);
-                // Explicit per-pane configuration wins over mmux defaults.
-                env.extend(config.env.clone());
-                Ok((
-                    config.slot,
-                    PaneSpec {
-                        command,
-                        env,
-                        cwd: cwd.clone(),
-                        appearance: self.appearance,
-                    },
-                ))
-            })
-            .collect::<anyhow::Result<_>>()?;
+        // Allocate every pane before spawning anything, so a bad definition
+        // cannot leave a half-created project behind.
+        let mut configs: HashMap<PaneId, PaneConfig> = HashMap::new();
+        let mut next_pane = self.next_pane;
+        let layout = Layout::from_config(layout, &mut |config| {
+            let pane_id = PaneId::new(next_pane);
+            next_pane += 1;
+            configs.insert(pane_id, resolve_pane_config(config));
+            pane_id
+        });
+        self.next_pane = next_pane;
 
-        let mut panes = Vec::with_capacity(specs.len());
-        for (slot, spec) in specs {
-            let pane_id = PaneId::new(self.next_pane.fetch_add(1, Ordering::Relaxed));
-            panes.push(Pane::spawn(
-                pane_id,
-                project_id,
-                slot,
-                spec,
-                self.default_size,
-                self.events.clone(),
-            ));
+        let leaves = layout.as_ref().map(Layout::leaves).unwrap_or_default();
+        if leaves.len() > MAX_PANES_PER_PROJECT {
+            return Err(SessionError::Other(anyhow::anyhow!(
+                "a project may have at most {MAX_PANES_PER_PROJECT} panes"
+            )));
         }
 
-        let project = Project {
+        let mut panes = HashMap::new();
+        for pane_id in &leaves {
+            let config = configs
+                .get(pane_id)
+                .cloned()
+                .ok_or_else(|| SessionError::Other(anyhow::anyhow!("missing pane config")))?;
+            let spec = self.pane_spec(project_id, &name, &cwd, *pane_id, &config);
+            let mut spec = spec;
+            spec.config.command = resolve_command(&spec.config.command)?;
+            panes.insert(
+                *pane_id,
+                Pane::spawn(
+                    *pane_id,
+                    spec,
+                    self.config.default_size,
+                    self.events.clone(),
+                ),
+            );
+        }
+
+        let focus = leaves.first().copied();
+        self.projects.push(Project {
             id: project_id,
             storage_id,
             name,
             cwd,
+            layout: layout.filter(|_| !leaves.is_empty()),
             panes,
-            pane_configs: pane_configs.to_vec(),
-        };
-        let view = project.view();
-        self.projects.write().await.push(project);
-        self.broadcast();
-        Ok(view)
+            focus,
+        });
+        Ok(project_id)
     }
 
-    /// Identity, not configuration: these tell a child which pane it is in and
-    /// which agent is running, and every one of them degrades to a fallback.
-    fn pane_identity_env(
+    fn pane_spec(
         &self,
         project_id: ProjectId,
         name: &str,
         cwd: &Path,
-        slot: Slot,
-        command: &[String],
+        pane_id: PaneId,
+        config: &PaneConfig,
+    ) -> PaneSpec {
+        let mut env = self.identity_env(project_id, name, cwd, pane_id, config);
+        env.extend(config.env.clone());
+        PaneSpec {
+            config: config.clone(),
+            env,
+            cwd: cwd.to_path_buf(),
+            appearance: self.config.appearance,
+        }
+    }
+
+    fn identity_env(
+        &self,
+        project_id: ProjectId,
+        name: &str,
+        cwd: &Path,
+        pane_id: PaneId,
+        config: &PaneConfig,
     ) -> BTreeMap<String, String> {
-        let mut env = self.identity_env.clone();
+        let mut env = self.config.identity_env.clone();
         env.insert("MMUX_PROJECT_ID".into(), project_id.get().to_string());
         env.insert("MMUX_PROJECT_NAME".into(), name.to_owned());
         env.insert(
             "MMUX_PROJECT_CWD".into(),
             cwd.to_string_lossy().into_owned(),
         );
-        env.insert("MMUX_PANE_SLOT".into(), slot.to_string());
-        if let Some(session) = session_id_in(command) {
+        env.insert("MMUX_PANE_ID".into(), pane_id.get().to_string());
+        if let Some(session) = session_id_in(&config.command) {
             env.insert("MMUX_SESSION_ID".into(), session);
         }
-        if command
+        if config
+            .command
             .first()
             .and_then(|program| Path::new(program).file_name())
             .and_then(|name| name.to_str())
@@ -349,305 +354,323 @@ impl SessionStore {
         env
     }
 
-    pub async fn rename_project(&self, id: ProjectId, name: &str) -> Result<bool, SessionError> {
-        let name = name.trim();
-        validate_label(name).map_err(SessionError::InvalidName)?;
-        let mut changed = false;
-        {
-            let mut projects = self.projects.write().await;
-            let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
-                return Ok(false);
-            };
-            if project.name != name {
-                project.name = name.to_owned();
-                changed = true;
-            }
-        }
-        if changed {
-            self.broadcast();
-            self.persist().await;
-        }
-        Ok(true)
+    pub fn projects(&self) -> Vec<ProjectSummary> {
+        self.projects
+            .iter()
+            .map(|project| project.summary(Some(project.id) == self.active))
+            .collect()
     }
 
-    /// Reorders projects without restarting their panes. The order must be an
-    /// exact permutation of the open projects so stale requests cannot drop
-    /// projects created by another client.
-    pub async fn reorder_projects(&self, ids: &[ProjectId]) -> bool {
-        let mut projects = self.projects.write().await;
-        let valid = ids.len() == projects.len()
-            && ids.iter().enumerate().all(|(index, id)| {
-                !ids[..index].contains(id) && projects.iter().any(|project| project.id == *id)
-            });
-        if !valid {
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    pub fn project_mut(&mut self, id: ProjectId) -> Option<&mut Project> {
+        self.projects.iter_mut().find(|project| project.id == id)
+    }
+
+    pub fn active_project(&self) -> Option<&Project> {
+        self.active.and_then(|id| self.project(id))
+    }
+
+    pub fn active_project_mut(&mut self) -> Option<&mut Project> {
+        self.active.and_then(|id| self.project_mut(id))
+    }
+
+    pub fn active_id(&self) -> Option<ProjectId> {
+        self.active
+    }
+
+    pub fn active_pane(&self) -> Option<Arc<Pane>> {
+        self.active_project().and_then(Project::focus_pane)
+    }
+
+    pub fn project_count(&self) -> usize {
+        self.projects.len()
+    }
+
+    pub fn switch_project(&mut self, id: ProjectId) -> bool {
+        if self.project(id).is_none() {
             return false;
         }
-        if projects
-            .iter()
-            .map(|project| project.id)
-            .eq(ids.iter().copied())
-        {
-            return true;
-        }
-
-        let mut reordered = Vec::with_capacity(projects.len());
-        for id in ids {
-            let index = projects
-                .iter()
-                .position(|project| project.id == *id)
-                .expect("validated project order");
-            reordered.push(projects.remove(index));
-        }
-        *projects = reordered;
-        drop(projects);
-        self.broadcast();
-        self.persist().await;
+        self.active = Some(id);
         true
     }
 
-    /// Closes a project: panes stop and the project moves to the archive.
-    /// Closing is never destructive, and it never touches workspace memory.
-    pub async fn archive_project(&self, id: ProjectId) -> bool {
-        let (removed, position) = {
-            let mut projects = self.projects.write().await;
-            let Some(index) = projects.iter().position(|project| project.id == id) else {
-                return false;
-            };
-            let position = index;
-            (projects.remove(index), position)
+    pub fn split_focused(&mut self, direction: Direction) -> Option<PaneId> {
+        let (project_id, name, cwd, target, pane_count) = {
+            let project = self.active_project()?;
+            (
+                project.id,
+                project.name.clone(),
+                project.cwd.clone(),
+                project.focus,
+                project.panes.len(),
+            )
         };
-        for pane in &removed.panes {
+        if pane_count >= MAX_PANES_PER_PROJECT {
+            return None;
+        }
+        let pane_id = PaneId::new(self.next_pane);
+        self.next_pane += 1;
+        let config = resolve_pane_config(&self.config.new_pane);
+        let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
+        let pane = Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone());
+
+        let (axis, new_first) = match direction {
+            Direction::Up => (Axis::Horizontal, true),
+            Direction::Down => (Axis::Horizontal, false),
+            Direction::Left => (Axis::Vertical, true),
+            Direction::Right => (Axis::Vertical, false),
+        };
+        let project = self.active_project_mut()?;
+        match (target, project.layout.as_mut()) {
+            (Some(target), Some(layout)) => {
+                if !layout.split(target, axis, pane_id, new_first) {
+                    pane.kill();
+                    return None;
+                }
+            }
+            _ => {
+                // An empty project has no focused leaf; the new pane becomes
+                // the root of a fresh layout.
+                project.layout = Some(Layout::leaf(pane_id));
+            }
+        }
+        project.panes.insert(pane_id, pane);
+        project.focus = Some(pane_id);
+        Some(pane_id)
+    }
+
+    /// Closes the focused pane. The project itself remains, even when empty.
+    pub fn close_focused_pane(&mut self) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        let Some(target) = project.focus else {
+            return false;
+        };
+        let Some(layout) = project.layout.take() else {
+            return false;
+        };
+        let remaining = layout.remove(target);
+        if let Some(pane) = project.panes.remove(&target) {
             pane.terminate();
         }
-        self.broadcast();
-        // Persist the live index first: if the move fails, the directory is
-        // still on disk and the archive scan will find it next time.
-        if self.persist().await
-            && let Some(state_dir) = self.state_dir.clone()
-        {
-            let record = removed.record();
-            let archived = tokio::task::spawn_blocking(move || {
-                persistence::archive(&state_dir, &record, position)
-            })
-            .await;
-            match archived {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "could not move closed project to the archive");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "archive task failed");
+        let leaves = remaining.as_ref().map(Layout::leaves).unwrap_or_default();
+        let next_focus = leaves.first().copied();
+        project.layout = remaining.filter(|_| !leaves.is_empty());
+        project.focus = next_focus;
+        true
+    }
+
+    pub fn focus_direction(&mut self, direction: Direction, area: Rect) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        let Some(current) = project.focus else {
+            return false;
+        };
+        let rects = project.geometry(area);
+        let Some(next) = neighbor(&rects, current, direction) else {
+            return false;
+        };
+        project.focus = Some(next);
+        true
+    }
+
+    pub fn focus_pane(&mut self, pane: PaneId) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        if !project.panes.contains_key(&pane) {
+            return false;
+        }
+        project.focus = Some(pane);
+        true
+    }
+
+    /// Applies the pane area to every pane in the active project.
+    pub fn resize_active(&mut self, area: Rect) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        let geometry = project.geometry(area);
+        for (pane_id, rect) in geometry {
+            if let Some(pane) = project.panes.get(&pane_id) {
+                let size = (rect.height.max(1), rect.width.max(1));
+                if pane.size() != size {
+                    pane.resize(size.0, size.1);
+                    changed = true;
                 }
             }
         }
-        true
+        changed
     }
 
-    /// Archived projects, newest first. Empty when persistence is disabled.
-    pub async fn archived_projects(&self) -> anyhow::Result<Vec<persistence::ArchivedProject>> {
-        let Some(state_dir) = self.state_dir.clone() else {
-            return Ok(Vec::new());
-        };
-        tokio::task::spawn_blocking(move || persistence::load_archive(&state_dir))
-            .await
-            .map_err(|err| anyhow::anyhow!("archive read task failed: {err}"))?
-    }
-
-    /// Permanently removes an archived project. Workspace memory is untouched.
-    pub async fn delete_archived(&self, id: Uuid) -> anyhow::Result<()> {
-        let Some(state_dir) = self.state_dir.clone() else {
-            anyhow::bail!("project persistence is disabled");
-        };
-        tokio::task::spawn_blocking(move || persistence::delete_archived(&state_dir, id))
-            .await
-            .map_err(|err| anyhow::anyhow!("archive cleanup task failed: {err}"))?
-    }
-
-    /// Moves an archived project back and starts its panes from the saved
-    /// definitions, reusing the same storage UUID.
-    pub async fn restore_archived(&self, id: Uuid) -> Result<ProjectView, SessionError> {
-        if self
-            .projects
-            .read()
-            .await
-            .iter()
-            .any(|project| project.storage_id == id)
-        {
-            return Err(SessionError::Conflict("project is already open".into()));
+    pub fn remove_project(&mut self, id: ProjectId) -> Option<ProjectRecord> {
+        let index = self.projects.iter().position(|project| project.id == id)?;
+        let project = self.projects.remove(index);
+        for pane in project.panes.values() {
+            pane.terminate();
         }
-        let Some(state_dir) = self.state_dir.clone() else {
+        if self.active == Some(id) {
+            self.active = self
+                .projects
+                .get(index)
+                .or_else(|| self.projects.last())
+                .map(|p| p.id);
+        }
+        Some(project_record(&project))
+    }
+
+    pub fn record(&self) -> SessionRecord {
+        SessionRecord {
+            active: self
+                .active
+                .and_then(|id| self.project(id))
+                .map(|project| project.storage_id),
+            projects: self.projects.iter().map(project_record).collect(),
+        }
+    }
+
+    /// Saves through the configured state directory. Returns false when
+    /// persistence is disabled or the loaded state was untrusted.
+    pub fn save(&self) -> bool {
+        if !self.state_trusted {
+            tracing::warn!("skipping save because the saved state could not be loaded");
+            return false;
+        }
+        let Some(state_dir) = self.config.state_dir.as_ref() else {
+            return false;
+        };
+        match persistence::save(state_dir, &self.record()) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not save the session");
+                false
+            }
+        }
+    }
+
+    pub fn archive_project(&self, record: &ProjectRecord) -> bool {
+        let Some(state_dir) = self.config.state_dir.as_ref() else {
+            return false;
+        };
+        match persistence::archive(state_dir, record) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not archive the project");
+                false
+            }
+        }
+    }
+
+    pub fn archived_projects(&self) -> Vec<ProjectRecord> {
+        let Some(state_dir) = self.config.state_dir.as_ref() else {
+            return Vec::new();
+        };
+        persistence::load_archive(state_dir).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not read archived projects");
+            Vec::new()
+        })
+    }
+
+    pub fn delete_archived(&self, id: Uuid) -> Result<(), SessionError> {
+        let Some(state_dir) = self.config.state_dir.as_ref() else {
             return Err(SessionError::Other(anyhow::anyhow!(
                 "project persistence is disabled"
             )));
         };
-        let record =
-            tokio::task::spawn_blocking(move || persistence::restore_archived(&state_dir, id))
-                .await
-                .map_err(|err| SessionError::Other(err.into()))?
-                .map_err(SessionError::Other)?;
+        persistence::delete_archived(state_dir, id).map_err(SessionError::Other)
+    }
 
-        let cwd = PathBuf::from(&record.cwd);
-        let name = if validate_label(&record.name).is_ok() {
-            record.name.trim().to_owned()
-        } else {
-            default_project_name(&cwd)
+    /// Restores an archived project and makes it active.
+    pub fn restore_archived(&mut self, id: Uuid) -> Result<ProjectSummary, SessionError> {
+        if self.projects.iter().any(|project| project.storage_id == id) {
+            return Err(SessionError::Conflict("project is already open".into()));
+        }
+        let Some(state_dir) = self.config.state_dir.clone() else {
+            return Err(SessionError::Other(anyhow::anyhow!(
+                "project persistence is disabled"
+            )));
         };
-        // Stored pane definitions normally already carry resolved session IDs;
-        // resolve any placeholders defensively so an older record still resumes
-        // instead of passing a literal `{session_id}` to the program.
-        let panes = resolve_session_ids(&record.panes);
-        let view = self.spawn_project(record.id, name, cwd, &panes).await?;
-        self.persist().await;
-        Ok(view)
+        let records = persistence::load_archive(&state_dir).map_err(SessionError::Other)?;
+        let record = records
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or_else(|| SessionError::Conflict(format!("no archived project {id}")))?;
+        let project_id = self.spawn_record(record)?;
+        self.active = Some(project_id);
+        if self.save() {
+            let _ = persistence::delete_archived(&state_dir, id);
+        }
+        let project = self.project(project_id).expect("restored project exists");
+        Ok(project.summary(true))
     }
 
-    pub async fn snapshot(&self) -> Vec<ProjectView> {
-        let projects = self.projects.read().await;
-        projects.iter().map(Project::view).collect()
-    }
-
-    pub async fn pane(&self, id: PaneId) -> Option<Arc<Pane>> {
-        let projects = self.projects.read().await;
-        projects
+    /// Terminates every pane and waits briefly for clean exits.
+    pub fn shutdown(&mut self) {
+        self.save();
+        let panes: Vec<Arc<Pane>> = self
+            .projects
             .iter()
-            .flat_map(|project| project.panes.iter())
-            .find(|pane| pane.id() == id)
-            .cloned()
-    }
-
-    pub async fn project_count(&self) -> usize {
-        self.projects.read().await.len()
-    }
-
-    /// Saves project definitions after a change. Errors are logged, not
-    /// propagated: losing durability must not break the live session. Returns
-    /// whether the on-disk index now matches the live projects.
-    async fn persist(&self) -> bool {
-        let Some(state_dir) = self.state_dir.as_ref() else {
-            return false;
-        };
-        if !self.state_trusted.load(Ordering::Relaxed) {
-            tracing::warn!(
-                state = %state_dir.display(),
-                "skipping save because the saved state could not be loaded"
-            );
-            return false;
-        }
-        let state_dir = state_dir.clone();
-        let state_display = state_dir.display().to_string();
-        let _guard = self.persist_lock.lock().await;
-        let mut records: Vec<ProjectRecord> = {
-            let projects = self.projects.read().await;
-            projects.iter().map(Project::record).collect()
-        };
-        records.extend(self.unrestored.lock().await.iter().cloned());
-        let result =
-            tokio::task::spawn_blocking(move || persistence::save(&state_dir, &records)).await;
-        match result {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, state = %state_display, "could not save projects");
-                false
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "project persistence task failed");
-                false
-            }
-        }
-    }
-
-    /// Saves metadata and terminates panes for a clean process shutdown.
-    pub async fn shutdown(&self) {
-        self.persist().await;
-        let panes: Vec<Arc<Pane>> = {
-            let projects = self.projects.read().await;
-            projects
-                .iter()
-                .flat_map(|project| project.panes.iter().cloned())
-                .collect()
-        };
+            .flat_map(|project| project.panes.values().cloned())
+            .collect();
         for pane in &panes {
             pane.terminate();
         }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
-        while tokio::time::Instant::now() < deadline && panes.iter().any(|pane| pane.is_running()) {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < deadline && panes.iter().any(|pane| pane.is_running()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         for pane in &panes {
             pane.kill();
         }
     }
 
-    fn broadcast(&self) {
-        let _ = self.events.send(SessionEvent::ProjectsChanged);
+    /// Whether a pane belongs to the visible project. Background output does
+    /// not need a repaint.
+    pub fn pane_is_active(&self, pane: PaneId) -> bool {
+        self.active_project()
+            .is_some_and(|project| project.panes.contains_key(&pane))
     }
 }
 
-impl Project {
-    fn view(&self) -> ProjectView {
-        let mut panes: Vec<_> = self.panes.iter().map(|pane| pane.view()).collect();
-        panes.sort_by_key(|pane| pane.slot);
-        ProjectView {
-            id: self.id,
-            name: self.name.clone(),
-            cwd: self.cwd.to_string_lossy().into_owned(),
-            panes,
-        }
-    }
-
-    fn record(&self) -> ProjectRecord {
-        ProjectRecord {
-            id: self.storage_id,
-            name: self.name.clone(),
-            cwd: self.cwd.to_string_lossy().into_owned(),
-            panes: self.pane_configs.clone(),
-        }
+fn project_record(project: &Project) -> ProjectRecord {
+    let configs = project.pane_configs();
+    let layout = project
+        .layout
+        .as_ref()
+        .map(|layout| layout.to_config(&configs))
+        .unwrap_or(LayoutConfig::Empty);
+    ProjectRecord {
+        id: project.storage_id,
+        name: project.name.clone(),
+        cwd: project.cwd.to_string_lossy().into_owned(),
+        layout,
     }
 }
 
-impl Pane {
-    fn view(&self) -> PaneView {
-        let command = if self.command().is_empty() {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-        } else {
-            self.command().join(" ")
-        };
-        PaneView {
-            id: self.id(),
-            slot: self.slot(),
-            status: self.status().view(),
-            command,
-        }
-    }
-}
-
-/// Replaces `{session_id}` in pane commands with a fresh UUID. A pane gets one
-/// ID per project creation, and the resolved command is persisted with the
-/// project, so programs such as pi can resume the same session after a restart.
-fn resolve_session_ids(panes: &[PaneConfig]) -> Vec<PaneConfig> {
-    panes
+/// Replaces `{session_id}` in a pane command with a fresh UUID. Commands that
+/// do not contain the placeholder are left untouched.
+pub fn resolve_pane_config(pane: &PaneConfig) -> PaneConfig {
+    if !pane
+        .command
         .iter()
-        .map(|pane| {
-            if !pane
-                .command
-                .iter()
-                .any(|arg| arg.contains(SESSION_ID_PLACEHOLDER))
-            {
-                return pane.clone();
-            }
-            let id = Uuid::new_v4().to_string();
-            let mut resolved = pane.clone();
-            for arg in &mut resolved.command {
-                *arg = arg.replace(SESSION_ID_PLACEHOLDER, &id);
-            }
-            resolved
-        })
-        .collect()
+        .any(|arg| arg.contains(SESSION_ID_PLACEHOLDER))
+    {
+        return pane.clone();
+    }
+    let id = Uuid::new_v4().to_string();
+    let mut resolved = pane.clone();
+    for arg in &mut resolved.command {
+        *arg = arg.replace(SESSION_ID_PLACEHOLDER, &id);
+    }
+    resolved
 }
 
-pub const SESSION_ID_PLACEHOLDER: &str = "{session_id}";
-
-/// The resolved `--session-id` a pane command carries, if any.
 fn session_id_in(command: &[String]) -> Option<String> {
     command
         .iter()
@@ -667,7 +690,7 @@ fn resolve_project_name(name: Option<String>, cwd: &Path) -> Result<String, Sess
     Ok(default_project_name(cwd))
 }
 
-fn default_project_name(cwd: &Path) -> String {
+pub fn default_project_name(cwd: &Path) -> String {
     let raw = cwd
         .file_name()
         .and_then(|name| name.to_str())
@@ -689,457 +712,204 @@ fn default_project_name(cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::pane::PaneStatus;
-    use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
-    fn template(command: Vec<&str>) -> Vec<PaneConfig> {
-        vec![PaneConfig {
-            slot: Slot::TopLeft,
-            command: command.into_iter().map(str::to_owned).collect(),
-            env: BTreeMap::new(),
-        }]
+    fn config(command: Vec<&str>, state: Option<PathBuf>) -> SessionConfig {
+        SessionConfig::new(
+            PaneConfig {
+                command: command.into_iter().map(str::to_owned).collect(),
+                env: BTreeMap::new(),
+            },
+            PaneConfig::shell(),
+            (24, 80),
+            state,
+        )
     }
 
-    fn store(command: Vec<&str>) -> SessionStore {
-        SessionStore::new(template(command), (24, 80))
+    fn session(command: Vec<&str>) -> Session {
+        let (events, _) = mpsc::unbounded_channel();
+        Session::new(config(command, None), events)
     }
 
-    async fn wait_for(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+    fn wait_for(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if predicate() {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            std::thread::sleep(Duration::from_millis(25));
         }
         predicate()
     }
 
-    #[tokio::test]
-    async fn starts_with_no_projects() {
-        let store = store(vec!["sleep", "10"]);
-        assert_eq!(store.project_count().await, 0);
-        assert!(store.snapshot().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn creates_a_project_from_the_template_in_the_chosen_directory() {
+    #[test]
+    fn creates_a_project_and_runs_its_pane() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = store(vec!["sh", "-c", "pwd; sleep 10"]);
-        let view = store
-            .create_project(None, dir.path().to_path_buf())
-            .await
+        let mut session = session(vec!["sh", "-c", "pwd; sleep 10"]);
+        let project = session
+            .create_project(dir.path().to_path_buf(), None)
             .unwrap();
-        assert_eq!(view.name, dir.path().file_name().unwrap().to_string_lossy());
-        assert_eq!(view.panes.len(), 1);
-        assert_eq!(view.cwd, dir.path().to_string_lossy());
-        assert_eq!(view.panes[0].slot, Slot::TopLeft);
-
-        let pane = store.pane(view.panes[0].id).await.unwrap();
-        let expected = dir.path().to_string_lossy().into_owned();
+        assert_eq!(
+            project.name,
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(session.project_count(), 1);
+        let pane = session.active_pane().unwrap();
         assert!(
             wait_for(
-                || pane.contents().contains(&expected),
+                || pane
+                    .contents()
+                    .contains(&dir.path().to_string_lossy().to_string()),
                 Duration::from_secs(5)
-            )
-            .await,
+            ),
             "contents: {:?}",
             pane.contents()
         );
-        assert_eq!(store.project_count().await, 1);
-        store.shutdown().await;
+        session.shutdown();
     }
 
-    #[tokio::test]
-    async fn renames_and_closes_projects() {
+    #[test]
+    fn splits_close_and_focus_by_direction() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = store(vec!["sleep", "10"]);
-        let view = store
-            .create_project(Some("agents".into()), dir.path().to_path_buf())
-            .await
+        let mut session = session(vec!["sleep", "10"]);
+        session
+            .create_project(dir.path().to_path_buf(), None)
             .unwrap();
-        assert!(store.rename_project(view.id, "work").await.unwrap());
-        assert_eq!(store.snapshot().await[0].name, "work");
-        assert!(!store.archive_project(ProjectId::new(9999)).await);
-        assert!(store.archive_project(view.id).await);
-        assert_eq!(store.project_count().await, 0);
-        store.shutdown().await;
+        let first = session.active_project().unwrap().focus.unwrap();
+        let right = session.split_focused(Direction::Right).unwrap();
+        assert_eq!(session.active_project().unwrap().focus, Some(right));
+        let down = session.split_focused(Direction::Down).unwrap();
+        assert_eq!(session.active_project().unwrap().focus, Some(down));
+
+        let area = Rect::new(0, 0, 80, 24);
+        assert!(session.focus_direction(Direction::Up, area));
+        let focus = session.active_project().unwrap().focus.unwrap();
+        assert_ne!(focus, down);
+        assert!(session.close_focused_pane());
+        assert_eq!(session.active_project().unwrap().panes.len(), 2);
+        let _ = first;
+        session.shutdown();
     }
 
-    #[tokio::test]
-    async fn reorders_projects_and_persists_the_order() {
+    #[test]
+    fn closing_the_last_pane_leaves_an_empty_project() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = session(vec!["sleep", "10"]);
+        session
+            .create_project(dir.path().to_path_buf(), None)
+            .unwrap();
+        assert!(session.close_focused_pane());
+        let project = session.active_project().unwrap();
+        assert!(project.panes.is_empty());
+        assert!(project.layout.is_none());
+        assert!(!session.close_focused_pane());
+        session.shutdown();
+    }
+
+    #[test]
+    fn rejects_a_missing_working_directory() {
+        let mut session = session(vec!["sleep", "10"]);
+        let err = session
+            .create_project(PathBuf::from("/definitely/missing/mmux"), None)
+            .unwrap_err();
+        assert!(matches!(err, SessionError::Conflict(_)));
+    }
+
+    #[test]
+    fn persists_and_restores_projects_and_focus() {
         let root = tempfile::TempDir::new().unwrap();
         let state = root.path().join("state");
-        let template = template(vec!["sleep", "30"]);
-        let store = SessionStore::with_state_dir(template.clone(), (24, 80), state.clone());
-        let first = store
-            .create_project(Some("first".into()), root.path().to_path_buf())
-            .await
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        let first = session
+            .create_project(cwd.clone(), Some("api".into()))
             .unwrap();
-        let second = store
-            .create_project(Some("second".into()), root.path().to_path_buf())
-            .await
+        session.split_focused(Direction::Right).unwrap();
+        let second = session
+            .create_project(cwd.clone(), Some("web".into()))
             .unwrap();
-        let third = store
-            .create_project(Some("third".into()), root.path().to_path_buf())
-            .await
-            .unwrap();
+        session.switch_project(first.id);
+        assert!(session.save());
+        session.shutdown();
 
-        assert!(
-            store
-                .reorder_projects(&[third.id, first.id, second.id])
-                .await
-        );
-        assert_eq!(
-            store
-                .snapshot()
-                .await
-                .iter()
-                .map(|project| project.id)
-                .collect::<Vec<_>>(),
-            vec![third.id, first.id, second.id]
-        );
-        assert!(
-            !store
-                .reorder_projects(&[first.id, first.id, second.id])
-                .await
-        );
-        assert!(!store.reorder_projects(&[second.id, first.id]).await);
-        assert_eq!(persistence::load(&state).unwrap()[0].name, "third");
-        store.shutdown().await;
-
-        let restored = SessionStore::with_state_dir(template, (24, 80), state);
-        assert_eq!(restored.restore().await, 3);
+        let (events, _) = mpsc::unbounded_channel();
+        let mut restored = Session::new(config(vec!["sleep", "30"], Some(state)), events);
+        assert_eq!(restored.restore(), 2);
         assert_eq!(
             restored
-                .snapshot()
-                .await
+                .projects()
                 .iter()
-                .map(|project| project.name.as_str())
+                .map(|p| p.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["third", "first", "second"]
+            vec!["api", "web"]
         );
-        restored.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_names() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = store(vec!["sleep", "10"]);
-        let err = store
-            .create_project(Some("bad\nname".into()), dir.path().to_path_buf())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, SessionError::InvalidName(_)));
-        store.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn closing_a_project_terminates_its_panes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = store(vec!["sleep", "60"]);
-        let view = store
-            .create_project(None, dir.path().to_path_buf())
-            .await
-            .unwrap();
-        let pane = store.pane(view.panes[0].id).await.unwrap();
-        assert!(pane.is_running());
-        assert!(store.archive_project(view.id).await);
-        assert!(
-            wait_for(|| !pane.is_running(), Duration::from_secs(4)).await,
-            "pane did not stop"
-        );
-        store.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn broadcasts_project_changes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        // No pane template: this test only observes project-level events, and
-        // avoids depending on PTY spawn timing under parallel test load.
-        let store = SessionStore::new(Vec::new(), (24, 80));
-        let mut events = store.subscribe();
-        let view = store
-            .create_project(None, dir.path().to_path_buf())
-            .await
-            .unwrap();
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            SessionEvent::ProjectsChanged
-        ));
-        store.rename_project(view.id, "renamed").await.unwrap();
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            SessionEvent::ProjectsChanged
-        ));
-        store.archive_project(view.id).await;
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            SessionEvent::ProjectsChanged
-        ));
-        store.shutdown().await;
+        assert_eq!(restored.active_id(), Some(restored.projects()[0].id));
+        assert_eq!(restored.active_project().unwrap().panes.len(), 2);
+        let _ = second;
+        restored.shutdown();
     }
 
     #[test]
-    fn memory_changed_serializes_for_the_events_stream() {
-        let event = SessionEvent::MemoryChanged;
-        assert_eq!(
-            serde_json::to_string(&event).unwrap(),
-            r#"{"type":"memory_changed"}"#
-        );
-    }
-
-    #[test]
-    fn resolves_session_placeholders_per_pane() {
-        let panes = vec![
-            PaneConfig {
-                slot: Slot::TopLeft,
-                command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-                env: BTreeMap::new(),
-            },
-            PaneConfig {
-                slot: Slot::TopRight,
-                command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
-                env: BTreeMap::new(),
-            },
-            PaneConfig {
-                slot: Slot::BottomLeft,
-                command: vec!["sh".into()],
-                env: BTreeMap::new(),
-            },
-        ];
-        let resolved = resolve_session_ids(&panes);
-        assert!(resolved[0].command[2].parse::<uuid::Uuid>().is_ok());
-        assert!(resolved[1].command[2].parse::<uuid::Uuid>().is_ok());
-        assert_ne!(resolved[0].command[2], resolved[1].command[2]);
-        assert!(
-            resolved
-                .iter()
-                .all(|pane| !pane.command.iter().any(|arg| arg.contains("{session_id}")))
-        );
-        assert_eq!(resolved[2].command, panes[2].command);
-    }
-
-    fn printed_session(contents: &str) -> Option<String> {
-        contents
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("SESSION=").map(str::to_owned))
-    }
-
-    #[tokio::test]
-    async fn session_ids_persist_and_resume_across_restarts() {
+    fn empty_projects_persist_and_can_be_reopened() {
         let root = tempfile::TempDir::new().unwrap();
         let state = root.path().join("state");
         let cwd = root.path().join("workspace");
         std::fs::create_dir_all(&cwd).unwrap();
-        let template = vec![PaneConfig {
-            slot: Slot::TopLeft,
-            command: vec![
-                "sh".into(),
-                "-c".into(),
-                "printf 'SESSION=%s\\n' \"$1\"; sleep 20".into(),
-                "mmux".into(),
-                "{session_id}".into(),
-            ],
+        let (events, _) = mpsc::unbounded_channel();
+        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        session.create_project(cwd, Some("empty".into())).unwrap();
+        assert!(session.close_focused_pane());
+        assert!(session.active_project().unwrap().panes.is_empty());
+        assert!(session.save());
+        session.shutdown();
+
+        let (events, _) = mpsc::unbounded_channel();
+        let mut restored = Session::new(config(vec!["sleep", "30"], Some(state)), events);
+        assert_eq!(restored.restore(), 1);
+        let project = restored
+            .projects()
+            .into_iter()
+            .find(|candidate| candidate.name == "empty")
+            .unwrap();
+        restored.switch_project(project.id);
+        assert!(restored.active_project().unwrap().panes.is_empty());
+        assert!(restored.split_focused(Direction::Down).is_some());
+        assert_eq!(restored.active_project().unwrap().panes.len(), 1);
+        restored.shutdown();
+    }
+
+    #[test]
+    fn archives_and_restores_a_project() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = root.path().join("state");
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let mut session = Session::new(config(vec!["sleep", "30"], Some(state.clone())), events);
+        let project = session.create_project(cwd, Some("api".into())).unwrap();
+        let runtime_id = project.id;
+        let record = session.remove_project(runtime_id).unwrap();
+        assert!(session.archive_project(&record));
+        assert!(session.projects().is_empty());
+        assert_eq!(session.archived_projects().len(), 1);
+
+        let restored = session.restore_archived(record.id).unwrap();
+        assert_eq!(restored.name, "api");
+        assert!(session.archived_projects().is_empty());
+        assert_eq!(session.projects().len(), 1);
+        session.shutdown();
+    }
+
+    #[test]
+    fn resolves_session_placeholders_once() {
+        let pane = PaneConfig {
+            command: vec!["pi".into(), "--session-id".into(), "{session_id}".into()],
             env: BTreeMap::new(),
-        }];
-
-        let store = SessionStore::with_state_dir(template.clone(), (24, 80), state.clone());
-        let view = store.create_project(None, cwd.clone()).await.unwrap();
-        let pane = store.pane(view.panes[0].id).await.unwrap();
-        assert!(
-            wait_for(
-                || printed_session(&pane.contents()).is_some(),
-                Duration::from_secs(5)
-            )
-            .await,
-            "contents: {:?}",
-            pane.contents()
-        );
-        let first = printed_session(&pane.contents()).unwrap();
-        assert!(first.parse::<uuid::Uuid>().is_ok(), "session id: {first}");
-        store.shutdown().await;
-
-        let records = persistence::load(&state).unwrap();
-        assert!(
-            records[0].panes[0].command.iter().any(|arg| arg == &first),
-            "resolved session id was not persisted"
-        );
-
-        let restored = SessionStore::with_state_dir(template, (24, 80), state);
-        assert_eq!(restored.restore().await, 1);
-        let view = restored.snapshot().await.remove(0);
-        let pane = restored.pane(view.panes[0].id).await.unwrap();
-        assert!(
-            wait_for(
-                || printed_session(&pane.contents()).is_some(),
-                Duration::from_secs(5)
-            )
-            .await,
-            "contents: {:?}",
-            pane.contents()
-        );
-        assert_eq!(
-            printed_session(&pane.contents()).as_deref(),
-            Some(first.as_str())
-        );
-        restored.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn persists_and_restores_projects_across_stores() {
-        let root = tempfile::TempDir::new().unwrap();
-        let state = root.path().join("state");
-        let cwd = root.path().join("workspace");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let template = template(vec!["sh", "-c", "pwd; sleep 30"]);
-
-        let store = SessionStore::with_state_dir(template.clone(), (24, 80), state.clone());
-        let view = store
-            .create_project(Some("api".into()), cwd.clone())
-            .await
-            .unwrap();
-        store.rename_project(view.id, "api-work").await.unwrap();
-        assert!(state.join("projects/index.json").is_file());
-        store.shutdown().await;
-
-        let restored = SessionStore::with_state_dir(template, (24, 80), state);
-        assert_eq!(restored.restore().await, 1);
-        let projects = restored.snapshot().await;
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].name, "api-work");
-        assert_eq!(projects[0].cwd, cwd.to_string_lossy());
-        assert_eq!(projects[0].panes.len(), 1);
-        restored.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn closing_a_project_persists_the_removal() {
-        let root = tempfile::TempDir::new().unwrap();
-        let state = root.path().join("state");
-        let template = template(vec!["sleep", "30"]);
-        let store = SessionStore::with_state_dir(template.clone(), (24, 80), state.clone());
-        let view = store
-            .create_project(None, root.path().to_path_buf())
-            .await
-            .unwrap();
-        let storage_id = persistence::load(&state).unwrap()[0].id;
-        let project_dir = persistence::project_dir(&state, storage_id);
-        assert!(project_dir.is_dir());
-        store.archive_project(view.id).await;
-        assert!(
-            !project_dir.exists(),
-            "closed project must leave the live directory"
-        );
-        let archived_dir = persistence::archive_dir(&state, storage_id);
-        assert!(
-            archived_dir.is_dir(),
-            "closed project must be preserved in the archive"
-        );
-        assert_eq!(store.archived_projects().await.unwrap().len(), 1);
-        store.shutdown().await;
-
-        let restored = SessionStore::with_state_dir(template, (24, 80), state);
-        assert_eq!(restored.restore().await, 0);
-        assert!(restored.snapshot().await.is_empty());
-        assert_eq!(restored.archived_projects().await.unwrap().len(), 1);
-        restored.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn corrupt_state_starts_with_no_projects_and_is_not_overwritten() {
-        let root = tempfile::TempDir::new().unwrap();
-        let state = root.path().join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("projects.json"), "not json").unwrap();
-        let store =
-            SessionStore::with_state_dir(template(vec!["sleep", "10"]), (24, 80), state.clone());
-        assert_eq!(store.restore().await, 0);
-        assert!(store.snapshot().await.is_empty());
-        store.shutdown().await;
-        assert!(!state.join("projects/index.json").exists());
-        assert_eq!(
-            std::fs::read_to_string(state.join("projects.json")).unwrap(),
-            "not json"
-        );
-    }
-
-    #[tokio::test]
-    async fn load_failure_does_not_delete_or_rewrite_existing_projects() {
-        let root = tempfile::TempDir::new().unwrap();
-        let state = root.path().join("state");
-        let panes = template(vec!["sleep", "10"]);
-        let records = vec![
-            ProjectRecord {
-                id: Uuid::new_v4(),
-                name: "first".into(),
-                cwd: root.path().to_string_lossy().into_owned(),
-                panes: panes.clone(),
-            },
-            ProjectRecord {
-                id: Uuid::new_v4(),
-                name: "second".into(),
-                cwd: root.path().to_string_lossy().into_owned(),
-                panes,
-            },
-        ];
-        persistence::save(&state, &records).unwrap();
-        let index_path = state.join("projects/index.json");
-        let index_before = std::fs::read_to_string(&index_path).unwrap();
-        std::fs::write(
-            persistence::project_dir(&state, records[1].id).join("project.json"),
-            "not json",
-        )
-        .unwrap();
-
-        let store =
-            SessionStore::with_state_dir(template(vec!["sleep", "10"]), (24, 80), state.clone());
-        assert_eq!(store.restore().await, 0);
-        store.shutdown().await;
-
-        for record in &records {
-            assert!(persistence::project_dir(&state, record.id).is_dir());
-        }
-        assert_eq!(std::fs::read_to_string(index_path).unwrap(), index_before);
-    }
-
-    #[tokio::test]
-    async fn records_that_fail_to_restore_stay_in_the_index() {
-        let root = tempfile::TempDir::new().unwrap();
-        let state = root.path().join("state");
-        let store =
-            SessionStore::with_state_dir(template(vec!["sleep", "10"]), (24, 80), state.clone());
-        let retained = ProjectRecord {
-            id: Uuid::new_v4(),
-            name: "broken".into(),
-            cwd: root.path().to_string_lossy().into_owned(),
-            panes: Vec::new(),
         };
-        store.unrestored.lock().await.push(retained.clone());
-        store.persist().await;
-        store.shutdown().await;
-
-        let records = persistence::load(&state).unwrap();
-        assert!(
-            records.iter().any(|record| record.id == retained.id),
-            "failed project was dropped from the index"
-        );
-    }
-
-    #[test]
-    fn status_view_serialization_is_tagged() {
-        let json = serde_json::to_value(PaneStatus::Running.view()).unwrap();
-        assert_eq!(json["state"], "running");
-        let json = serde_json::to_value(
-            PaneStatus::Exited {
-                code: Some(3),
-                signal: None,
-            }
-            .view(),
-        )
-        .unwrap();
-        assert_eq!(json["state"], "exited");
-        assert_eq!(json["code"], 3);
+        let resolved = resolve_pane_config(&pane);
+        assert!(resolved.command[2].parse::<Uuid>().is_ok());
+        assert_eq!(resolve_pane_config(&resolved), resolved);
     }
 }

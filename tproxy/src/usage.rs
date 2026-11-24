@@ -26,8 +26,9 @@ type Counts = BTreeMap<String, BTreeMap<String, u64>>;
 /// In-memory request counters with optional JSON persistence.
 ///
 /// Frequent flushes append only the buckets that changed to a journal file.
-/// The full snapshot is rewritten only when the journal grows large, when
-/// expired history is pruned, or on shutdown.
+/// The full snapshot is rewritten when loading finds a journal or damaged
+/// data, when the journal grows large, when expired history is pruned, or on
+/// shutdown.
 #[derive(Clone)]
 pub struct Usage {
     inner: Arc<Mutex<State>>,
@@ -221,8 +222,10 @@ impl Usage {
             .unwrap_or(0);
         let compact =
             force || pruned || journal_len.saturating_add(data.len() as u64) > COMPACT_BYTES;
-        // Journal the new values before writing the snapshot. If the journal
-        // cannot be truncated afterwards, replaying it stays idempotent.
+        // Journal the new values before writing the snapshot. Replay keeps
+        // the larger count for each bucket, so a stale line left behind when
+        // the journal cannot be truncated afterwards cannot roll the snapshot
+        // back.
         if !data.is_empty() {
             append_journal(journal, &data)?;
         }
@@ -290,9 +293,7 @@ fn read_journal(path: &Path, buckets: &mut BTreeMap<u64, Counts>) -> u64 {
             continue;
         }
         match serde_json::from_slice::<JournalEntry>(line) {
-            Ok(entry) => {
-                buckets.insert(entry.start, entry.counts);
-            }
+            Ok(entry) => merge_bucket(buckets, entry.start, entry.counts),
             Err(error) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -303,6 +304,25 @@ fn read_journal(path: &Path, buckets: &mut BTreeMap<u64, Counts>) -> u64 {
         }
     }
     bytes.len() as u64
+}
+
+/// Merge one journal entry into the loaded buckets, keeping the larger count
+/// for every user/model pair.
+///
+/// Counts only grow within an hour bucket, so `max` makes replay idempotent.
+/// It also lets a newer snapshot win when the journal still contains an older
+/// entry: a crash between writing the snapshot and truncating the journal can
+/// leave such a stale line behind, and replacing the bucket with it would
+/// lose counts.
+fn merge_bucket(buckets: &mut BTreeMap<u64, Counts>, start: u64, counts: Counts) {
+    let bucket = buckets.entry(start).or_default();
+    for (user, models) in counts {
+        let user = bucket.entry(user).or_default();
+        for (model, count) in models {
+            let slot = user.entry(model).or_insert(0);
+            *slot = (*slot).max(count);
+        }
+    }
 }
 
 fn prune(buckets: &mut BTreeMap<u64, Counts>, now: u64) -> bool {
@@ -498,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_replay_uses_latest_entry() {
+    fn journal_replay_keeps_largest_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("usage.json");
         let journal = journal_path(&path);
@@ -515,6 +535,34 @@ mod tests {
                 "{{\"start\":{hour},\"counts\":{{\"alice\":{{\"m1\":1}}}}}}\n\
                  {{\"start\":{hour},\"counts\":{{\"alice\":{{\"m1\":2}}}}}}\n"
             ),
+        )
+        .unwrap();
+
+        let usage = Usage::load(path);
+        let snapshot = usage.snapshot_at(now);
+        assert_eq!(snapshot.buckets.len(), 1);
+        assert_eq!(snapshot.buckets[0].counts["alice"]["m1"], 2);
+    }
+
+    #[test]
+    fn stale_journal_does_not_overwrite_newer_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let journal = journal_path(&path);
+        let now = now_secs();
+        let hour = now / BUCKET_SECS * BUCKET_SECS;
+
+        // The snapshot holds the latest count while the journal still holds an
+        // older value, as if the process crashed after writing the snapshot but
+        // before truncating the journal.
+        fs::write(
+            &path,
+            format!(r#"{{"buckets":{{"{hour}":{{"alice":{{"m1":2}}}}}}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            &journal,
+            format!("{{\"start\":{hour},\"counts\":{{\"alice\":{{\"m1\":1}}}}}}\n"),
         )
         .unwrap();
 

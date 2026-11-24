@@ -11,10 +11,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::config::Config;
-use crate::memory::{
-    DocKind, Filters, Memory, MemoryReadiness, NewDoc, Origin, Update, identity, mcp, readiness,
-};
-use crate::persistence;
+use crate::integrations::pi::MemoryReadiness;
+use crate::memory::{DocKind, Filters, Memory, NewDoc, Origin, Update, identity, mcp};
 
 #[derive(Debug, Args)]
 pub struct MemArgs {
@@ -34,7 +32,7 @@ pub enum MemAction {
     Edit(EditArgs),
     /// Append a section to an existing document.
     Append(AppendArgs),
-    /// Move a document to the project archive (restore it from the web UI).
+    /// Move a document to the workspace archive.
     Rm {
         slug: String,
         /// Required: archiving is never implicit.
@@ -138,8 +136,8 @@ pub struct SearchArgs {
     pub json: bool,
 }
 
-pub fn run(config: &Config, args: MemArgs) -> Result<()> {
-    let memory = memory(config)?;
+pub fn run(config: &Config, args: MemArgs, state_dir: Option<&Path>) -> Result<()> {
+    let memory = memory(config, state_dir)?;
     let cwd = match args.workspace {
         Some(path) => path,
         None => std::env::current_dir().context("could not determine the current directory")?,
@@ -149,22 +147,21 @@ pub fn run(config: &Config, args: MemArgs) -> Result<()> {
     // create one as a side effect.
     match args.action {
         MemAction::Status { json, .. } => {
-            let verdict = readiness::check(&config.memory);
+            let verdict = crate::integrations::pi::check(&config.memory);
             print_status(&verdict, json)
         }
         action => run_action(&memory, &cwd, action),
     }
 }
 
-pub fn run_mcp(config: &Config) -> Result<()> {
-    let memory = memory(config)?;
+pub fn run_mcp(config: &Config, state_dir: Option<&Path>) -> Result<()> {
+    let memory = memory(config, state_dir)?;
     let cwd = std::env::current_dir().context("could not determine the current directory")?;
     mcp::Server::new(memory, config.memory.agent_writes, cwd).serve()
 }
 
-fn memory(config: &Config) -> Result<Memory> {
-    let state_dir = persistence::default_state_dir();
-    Memory::from_config(&config.memory, state_dir.as_deref())
+fn memory(config: &Config, state_dir: Option<&Path>) -> Result<Memory> {
+    Memory::from_config(&config.memory, state_dir)
         .context("project memory is disabled (set [memory] enabled = true)")
 }
 

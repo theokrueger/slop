@@ -3,82 +3,40 @@
 # Default location: ~/.config/mmux.toml
 # Every setting below shows its built-in default.
 
-[server]
-# Keep this on loopback. Put a TLS reverse proxy (or an SSH tunnel) in front
-# of mmux for remote access, since credentials are sent to this endpoint.
-bind = "127.0.0.1:8787"
-# Mark the session cookie `Secure`. Set to true when serving over HTTPS.
-secure_cookies = false
-
-[auth]
-# Linux-PAM service used to verify the password of the user mmux runs as.
-# Create /etc/pam.d/mmux if you want a dedicated policy; otherwise the
-# standard `login` stack works. The mmux process must be allowed to invoke
-# pam_unix (it uses the setuid unix_chkpwd helper when running unprivileged).
-pam_service = "login"
-# Sessions expire after this many hours of inactivity.
-session_hours = 24
-
-[workspace]
-# The interactive directory picker cannot navigate outside this directory.
-# `~` expands to the home directory. Use "/" for unrestricted browsing.
-root = "~"
-
 [terminal]
-# Initial pane size, until a browser viewport negotiates its own size.
+# Size used before the first client reports its viewport.
 rows = 30
 cols = 100
-# Fixed Solarized appearance for the UI and terminals: "dark" or "light".
-# This is reported to programs at startup so TUI backgrounds render correctly.
+# Palette reported to child programs that query terminal colors: "dark" or "light".
 appearance = "dark"
 
+[workspace]
+# Root used by the new-project directory prompt. `~` expands to $HOME.
+root = "~"
+
+[new_project]
+# Command for the first pane of a new project. An empty list starts $SHELL.
+# `{session_id}` is replaced once per pane with a fresh UUID, so programs such
+# as pi can resume the same conversation after a restart.
+command = ["pi", "--session-id", "{session_id}"]
+
+[pane]
+# Command used when splitting a pane (C-x 2, C-x 3, C-x u/d/l/r).
+# An empty list starts $SHELL.
+command = []
+
 [logging]
-# `tracing` filter syntax. Configure verbosity here, not in the service
-# environment; `RUST_LOG` is only an override for one-off debugging.
-filter = "mmux=info,tower_http=warn"
+filter = "mmux=info"
 
 [memory]
 # Project memory: a plaintext vault of meta-docs (decisions, plans, runbooks).
-# Docs are written on demand by you or an agent; mmux never summarizes or
-# writes them on its own. Agents reach the vault through the `mmux mcp` MCP
-# server, which reads this same file.
+# Agents reach the vault through `mmux mcp`.
 enabled = true
 # Vault root. Defaults to $XDG_STATE_HOME/mmux/memory.
 # dir = "~/.local/state/mmux/memory"
-# Largest document the CLI, UI, or MCP will write.
 max_doc_bytes = 65536
-# Previous revisions kept per document. 0 keeps no history.
 history_versions = 20
 # "explicit": agents may write when the user asks; "deny": MCP writes fail.
 agent_writes = "explicit"
 # pi's config directory. mmux reads it to check the MCP entry; it never writes.
 pi_agent_dir = "~/.pi/agent"
-
-# Every new project starts this set of panes, in the directory chosen in the
-# browser. Projects are created on demand and persisted in per-project
-# directories under $XDG_STATE_HOME/mmux/projects/; on restart they are
-# restored with fresh panes in their saved working directories.
-#
-# `{session_id}` is replaced once per pane with a UUID when the project is
-# created, and the resolved command is saved with the project. The default pi
-# panes therefore resume their session after a restart. Commands without the
-# placeholder are left untouched.
-# Commands are restarted after they exit. An empty `command` starts the user's
-# $SHELL. Four slots are available:
-# top-left, top-right, bottom-left, bottom-right. Omitted slots stay empty.
-
-[[new_project.panes]]
-slot = "top-left"
-command = ["pi", "--session-id", "{session_id}"]
-
-[[new_project.panes]]
-slot = "bottom-left"
-command = ["pi", "--session-id", "{session_id}"]
-
-[[new_project.panes]]
-slot = "top-right"
-command = ["emacs", "-nw"]
-
-[[new_project.panes]]
-slot = "bottom-right"
-command = []

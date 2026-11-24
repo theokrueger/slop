@@ -7,20 +7,16 @@ pub mod doc;
 pub mod identity;
 pub mod mcp;
 pub mod ops;
-pub mod readiness;
 pub mod search;
 pub mod vault;
-pub mod watch;
 
 pub use crate::config::MemoryConfig;
 pub use doc::{Doc, DocKind, DocSource, DocSummary};
 pub use identity::Origin;
 pub use ops::{Author, Filters, Hit, NewDoc, Update};
-pub use readiness::MemoryReadiness;
 pub use vault::{Memory, Workspace};
 
-/// Why a memory operation failed. The HTTP layer maps these onto status codes
-/// and the MCP layer onto `isError` tool results.
+/// Why a memory operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
     #[error("no document named `{0}`")]

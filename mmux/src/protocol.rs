@@ -1,0 +1,383 @@
+//! Wire protocol between the daemon and its clients.
+//!
+//! Messages are length-prefixed JSON. Frames are diffs of the server-rendered
+//! ratatui buffer, so a client is a thin terminal renderer and all UI state
+//! (projects, focus, overlays) lives in one place.
+
+use std::io;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Refuse absurd messages rather than allocating unbounded memory.
+const MAX_MESSAGE_BYTES: u32 = 64 * 1024 * 1024;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyModifiers {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl KeyModifiers {
+    pub const NONE: Self = Self {
+        control: false,
+        alt: false,
+        shift: false,
+    };
+
+    pub fn is_none(&self) -> bool {
+        !self.control && !self.alt && !self.shift
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyCodeMsg {
+    Backspace,
+    Enter,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+    Delete,
+    Insert,
+    F(u8),
+    Char(char),
+    Null,
+    Esc,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEventMsg {
+    pub code: KeyCodeMsg,
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyEventMsg {
+    pub fn new(code: KeyCodeMsg, modifiers: KeyModifiers) -> Self {
+        Self { code, modifiers }
+    }
+
+    pub fn plain(code: KeyCodeMsg) -> Self {
+        Self::new(code, KeyModifiers::NONE)
+    }
+
+    pub fn is_control(&self, ch: char) -> bool {
+        self.modifiers.control
+            && matches!(&self.code, KeyCodeMsg::Char(c) if c.eq_ignore_ascii_case(&ch))
+    }
+
+    pub fn is_char(&self, ch: char) -> bool {
+        matches!(&self.code, KeyCodeMsg::Char(c) if *c == ch)
+    }
+
+    /// The bytes a terminal would receive for this key.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match &self.code {
+            KeyCodeMsg::Char(c) => char_bytes(*c, &self.modifiers),
+            KeyCodeMsg::Enter => vec![b'\r'],
+            KeyCodeMsg::Tab => {
+                if self.modifiers.shift {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    vec![b'\t']
+                }
+            }
+            KeyCodeMsg::BackTab => b"\x1b[Z".to_vec(),
+            KeyCodeMsg::Backspace => vec![0x7f],
+            KeyCodeMsg::Esc => vec![0x1b],
+            KeyCodeMsg::Null => vec![0],
+            KeyCodeMsg::Left => cursor_key(b'D', &self.modifiers),
+            KeyCodeMsg::Right => cursor_key(b'C', &self.modifiers),
+            KeyCodeMsg::Up => cursor_key(b'A', &self.modifiers),
+            KeyCodeMsg::Down => cursor_key(b'B', &self.modifiers),
+            KeyCodeMsg::Home => modified_letter(b'H', &self.modifiers),
+            KeyCodeMsg::End => modified_letter(b'F', &self.modifiers),
+            KeyCodeMsg::Insert => modified_tilde(2, &self.modifiers),
+            KeyCodeMsg::Delete => modified_tilde(3, &self.modifiers),
+            KeyCodeMsg::PageUp => modified_tilde(5, &self.modifiers),
+            KeyCodeMsg::PageDown => modified_tilde(6, &self.modifiers),
+            KeyCodeMsg::F(n) => function_key(*n, &self.modifiers),
+            KeyCodeMsg::Other => Vec::new(),
+        }
+    }
+}
+
+fn modifiers_param(modifiers: &KeyModifiers) -> u8 {
+    1 + u8::from(modifiers.shift) + u8::from(modifiers.alt) * 2 + u8::from(modifiers.control) * 4
+}
+
+fn char_bytes(c: char, modifiers: &KeyModifiers) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if modifiers.alt {
+        bytes.push(0x1b);
+    }
+    if modifiers.control {
+        let code = c as u32;
+        let control = match c {
+            'a'..='z' => Some(c as u8 - b'a' + 1),
+            'A'..='Z' => Some(c as u8 - b'A' + 1),
+            '@' | ' ' => Some(0),
+            '?' => Some(0x7f),
+            '['..='_' => Some(code as u8 & 0x1f),
+            _ => None,
+        };
+        if let Some(control) = control {
+            bytes.push(control);
+            return bytes;
+        }
+    }
+    let mut buffer = [0u8; 4];
+    bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    bytes
+}
+
+fn cursor_key(letter: u8, modifiers: &KeyModifiers) -> Vec<u8> {
+    let modifier = modifiers_param(modifiers);
+    if modifier == 1 {
+        vec![0x1b, b'[', letter]
+    } else {
+        format!("\x1b[1;{modifier}{}", letter as char).into_bytes()
+    }
+}
+
+fn modified_tilde(number: u8, modifiers: &KeyModifiers) -> Vec<u8> {
+    let modifier = modifiers_param(modifiers);
+    if modifier == 1 {
+        format!("\x1b[{number}~").into_bytes()
+    } else {
+        format!("\x1b[{number};{modifier}~").into_bytes()
+    }
+}
+
+fn modified_letter(letter: u8, modifiers: &KeyModifiers) -> Vec<u8> {
+    let modifier = modifiers_param(modifiers);
+    if modifier == 1 {
+        vec![0x1b, b'[', letter]
+    } else {
+        format!("\x1b[1;{modifier}{}", letter as char).into_bytes()
+    }
+}
+
+fn function_key(number: u8, modifiers: &KeyModifiers) -> Vec<u8> {
+    let modifier = modifiers_param(modifiers);
+    let base: &[u8] = match number {
+        1 => b"\x1bOP",
+        2 => b"\x1bOQ",
+        3 => b"\x1bOR",
+        4 => b"\x1bOS",
+        5 => b"\x1b[15~",
+        6 => b"\x1b[17~",
+        7 => b"\x1b[18~",
+        8 => b"\x1b[19~",
+        9 => b"\x1b[20~",
+        10 => b"\x1b[21~",
+        11 => b"\x1b[23~",
+        12 => b"\x1b[24~",
+        _ => return Vec::new(),
+    };
+    if modifier == 1 {
+        return base.to_vec();
+    }
+    // xterm form: CSI 1 ; modifier P/Q/R/S for F1-F4, or CSI number ; modifier ~
+    let text = String::from_utf8_lossy(base);
+    match number {
+        1..=4 => format!("\x1b[1;{modifier}{}", &text[2..]).into_bytes(),
+        _ => {
+            let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+            format!("\x1b[{digits};{modifier}~").into_bytes()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMessage {
+    Hello {
+        version: u32,
+        rows: u16,
+        cols: u16,
+    },
+    /// Readiness probe. The daemon answers `Pong` without creating a client.
+    Ping,
+    Key {
+        key: KeyEventMsg,
+    },
+    Paste {
+        text: String,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerMessage {
+    Welcome {
+        version: u32,
+    },
+    /// Readiness probe response.
+    Pong,
+    /// A terminal escape-sequence stream. The daemon owns the screen and sends
+    /// only what a terminal needs to display it, like a tmux server.
+    Draw {
+        data: String,
+    },
+    Close {
+        reason: String,
+    },
+}
+
+pub async fn read_message<R, T>(reader: &mut R) -> io::Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut length = [0u8; 4];
+    match reader.read_exact(&mut length).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let length = u32::from_le_bytes(length);
+    if length == 0 || length > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid message length {length}"),
+        ));
+    }
+    let mut payload = vec![0u8; length as usize];
+    reader.read_exact(&mut payload).await?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+pub async fn write_message<W, T>(writer: &mut W, message: &T) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(message)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if payload.len() > MAX_MESSAGE_BYTES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too large",
+        ));
+    }
+    writer
+        .write_all(&(payload.len() as u32).to_le_bytes())
+        .await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCodeMsg) -> KeyEventMsg {
+        KeyEventMsg::plain(code)
+    }
+
+    fn ctrl(c: char) -> KeyEventMsg {
+        KeyEventMsg::new(
+            KeyCodeMsg::Char(c),
+            KeyModifiers {
+                control: true,
+                alt: false,
+                shift: false,
+            },
+        )
+    }
+
+    #[test]
+    fn encodes_common_keys() {
+        assert_eq!(ctrl('x').to_bytes(), vec![0x18]);
+        assert_eq!(key(KeyCodeMsg::Enter).to_bytes(), vec![b'\r']);
+        assert_eq!(key(KeyCodeMsg::Backspace).to_bytes(), vec![0x7f]);
+        assert_eq!(key(KeyCodeMsg::Up).to_bytes(), b"\x1b[A".to_vec());
+        assert_eq!(key(KeyCodeMsg::Delete).to_bytes(), b"\x1b[3~".to_vec());
+        assert_eq!(key(KeyCodeMsg::F(1)).to_bytes(), b"\x1bOP".to_vec());
+        assert_eq!(key(KeyCodeMsg::F(5)).to_bytes(), b"\x1b[15~".to_vec());
+    }
+
+    #[test]
+    fn encodes_modified_arrows() {
+        let key = KeyEventMsg::new(
+            KeyCodeMsg::Up,
+            KeyModifiers {
+                control: true,
+                alt: false,
+                shift: false,
+            },
+        );
+        assert_eq!(key.to_bytes(), b"\x1b[1;5A".to_vec());
+    }
+
+    #[test]
+    fn encodes_alt_and_shifted_characters() {
+        let alt = KeyEventMsg::new(
+            KeyCodeMsg::Char('b'),
+            KeyModifiers {
+                control: false,
+                alt: true,
+                shift: false,
+            },
+        );
+        assert_eq!(alt.to_bytes(), b"\x1bb".to_vec());
+        let shifted = KeyEventMsg::new(
+            KeyCodeMsg::Tab,
+            KeyModifiers {
+                control: false,
+                alt: false,
+                shift: true,
+            },
+        );
+        assert_eq!(shifted.to_bytes(), b"\x1b[Z".to_vec());
+    }
+
+    #[tokio::test]
+    async fn messages_round_trip() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let message = ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+            rows: 24,
+            cols: 80,
+        };
+        write_message(&mut client, &message).await.unwrap();
+        let decoded: ClientMessage = read_message(&mut server).await.unwrap().unwrap();
+        assert_eq!(decoded, message);
+    }
+
+    #[tokio::test]
+    async fn eof_is_none() {
+        let (client, mut server) = tokio::io::duplex(64);
+        drop(client);
+        let decoded: Option<ClientMessage> = read_message(&mut server).await.unwrap();
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn draw_round_trips() {
+        let message = ServerMessage::Draw {
+            data: "\x1b[2J\x1b[Hhi\x1b[?25l".into(),
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&json).unwrap(),
+            message
+        );
+    }
+}

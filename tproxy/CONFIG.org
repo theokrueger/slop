@@ -12,6 +12,7 @@ comments and formatting are not preserved. Create it once:
 #+begin_src sh
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}"
 touch "${XDG_CONFIG_HOME:-$HOME/.config}/tproxy.yaml"
+chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/tproxy.yaml"
 #+end_src
 
 * Example
@@ -46,7 +47,9 @@ users:
 
 A =rate_limit= of =0= disables the per-user limiter. Rate limits use in-memory
 token buckets. Unknown keys are rejected, so a typo stops the server at
-startup instead of silently falling back to a default.
+startup instead of silently falling back to a default. Remote plaintext HTTP
+upstreams are refused unless =allow_insecure_upstream= is true; each endpoint
+allowed by that override is logged as a warning at startup.
 
 Config and log files are written with mode =0600=; newly created parent
 directories use mode =0700=. tproxy warns if the config is accessible by
@@ -94,9 +97,10 @@ Short keys produce a startup warning.
 =GET /usage.json= serves the same data as JSON. Data is kept for 30 days in
 =$XDG_DATA_HOME/tproxy_usage.json=, with an append-only
 =$XDG_DATA_HOME/tproxy_usage.json.log= journal (default
-=~/.local/share/). The journal is flushed every 5 minutes and compacted
-periodically and on shutdown. Both files use mode =0600=. Neither endpoint
-requires authentication.
+=~/.local/share/). The journal is flushed every 5 minutes; it is compacted
+when it grows large, when expired buckets are pruned, at startup, and on
+shutdown. Both files use mode =0600=. Neither endpoint requires
+authentication.
 
 * Pi extension
 

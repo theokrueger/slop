@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// The global mmux accent color (status bar, focus border, menu selection).
+pub const ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0xaa, 0x75, 0x9f);
+
 /// Terminal/UI appearance. Fixed for the whole mmux session because terminal
 /// panes may start before a browser connects and applications query terminal
 /// colors at startup.

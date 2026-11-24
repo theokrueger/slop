@@ -27,9 +27,6 @@ pub fn add_model(
     if alias.is_empty() {
         bail!("model alias cannot be empty");
     }
-    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-        bail!("endpoint must start with http:// or https://");
-    }
     if config.models.contains_key(alias) {
         bail!("model {alias:?} already exists");
     }
@@ -37,26 +34,27 @@ pub fn add_model(
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
     };
-    config.models.insert(
-        alias.into(),
-        Model {
-            endpoint: endpoint.into(),
-            modelname: optional(modelname),
-            api_key: optional(api_key),
-            ..Default::default()
-        },
-    );
+    let model = Model {
+        endpoint: endpoint.into(),
+        modelname: optional(modelname).filter(|name| name.as_str() != alias),
+        api_key: optional(api_key),
+        ..Default::default()
+    };
+    // Validate before inserting so prompt errors are immediate and the caller
+    // never keeps a half-valid config in memory.
+    config.validate_model(alias, &model)?;
+    config.models.insert(alias.into(), model);
     Ok(())
 }
 
-pub fn prompt_model(config: &mut Config) -> Result<()> {
+/// Interactively prompt for a model and add it, returning the alias.
+pub fn prompt_model(config: &mut Config) -> Result<String> {
     let alias = ask("Model alias", None)?;
     let endpoint = ask("Endpoint", None)?;
     let modelname = ask("Upstream model name", Some(&alias))?;
     let api_key = ask("API key (optional)", None)?;
     add_model(config, &alias, &endpoint, &modelname, &api_key)?;
-    println!("added model {alias}");
-    Ok(())
+    Ok(alias.trim().to_string())
 }
 
 fn ask(label: &str, default: Option<&str>) -> Result<String> {
@@ -98,5 +96,21 @@ mod tests {
         assert!(model.api_key.is_none());
         assert!(add_model(&mut config, "alias", "http://x/v1", "", "").is_err());
         assert!(add_model(&mut config, "bad", "localhost", "", "").is_err());
+    }
+
+    #[test]
+    fn omits_redundant_upstream_name_but_keeps_provided_fields() {
+        let mut config = Config::default();
+        add_model(
+            &mut config,
+            "alias",
+            "https://example.com/v1",
+            "alias",
+            "key",
+        )
+        .unwrap();
+        let model = &config.models["alias"];
+        assert!(model.modelname.is_none());
+        assert_eq!(model.api_key.as_deref(), Some("key"));
     }
 }

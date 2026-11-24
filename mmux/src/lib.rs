@@ -1,14 +1,19 @@
-//! mmux: a persistent, tmux-like web terminal multiplexer.
+//! mmux: a persistent, tmux-like TUI multiplexer for agents.
 //!
-//! The process owns all PTYs and terminal state. Browser sessions are only
-//! viewers: disconnecting a browser never stops a pane, and multiple browsers
-//! share the same tabs and panes.
+//! A single daemon owns every PTY and all terminal state. Clients are thin
+//! viewers: disconnecting one never stops a pane, and several clients can
+//! attach to the same session at once.
+//!
+//! The daemon owns the screen and streams terminal updates to clients.
 
-pub mod auth;
+pub mod client;
 pub mod config;
+pub mod daemon;
+pub mod integrations;
 pub mod memory;
 pub mod persistence;
+pub mod protocol;
+pub mod server;
 pub mod session;
 pub mod theme;
-pub mod web;
-pub mod workspace;
+pub mod ui;

@@ -25,7 +25,7 @@ fn from_environment() -> Author {
     if let Some(agent) = env_value("MMUX_AGENT") {
         let source = DocSource {
             session: env_value("MMUX_SESSION_ID"),
-            pane: env_value("MMUX_PANE_SLOT"),
+            pane: env_value("MMUX_PANE_SLOT").or_else(|| env_value("MMUX_PANE_ID")),
         };
         return Author {
             name: format!("agent:{agent}"),

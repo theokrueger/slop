@@ -1,0 +1,468 @@
+//! End-to-end daemon test over a real Unix socket: handshake, UI keys, pane
+//! input, multiple clients, detach, and restore across a daemon restart.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use tokio::net::UnixStream;
+
+use mmux::protocol::{
+    ClientMessage, KeyCodeMsg, KeyEventMsg, KeyModifiers, PROTOCOL_VERSION, ServerMessage,
+    read_message, write_message,
+};
+
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    async fn start(root: &Path) -> Self {
+        let socket = root.join("mmux.sock");
+        let state = root.join("state");
+        let config = root.join("mmux.toml");
+        let child = Command::new(env!("CARGO_BIN_EXE_mmux"))
+            .arg("daemon")
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        let daemon = Self { child, socket };
+        daemon.wait_ready().await;
+        daemon
+    }
+
+    async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&self.socket).await.is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("daemon did not start on {}", self.socket.display());
+    }
+
+    fn terminate(&mut self) {
+        let _ = kill(Pid::from_raw(self.child.id() as i32), Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Screen {
+    parser: vt100::Parser,
+}
+
+impl Screen {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
+        }
+    }
+
+    fn apply(&mut self, data: &str) {
+        self.parser.process(data.as_bytes());
+    }
+
+    fn text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.parser.set_size(nonzero(rows), nonzero(cols));
+    }
+}
+
+fn nonzero(value: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(value.max(1)).expect("non-zero")
+}
+
+struct TestClient {
+    reader: tokio::io::ReadHalf<UnixStream>,
+    writer: tokio::io::WriteHalf<UnixStream>,
+    screen: Screen,
+}
+
+impl TestClient {
+    async fn connect(socket: &Path, rows: u16, cols: u16) -> Self {
+        let stream = UnixStream::connect(socket).await.expect("connect client");
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_message(
+            &mut writer,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                rows,
+                cols,
+            },
+        )
+        .await
+        .unwrap();
+        match read_message::<_, ServerMessage>(&mut reader).await.unwrap() {
+            Some(ServerMessage::Welcome { version }) => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("unexpected handshake: {other:?}"),
+        }
+        let mut client = Self {
+            reader,
+            writer,
+            screen: Screen::new(rows, cols),
+        };
+        client.wait_for_text("mmux", Duration::from_secs(5)).await;
+        client
+    }
+
+    async fn send(&mut self, message: ClientMessage) {
+        write_message(&mut self.writer, &message).await.unwrap();
+    }
+
+    async fn key(&mut self, code: KeyCodeMsg) {
+        self.send(ClientMessage::Key {
+            key: KeyEventMsg::plain(code),
+        })
+        .await;
+    }
+
+    async fn ctrl(&mut self, ch: char) {
+        self.send(ClientMessage::Key {
+            key: KeyEventMsg::new(
+                KeyCodeMsg::Char(ch),
+                KeyModifiers {
+                    control: true,
+                    alt: false,
+                    shift: false,
+                },
+            ),
+        })
+        .await;
+    }
+
+    async fn chars(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.key(KeyCodeMsg::Char(ch)).await;
+        }
+    }
+
+    async fn read_draw(&mut self, timeout: Duration) -> Option<()> {
+        loop {
+            let message =
+                tokio::time::timeout(timeout, read_message::<_, ServerMessage>(&mut self.reader))
+                    .await
+                    .ok()?
+                    .ok()??;
+            match message {
+                ServerMessage::Draw { data } => {
+                    self.screen.apply(&data);
+                    return Some(());
+                }
+                ServerMessage::Close { .. } => return None,
+                ServerMessage::Welcome { .. } | ServerMessage::Pong => {}
+            }
+        }
+    }
+
+    async fn resize(&mut self, rows: u16, cols: u16) {
+        self.screen.resize(rows, cols);
+        self.send(ClientMessage::Resize { rows, cols }).await;
+    }
+
+    async fn wait_for_text(&mut self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.screen.text().contains(needle) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if self
+                .read_draw(remaining.min(Duration::from_millis(500)))
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.screen.text().contains(needle)
+    }
+}
+
+async fn create_project(client: &mut TestClient, dir: &Path) {
+    client.ctrl('v').await;
+    client.ctrl('t').await;
+    assert!(
+        client
+            .wait_for_text("projects", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.key(KeyCodeMsg::Char('n')).await;
+    client.ctrl('u').await;
+    client.chars(&dir.to_string_lossy()).await;
+    client.key(KeyCodeMsg::Enter).await;
+}
+
+async fn wait_for_start(client: &mut TestClient) {
+    assert!(
+        client
+            .wait_for_text("STARTED_MARKER", Duration::from_secs(10))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+}
+
+fn write_config(root: &Path) {
+    let config = format!(
+        r#"
+[workspace]
+root = "{}"
+
+[new_project]
+command = ["sh", "-c", "printf 'STARTED_MARKER\\n'; exec sh"]
+
+[pane]
+command = []
+
+[memory]
+enabled = false
+
+[logging]
+filter = "mmux=warn"
+"#,
+        root.display()
+    );
+    std::fs::write(root.join("mmux.toml"), config).unwrap();
+}
+
+#[tokio::test]
+async fn end_to_end_session_lifecycle() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+    assert!(mmux::daemon::probe(&daemon.socket).await);
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+
+    // A new client starts on the project selector.
+    assert!(
+        client.wait_for_text("none!", Duration::from_secs(5)).await,
+        "{}",
+        client.screen.text()
+    );
+
+    // Resizing while a full-screen panel is open must still force a redraw.
+    client.resize(24, 80).await;
+    assert!(
+        client.read_draw(Duration::from_secs(5)).await.is_some(),
+        "no redraw after resizing the project selector"
+    );
+    assert!(
+        client
+            .wait_for_text("[projects]", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+
+    // C-v C-h works from the project screen, and closing help returns here.
+    client.ctrl('v').await;
+    client.ctrl('h').await;
+    assert!(
+        client
+            .wait_for_text("project switcher", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.key(KeyCodeMsg::Esc).await;
+    assert!(
+        client
+            .wait_for_text("[projects]", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    assert!(
+        client.wait_for_text("none!", Duration::from_secs(5)).await,
+        "{}",
+        client.screen.text()
+    );
+
+    // Opening the project switcher must repaint even though it does not
+    // change the session.
+    client.ctrl('v').await;
+    client.ctrl('t').await;
+    assert!(
+        client.wait_for_text("none!", Duration::from_secs(5)).await,
+        "{}",
+        client.screen.text()
+    );
+
+    // Resizing while a full-screen panel is open must still force a redraw.
+    client.resize(24, 80).await;
+    assert!(
+        client.read_draw(Duration::from_secs(5)).await.is_some(),
+        "no redraw after resizing the project selector"
+    );
+    assert!(
+        client
+            .wait_for_text("[projects]", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+
+    create_project(&mut client, &project_dir).await;
+    wait_for_start(&mut client).await;
+
+    // A resize redraws at the new dimensions. Consume frames until the
+    // resize redraw arrives; old content may still satisfy text checks.
+    client.resize(24, 80).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        last = client
+            .screen
+            .text()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_owned();
+        if last.contains("mmux") {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        client
+            .read_draw(remaining.min(Duration::from_millis(500)))
+            .await;
+    }
+    assert!(last.contains("mmux"), "status bar missing: {last:?}");
+    assert!(
+        last.contains("project"),
+        "status bar missing project: {last:?}"
+    );
+
+    // Type into the pane's shell.
+    client.chars("printf 'INPUT_OK\\n'").await;
+    client.key(KeyCodeMsg::Enter).await;
+    assert!(
+        client
+            .wait_for_text("INPUT_OK", Duration::from_secs(10))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+
+    // A second client starts on the project selector, not on the pane screen.
+    let mut second = TestClient::connect(&daemon.socket, 30, 90).await;
+    assert!(
+        second
+            .wait_for_text("C-n new", Duration::from_secs(5))
+            .await,
+        "{}",
+        second.screen.text()
+    );
+    assert!(
+        client
+            .wait_for_text("STARTED_MARKER", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    second.key(KeyCodeMsg::Enter).await;
+    assert!(
+        second
+            .wait_for_text("STARTED_MARKER", Duration::from_secs(5))
+            .await,
+        "{}",
+        second.screen.text()
+    );
+
+    // Detach the first client. The daemon and panes must keep running.
+    client.ctrl('v').await;
+    client.ctrl('d').await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = tokio::time::timeout(
+            remaining,
+            read_message::<_, ServerMessage>(&mut client.reader),
+        )
+        .await
+        .expect("close message timed out")
+        .unwrap();
+        match message {
+            Some(ServerMessage::Close { .. }) => closed = true,
+            Some(ServerMessage::Draw { data }) => client.screen.apply(&data),
+            Some(ServerMessage::Welcome { .. }) | Some(ServerMessage::Pong) => {}
+            None => break,
+        }
+    }
+    assert!(closed, "server did not close the client");
+
+    // A reconnect still finds the project.
+    drop(second);
+    let mut again = TestClient::connect(&daemon.socket, 30, 90).await;
+    assert!(
+        again.wait_for_text("C-n new", Duration::from_secs(5)).await,
+        "{}",
+        again.screen.text()
+    );
+    again.key(KeyCodeMsg::Enter).await;
+    assert!(
+        again
+            .wait_for_text("STARTED_MARKER", Duration::from_secs(5))
+            .await,
+        "{}",
+        again.screen.text()
+    );
+
+    // A daemon restart restores the project and starts fresh panes.
+    drop(again);
+    daemon.terminate();
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut restored = TestClient::connect(&daemon.socket, 30, 90).await;
+    assert!(
+        restored
+            .wait_for_text("C-n new", Duration::from_secs(5))
+            .await,
+        "{}",
+        restored.screen.text()
+    );
+    assert!(
+        restored
+            .wait_for_text("project", Duration::from_secs(5))
+            .await,
+        "{}",
+        restored.screen.text()
+    );
+    restored.key(KeyCodeMsg::Enter).await;
+    wait_for_start(&mut restored).await;
+    daemon.terminate();
+}
