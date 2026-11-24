@@ -1,16 +1,21 @@
 //! Keyboard handling. UI code returns an [`Action`]; the server performs the
 //! side effects. This keeps key bindings testable without spawning PTYs.
 
+use std::path::PathBuf;
+
 use uuid::Uuid;
 
 use crate::integrations::PaneIntegration;
 use crate::protocol::{KeyCodeMsg, KeyEventMsg};
 use crate::session::layout::Direction;
-use crate::session::{ProjectId, Session};
+use crate::session::{PaneId, ProjectId, Session};
 use crate::ui::{
-    Mode, PaneRequest, Pending, PendingAction, Prompt, PromptKind, PromptTarget, UiState,
+    Mode, Pending, PendingAction, Prompt, PromptKind, PromptTarget, UiState,
     archived_project_visible, project_visible,
 };
+
+/// Rows moved by PageUp/PageDown in list screens.
+const PAGE_STEP: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -21,9 +26,35 @@ pub enum Action {
     ClosePane,
     Focus(Direction),
     SwitchProject(ProjectId),
-    BeginCreateProject(String),
-    OpenPane {
-        request: PaneRequest,
+    CreateProject {
+        cwd: PathBuf,
+        name: String,
+    },
+    /// Open the interactive directory picker at this path.
+    OpenProjectPicker(PathBuf),
+    /// Choose the highlighted directory as the project working directory.
+    ChooseProjectPath,
+    /// Browse into the highlighted child directory.
+    EnterPathDir,
+    /// Move the picker to the parent directory.
+    PathPickerParent,
+    /// Create a child directory inside the picker's current directory.
+    CreateDirectory {
+        parent: PathBuf,
+        name: String,
+    },
+    /// Delete the highlighted child directory when it is empty.
+    DeleteDirectory,
+    /// Split the focused pane and put a fresh integration selector there.
+    SplitPane(Direction),
+    /// Move a selector pane's highlight by `delta` rows.
+    MoveSelector {
+        pane: PaneId,
+        delta: isize,
+    },
+    /// Chainload `integration` into a selector pane.
+    CommitSelector {
+        pane: PaneId,
         integration: PaneIntegration,
     },
     ArchiveProject(ProjectId),
@@ -54,10 +85,10 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
     if ui.prefix {
         return handle_prefix(ui, session, key);
     }
-    // The prefix is global to pane views, the project screen, and memory.
+    // The prefix is global to pane views and full-screen text screens.
     if matches!(
         ui.mode,
-        Mode::Normal | Mode::Projects | Mode::Memory | Mode::Integrations
+        Mode::Normal | Mode::Projects | Mode::PathPicker | Mode::Memory
     ) && !ui.switcher.filter_editing
         && !ui.memory.filter_editing
         && is_control(key, 'v')
@@ -65,17 +96,23 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
         ui.prefix = true;
         return Action::None;
     }
+    // A selector pane owns the keys while it has focus.
+    if ui.mode == Mode::Normal
+        && let Some(pane) = session.focused_selector()
+    {
+        return handle_selector(session, pane, key);
+    }
     match ui.mode {
-        Mode::Normal => handle_normal(ui, key),
+        Mode::Normal => handle_normal(key),
         Mode::Projects => handle_projects(ui, session, key),
+        Mode::PathPicker => handle_path_picker(ui, key),
         Mode::Memory => handle_memory(ui, key),
         Mode::Help => handle_help(ui, key),
         Mode::Prompt => handle_prompt(ui, key),
-        Mode::Integrations => handle_integrations(ui, key),
     }
 }
 
-fn handle_normal(_ui: &mut UiState, key: &KeyEventMsg) -> Action {
+fn handle_normal(key: &KeyEventMsg) -> Action {
     let bytes = key.to_bytes();
     if bytes.is_empty() {
         Action::None
@@ -124,12 +161,10 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
         return Action::ClosePane;
     }
     if is_control(key, '2') || is_plain_char(key, '2') {
-        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
-        return Action::None;
+        return Action::SplitPane(Direction::Down);
     }
     if is_control(key, '3') || is_plain_char(key, '3') {
-        ui.open_pane_picker(PaneRequest::Split(Direction::Right));
-        return Action::None;
+        return Action::SplitPane(Direction::Right);
     }
     let focus = match key.code {
         KeyCodeMsg::Up => Some(Direction::Up),
@@ -145,49 +180,22 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
 }
 
 fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Action {
-    if let Some(pending) = ui.switcher.pending.clone() {
-        if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
-            ui.switcher.pending = None;
-            return Action::None;
-        }
-        if is_plain_char(key, 'y') {
-            ui.switcher.pending = None;
-            return match pending.action {
-                PendingAction::ArchiveProject(id) => Action::ArchiveProject(id),
-                PendingAction::RestoreProject(id) => Action::RestoreProject(id),
-                PendingAction::DeleteProject(id) => Action::DeleteProject(id),
-                _ => Action::None,
-            };
-        }
-        if is_plain_char(key, 'n') {
-            ui.switcher.pending = None;
-        }
-        return Action::None;
+    if let Some(action) = handle_pending(&mut ui.switcher.pending, key, |action| match action {
+        PendingAction::ArchiveProject(id) => Action::ArchiveProject(id),
+        PendingAction::RestoreProject(id) => Action::RestoreProject(id),
+        PendingAction::DeleteProject(id) => Action::DeleteProject(id),
+        _ => Action::None,
+    }) {
+        return action;
     }
 
     if ui.switcher.filter_editing {
-        if is_control(key, 'g') {
-            ui.switcher.filter.clear();
-            ui.switcher.filter_editing = false;
-            ui.switcher.selected = 0;
-            return Action::None;
-        }
-        if matches!(key.code, KeyCodeMsg::Enter) {
-            ui.switcher.filter_editing = false;
-            return Action::None;
-        }
-        if matches!(key.code, KeyCodeMsg::Backspace) {
-            ui.switcher.filter.pop();
-            ui.switcher.selected = 0;
-            return Action::None;
-        }
-        if let KeyCodeMsg::Char(ch) = key.code
-            && !key.modifiers.control
-            && !key.modifiers.alt
-        {
-            ui.switcher.filter.push(ch);
-            ui.switcher.selected = 0;
-        }
+        edit_filter(
+            &mut ui.switcher.filter,
+            &mut ui.switcher.filter_editing,
+            &mut ui.switcher.selected,
+            key,
+        );
         return Action::None;
     }
 
@@ -205,12 +213,7 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
         return Action::LoadArchives;
     }
     if is_control(key, 'n') || is_plain_char(key, 'n') {
-        ui.open_prompt(Prompt::new(
-            PromptKind::NewProject,
-            "new project: ",
-            default_dir(ui, session),
-        ));
-        return Action::None;
+        return Action::OpenProjectPicker(PathBuf::from(default_dir(ui, session)));
     }
 
     let projects = session.projects();
@@ -266,71 +269,44 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
         return Action::None;
     }
 
-    match key.code {
-        KeyCodeMsg::Up | KeyCodeMsg::Char('k') => {
-            ui.switcher.selected = ui.switcher.selected.saturating_sub(1);
-        }
-        KeyCodeMsg::Down | KeyCodeMsg::Char('j') => {
-            ui.switcher.selected = (ui.switcher.selected + 1).min(count - 1);
-        }
-        KeyCodeMsg::Enter => {
-            if ui.switcher.archived {
-                if let Some(project) = archived.get(ui.switcher.selected) {
-                    ui.switcher.pending = Some(Pending {
-                        action: PendingAction::RestoreProject(project.id),
-                        label: project.name.clone(),
-                    });
-                }
-            } else if let Some(project) = live.get(ui.switcher.selected) {
-                let id = project.id;
-                ui.reset_to_project();
-                return Action::SwitchProject(id);
+    if let Some(delta) = selection_delta(key) {
+        move_selection(&mut ui.switcher.selected, delta, count - 1);
+        return Action::None;
+    }
+    if matches!(key.code, KeyCodeMsg::Enter) {
+        if ui.switcher.archived {
+            if let Some(project) = archived.get(ui.switcher.selected) {
+                ui.switcher.pending = Some(Pending {
+                    action: PendingAction::RestoreProject(project.id),
+                    label: project.name.clone(),
+                });
             }
+        } else if let Some(project) = live.get(ui.switcher.selected) {
+            let id = project.id;
+            ui.reset_to_project();
+            return Action::SwitchProject(id);
         }
-        _ => {}
     }
     Action::None
 }
 
 fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
-    if let Some(pending) = ui.memory.pending.clone() {
-        if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
-            ui.memory.pending = None;
-            return Action::None;
-        }
-        if is_plain_char(key, 'y') {
-            ui.memory.pending = None;
-            return match pending.action {
-                PendingAction::ArchiveMemory(slug) => Action::ArchiveMemory(slug),
-                PendingAction::RestoreMemory(id) => Action::RestoreMemory(id),
-                PendingAction::DeleteMemory(id) => Action::DeleteMemory(id),
-                _ => Action::None,
-            };
-        }
-        if is_plain_char(key, 'n') {
-            ui.memory.pending = None;
-        }
-        return Action::None;
+    if let Some(action) = handle_pending(&mut ui.memory.pending, key, |action| match action {
+        PendingAction::ArchiveMemory(slug) => Action::ArchiveMemory(slug),
+        PendingAction::RestoreMemory(id) => Action::RestoreMemory(id),
+        PendingAction::DeleteMemory(id) => Action::DeleteMemory(id),
+        _ => Action::None,
+    }) {
+        return action;
     }
 
     if ui.memory.filter_editing {
-        if is_control(key, 'g') {
-            ui.memory.filter.clear();
-            ui.memory.filter_editing = false;
-            ui.memory.selected = 0;
-        } else if matches!(key.code, KeyCodeMsg::Enter) {
-            ui.memory.filter_editing = false;
-            return Action::None;
-        } else if matches!(key.code, KeyCodeMsg::Backspace) {
-            ui.memory.filter.pop();
-            ui.memory.selected = 0;
-        } else if let KeyCodeMsg::Char(ch) = key.code
-            && !key.modifiers.control
-            && !key.modifiers.alt
-        {
-            ui.memory.filter.push(ch);
-            ui.memory.selected = 0;
-        } else {
+        if !edit_filter(
+            &mut ui.memory.filter,
+            &mut ui.memory.filter_editing,
+            &mut ui.memory.selected,
+            key,
+        ) {
             return Action::None;
         }
         if ui.memory.archived {
@@ -359,21 +335,7 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         return Action::None;
     }
 
-    let live: Vec<(String, String)> = ui
-        .visible_docs()
-        .iter()
-        .map(|doc| (doc.slug.clone(), doc.title.clone()))
-        .collect();
-    let archived: Vec<(String, String)> = ui
-        .visible_archived_docs()
-        .iter()
-        .map(|doc| (doc.id.clone(), doc.title.clone()))
-        .collect();
-    let count = if ui.memory.archived {
-        archived.len()
-    } else {
-        live.len()
-    };
+    let count = visible_memory_count(ui);
     if count == 0 {
         ui.memory.selected = 0;
         return Action::None;
@@ -381,72 +343,50 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     ui.memory.selected = ui.memory.selected.min(count - 1);
 
     if is_control(key, 'k') {
-        if ui.memory.archived {
-            if let Some((id, title)) = archived.get(ui.memory.selected) {
-                ui.memory.pending = Some(Pending {
-                    action: PendingAction::DeleteMemory(id.clone()),
-                    label: title.clone(),
-                });
-            }
-        } else if let Some((slug, title)) = live.get(ui.memory.selected) {
-            ui.memory.pending = Some(Pending {
-                action: PendingAction::ArchiveMemory(slug.clone()),
-                label: title.clone(),
-            });
-        }
+        let pending = pending_memory_delete(ui);
+        ui.memory.pending = pending;
         return Action::None;
     }
 
     if is_control(key, 'r') {
-        if !ui.memory.archived
-            && let Some((slug, title)) = live.get(ui.memory.selected)
-        {
-            ui.open_prompt(Prompt::rename(
-                PromptKind::RenameMemory,
-                PromptTarget::Memory(slug.clone()),
-                "rename memory: ",
-                title.clone(),
-            ));
+        if !ui.memory.archived {
+            let prompt = pending_memory_rename(ui);
+            if let Some(prompt) = prompt {
+                ui.open_prompt(prompt);
+            }
         }
         return Action::None;
     }
 
-    let mut read = false;
-    match key.code {
-        KeyCodeMsg::Up | KeyCodeMsg::Char('k') => {
-            ui.memory.selected = ui.memory.selected.saturating_sub(1);
-            read = true;
+    if is_control(key, 'u') {
+        ui.memory.scroll = ui.memory.scroll.saturating_sub(PAGE_STEP as u16);
+        return Action::None;
+    }
+    if is_control(key, 'd') {
+        ui.memory.scroll = ui.memory.scroll.saturating_add(PAGE_STEP as u16);
+        return Action::None;
+    }
+
+    if let Some(delta) = selection_delta(key) {
+        move_selection(&mut ui.memory.selected, delta, count - 1);
+        if !ui.memory.archived
+            && let Some(slug) = ui.selected_memory_slug()
+        {
+            ui.memory.scroll = 0;
+            return Action::ReadMemory(slug);
         }
-        KeyCodeMsg::Down | KeyCodeMsg::Char('j') => {
-            ui.memory.selected = (ui.memory.selected + 1).min(count - 1);
-            read = true;
-        }
-        KeyCodeMsg::PageUp => ui.memory.scroll = ui.memory.scroll.saturating_sub(10),
-        KeyCodeMsg::PageDown => ui.memory.scroll = ui.memory.scroll.saturating_add(10),
-        KeyCodeMsg::Enter => {
-            if ui.memory.archived {
-                if let Some((id, title)) = archived.get(ui.memory.selected) {
-                    ui.memory.pending = Some(Pending {
-                        action: PendingAction::RestoreMemory(id.clone()),
-                        label: title.clone(),
-                    });
-                }
-                return Action::None;
-            }
-            if let Some((slug, _)) = live.get(ui.memory.selected) {
-                ui.memory.scroll = 0;
-                return Action::EditMemory(slug.clone());
-            }
+        return Action::None;
+    }
+    if matches!(key.code, KeyCodeMsg::Enter) {
+        if ui.memory.archived {
+            let pending = pending_memory_restore(ui);
+            ui.memory.pending = pending;
             return Action::None;
         }
-        _ => {}
-    }
-    if read
-        && !ui.memory.archived
-        && let Some((slug, _)) = live.get(ui.memory.selected)
-    {
-        ui.memory.scroll = 0;
-        return Action::ReadMemory(slug.clone());
+        if let Some(slug) = ui.selected_memory_slug() {
+            ui.memory.scroll = 0;
+            return Action::EditMemory(slug);
+        }
     }
     Action::None
 }
@@ -465,10 +405,10 @@ fn handle_help(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         return Action::None;
     }
     match key.code {
-        KeyCodeMsg::Up | KeyCodeMsg::Char('k') => {
+        KeyCodeMsg::Up => {
             ui.help_scroll = ui.help_scroll.saturating_sub(1);
         }
-        KeyCodeMsg::Down | KeyCodeMsg::Char('j') => {
+        KeyCodeMsg::Down => {
             ui.help_scroll = ui.help_scroll.saturating_add(1);
         }
         KeyCodeMsg::PageUp => {
@@ -484,35 +424,14 @@ fn handle_help(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     Action::None
 }
 
-fn handle_integrations(ui: &mut UiState, key: &KeyEventMsg) -> Action {
-    if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
-        ui.pop_screen();
-        return Action::None;
-    }
-    let count = PaneIntegration::ALL.len();
-    if matches!(key.code, KeyCodeMsg::Up) || is_plain_char(key, 'k') {
-        if let Some(picker) = ui.pane_picker.as_mut() {
-            picker.selected = picker.selected.saturating_sub(1);
-        }
-        return Action::None;
-    }
-    if matches!(key.code, KeyCodeMsg::Down) || is_plain_char(key, 'j') {
-        if let Some(picker) = ui.pane_picker.as_mut() {
-            picker.selected = (picker.selected + 1).min(count - 1);
-        }
-        return Action::None;
+fn handle_selector(session: &Session, pane: PaneId, key: &KeyEventMsg) -> Action {
+    if let Some(delta) = selection_delta(key) {
+        return Action::MoveSelector { pane, delta };
     }
     if matches!(key.code, KeyCodeMsg::Enter) {
-        let Some(picker) = ui.pane_picker.take() else {
-            ui.pop_screen();
-            return Action::None;
-        };
-        let integration = PaneIntegration::ALL[picker.selected.min(count - 1)];
-        ui.pop_screen();
-        return Action::OpenPane {
-            request: picker.request,
-            integration,
-        };
+        let selected = session.selector_selected(pane).unwrap_or(0);
+        let integration = PaneIntegration::ALL[selected.min(PaneIntegration::ALL.len() - 1)];
+        return Action::CommitSelector { pane, integration };
     }
     Action::None
 }
@@ -540,7 +459,25 @@ fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
                 return Action::None;
             }
             return match kind {
-                PromptKind::NewProject => Action::BeginCreateProject(value),
+                PromptKind::NewProjectName => match target {
+                    Some(PromptTarget::NewProjectDir(cwd)) => {
+                        Action::CreateProject { cwd, name: value }
+                    }
+                    _ => {
+                        ui.pop_screen();
+                        Action::None
+                    }
+                },
+                PromptKind::NewDirectory => match target {
+                    Some(PromptTarget::NewDirectory(parent)) => Action::CreateDirectory {
+                        parent,
+                        name: value,
+                    },
+                    _ => {
+                        ui.pop_screen();
+                        Action::None
+                    }
+                },
                 PromptKind::NewMemory => Action::CreateMemory(value),
                 PromptKind::RenameProject => match target {
                     Some(PromptTarget::Project(id)) => Action::RenameProject { id, name: value },
@@ -578,6 +515,201 @@ fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         _ => {}
     }
     Action::None
+}
+
+fn handle_path_picker(ui: &mut UiState, key: &KeyEventMsg) -> Action {
+    if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
+        if let Some(picker) = ui.path_picker.as_mut()
+            && !picker.query.is_empty()
+        {
+            picker.clear_query();
+            return Action::None;
+        }
+        ui.pop_screen();
+        return Action::None;
+    }
+    if is_control(key, 'u') {
+        if let Some(picker) = ui.path_picker.as_mut() {
+            picker.clear_query();
+        }
+        return Action::None;
+    }
+    if is_control(key, 'n') {
+        let Some((cwd, default_name)) = ui.path_picker.as_ref().map(|picker| {
+            (
+                picker.cwd.clone(),
+                picker.new_directory_name().unwrap_or_default().to_owned(),
+            )
+        }) else {
+            ui.pop_screen();
+            return Action::None;
+        };
+        let mut prompt = Prompt::new(PromptKind::NewDirectory, "new directory: ", default_name);
+        prompt.target = Some(PromptTarget::NewDirectory(cwd));
+        ui.open_prompt(prompt);
+        return Action::None;
+    }
+    if is_control(key, 'd') {
+        return Action::DeleteDirectory;
+    }
+    let Some(picker) = ui.path_picker.as_mut() else {
+        ui.pop_screen();
+        return Action::None;
+    };
+    let last = picker.entries.len().saturating_sub(1);
+    if let Some(delta) = selection_delta(key) {
+        move_selection(&mut picker.selected, delta, last);
+        return Action::None;
+    }
+    match key.code {
+        KeyCodeMsg::Enter => return Action::ChooseProjectPath,
+        KeyCodeMsg::Right => return Action::EnterPathDir,
+        KeyCodeMsg::Left => {
+            picker.clear_query();
+            return Action::PathPickerParent;
+        }
+        KeyCodeMsg::Backspace => {
+            if !picker.pop_query() {
+                return Action::PathPickerParent;
+            }
+        }
+        KeyCodeMsg::Char(ch) if !key.modifiers.control && !key.modifiers.alt => {
+            picker.push_query(ch);
+        }
+        _ => {}
+    }
+    Action::None
+}
+
+/// Signed rows moved by Up/Down/PageUp/PageDown in list screens.
+fn selection_delta(key: &KeyEventMsg) -> Option<isize> {
+    match key.code {
+        KeyCodeMsg::Up => Some(-1),
+        KeyCodeMsg::Down => Some(1),
+        KeyCodeMsg::PageUp => Some(-(PAGE_STEP as isize)),
+        KeyCodeMsg::PageDown => Some(PAGE_STEP as isize),
+        _ => None,
+    }
+}
+
+/// Applies `delta` rows to `selected`, clamped to `last`, the highest row.
+fn move_selection(selected: &mut usize, delta: isize, last: usize) {
+    if delta < 0 {
+        *selected = selected.saturating_sub(delta.unsigned_abs());
+    } else {
+        *selected = (*selected + delta as usize).min(last);
+    }
+}
+
+/// Handles keys while a destructive action waits for confirmation. `confirm`
+/// turns the pending action into the action to run; it only runs on `y`.
+/// Returns `None` when nothing was pending, so the caller keeps handling.
+fn handle_pending(
+    pending: &mut Option<Pending>,
+    key: &KeyEventMsg,
+    confirm: impl FnOnce(PendingAction) -> Action,
+) -> Option<Action> {
+    if pending.is_none() {
+        return None;
+    }
+    if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
+        *pending = None;
+        return Some(Action::None);
+    }
+    if is_plain_char(key, 'y') {
+        let confirmed = pending
+            .take()
+            .map_or(Action::None, |pending| confirm(pending.action));
+        return Some(confirmed);
+    }
+    if is_plain_char(key, 'n') {
+        *pending = None;
+    }
+    Some(Action::None)
+}
+
+/// Applies filter-editing keys. Returns true when the filter text changed, so
+/// callers can refresh their selection-dependent state.
+fn edit_filter(
+    filter: &mut String,
+    filter_editing: &mut bool,
+    selected: &mut usize,
+    key: &KeyEventMsg,
+) -> bool {
+    if is_control(key, 'g') {
+        filter.clear();
+        *filter_editing = false;
+        *selected = 0;
+        return true;
+    }
+    if matches!(key.code, KeyCodeMsg::Enter) {
+        *filter_editing = false;
+        return false;
+    }
+    if matches!(key.code, KeyCodeMsg::Backspace) {
+        filter.pop();
+        *selected = 0;
+        return true;
+    }
+    if let KeyCodeMsg::Char(ch) = key.code
+        && !key.modifiers.control
+        && !key.modifiers.alt
+    {
+        filter.push(ch);
+        *selected = 0;
+        return true;
+    }
+    false
+}
+
+/// Number of rows the memory list shows for the current mode.
+fn visible_memory_count(ui: &UiState) -> usize {
+    if ui.memory.archived {
+        ui.visible_archived_docs().len()
+    } else {
+        ui.visible_docs().len()
+    }
+}
+
+/// Archive (live) or delete (archived) confirmation for the highlighted row.
+fn pending_memory_delete(ui: &UiState) -> Option<Pending> {
+    if ui.memory.archived {
+        let archived = ui.visible_archived_docs();
+        let doc = archived.get(ui.memory.selected)?;
+        Some(Pending {
+            action: PendingAction::DeleteMemory(doc.id.clone()),
+            label: doc.title.clone(),
+        })
+    } else {
+        let live = ui.visible_docs();
+        let doc = live.get(ui.memory.selected)?;
+        Some(Pending {
+            action: PendingAction::ArchiveMemory(doc.slug.clone()),
+            label: doc.title.clone(),
+        })
+    }
+}
+
+/// Restore confirmation for the highlighted archived row.
+fn pending_memory_restore(ui: &UiState) -> Option<Pending> {
+    let archived = ui.visible_archived_docs();
+    let doc = archived.get(ui.memory.selected)?;
+    Some(Pending {
+        action: PendingAction::RestoreMemory(doc.id.clone()),
+        label: doc.title.clone(),
+    })
+}
+
+/// Rename prompt for the highlighted live row.
+fn pending_memory_rename(ui: &UiState) -> Option<Prompt> {
+    let live = ui.visible_docs();
+    let doc = live.get(ui.memory.selected)?;
+    Some(Prompt::rename(
+        PromptKind::RenameMemory,
+        PromptTarget::Memory(doc.slug.clone()),
+        "rename memory: ",
+        doc.title.clone(),
+    ))
 }
 
 fn default_dir(ui: &UiState, session: &Session) -> String {
@@ -646,6 +778,18 @@ mod tests {
         KeyEventMsg::plain(code)
     }
 
+    fn doc(slug: &str, title: &str) -> crate::memory::DocSummary {
+        crate::memory::DocSummary {
+            slug: slug.into(),
+            title: title.into(),
+            kind: crate::memory::DocKind::Note,
+            tags: Vec::new(),
+            created: "2026-01-01T00:00:00Z".into(),
+            updated: "2026-01-01T00:00:00Z".into(),
+            author: "user".into(),
+        }
+    }
+
     #[test]
     fn c_v_is_a_prefix_and_c_v_c_v_forwards_c_v() {
         let (dir, session, mut ui) = session();
@@ -670,13 +814,16 @@ mod tests {
     }
 
     #[test]
-    fn canceling_the_project_prompt_returns_to_projects() {
+    fn canceling_the_project_path_picker_returns_to_projects() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
         handle_key(&mut ui, &session, &ctrl('t'));
         assert_eq!(ui.mode, Mode::Projects);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n')));
-        assert_eq!(ui.mode, Mode::Prompt);
+        ui.open_path_picker(crate::ui::PathPicker::new(
+            dir.path().to_path_buf(),
+            Vec::new(),
+        ));
+        assert_eq!(ui.mode, Mode::PathPicker);
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
         assert_eq!(ui.mode, Mode::Projects);
         drop(dir);
@@ -717,15 +864,7 @@ mod tests {
     fn c_r_renames_the_selected_memory() {
         let (dir, session, mut ui) = session();
         ui.open_memory();
-        ui.memory.docs.push(crate::memory::DocSummary {
-            slug: "note".into(),
-            title: "Note".into(),
-            kind: crate::memory::DocKind::Note,
-            tags: Vec::new(),
-            created: "2026-01-01T00:00:00Z".into(),
-            updated: "2026-01-01T00:00:00Z".into(),
-            author: "user".into(),
-        });
+        ui.memory.docs.push(doc("note", "Note"));
         handle_key(&mut ui, &session, &ctrl('r'));
         assert_eq!(ui.mode, Mode::Prompt);
         assert_eq!(ui.prompt.as_ref().unwrap().kind, PromptKind::RenameMemory);
@@ -763,37 +902,69 @@ mod tests {
     }
 
     #[test]
-    fn pane_picker_navigation_and_cancel() {
-        let (dir, session, mut ui) = session();
-        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
-        assert_eq!(ui.mode, Mode::Integrations);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
-        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 1);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
-        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 2);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
-        assert_eq!(ui.pane_picker.as_ref().unwrap().selected, 2);
+    fn selector_navigation_and_commit() {
+        let (dir, mut session, mut ui) = session();
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("select".into()),
+                PaneIntegration::Select,
+            )
+            .unwrap();
+        let pane = session.focused_selector().unwrap();
+
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown)),
+            Action::MoveSelector {
+                pane,
+                delta: PAGE_STEP as isize,
+            }
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j'))),
+            Action::None
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k'))),
+            Action::None
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp)),
+            Action::MoveSelector {
+                pane,
+                delta: -(PAGE_STEP as isize),
+            }
+        );
+
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down)),
+            Action::MoveSelector { pane, delta: 1 }
+        );
+        assert!(session.move_selector(pane, 1));
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down)),
+            Action::MoveSelector { pane, delta: 1 }
+        );
+        assert!(session.move_selector(pane, 1));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
-            Action::OpenPane {
-                request: PaneRequest::Split(Direction::Down),
+            Action::CommitSelector {
+                pane,
                 integration: PaneIntegration::Emacs,
             }
         );
-        assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('x'))),
+            Action::None
+        );
 
-        ui.open_pane_picker(PaneRequest::Split(Direction::Right));
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
-        assert_eq!(ui.mode, Mode::Normal);
-        assert!(ui.pane_picker.is_none());
-
-        ui.open_pane_picker(PaneRequest::Split(Direction::Down));
         handle_key(&mut ui, &session, &ctrl('v'));
         assert!(ui.prefix);
         assert_eq!(
             handle_key(&mut ui, &session, &ctrl('d')),
             Action::CloseClient
         );
+        session.shutdown();
         drop(dir);
     }
 
@@ -803,33 +974,13 @@ mod tests {
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('2'))),
-            Action::None
+            Action::SplitPane(Direction::Down)
         );
-        assert_eq!(ui.mode, Mode::Integrations);
-        assert_eq!(
-            ui.pane_picker.as_ref().unwrap().request,
-            PaneRequest::Split(Direction::Down)
-        );
-        assert_eq!(
-            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
-            Action::OpenPane {
-                request: PaneRequest::Split(Direction::Down),
-                integration: PaneIntegration::Bash,
-            }
-        );
-        assert_eq!(ui.mode, Mode::Normal);
 
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('3'))),
-            Action::None
-        );
-        assert_eq!(
-            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
-            Action::OpenPane {
-                request: PaneRequest::Split(Direction::Right),
-                integration: PaneIntegration::Bash,
-            }
+            Action::SplitPane(Direction::Right)
         );
 
         handle_key(&mut ui, &session, &ctrl('v'));
@@ -954,7 +1105,7 @@ mod tests {
             handle_key(&mut ui, &session, &ctrl('v'));
             assert_eq!(handle_key(&mut ui, &session, &key), Action::LoadMemory);
             assert_eq!(ui.mode, Mode::Memory);
-            ui.close_overlay();
+            ui.pop_screen();
         }
         drop(dir);
     }
@@ -975,15 +1126,7 @@ mod tests {
     fn enter_edits_the_selected_memory() {
         let (dir, session, mut ui) = session();
         ui.open_memory();
-        ui.memory.docs.push(crate::memory::DocSummary {
-            slug: "note".into(),
-            title: "Note".into(),
-            kind: crate::memory::DocKind::Note,
-            tags: Vec::new(),
-            created: "2026-01-01T00:00:00Z".into(),
-            updated: "2026-01-01T00:00:00Z".into(),
-            author: "user".into(),
-        });
+        ui.memory.docs.push(doc("note", "Note"));
         assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
             Action::EditMemory("note".into())
@@ -992,14 +1135,280 @@ mod tests {
     }
 
     #[test]
-    fn prompt_accepts_a_directory() {
+    fn c_n_opens_the_project_path_picker() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
         handle_key(&mut ui, &session, &ctrl('t'));
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n')));
+        assert!(matches!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n'))),
+            Action::OpenProjectPicker(_)
+        ));
+        drop(dir);
+    }
+
+    #[test]
+    fn path_picker_navigation_actions_and_new_directory_prompt() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        let child = cwd.join("child");
+        ui.open_path_picker(crate::ui::PathPicker::new(cwd.clone(), vec![child]));
+        assert_eq!(ui.mode, Mode::PathPicker);
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 0);
+
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 1);
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::ChooseProjectPath
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Right)),
+            Action::EnterPathDir
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Left)),
+            Action::PathPickerParent
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &ctrl('d')),
+            Action::DeleteDirectory
+        );
+
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('n')), Action::None);
         assert_eq!(ui.mode, Mode::Prompt);
-        let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter));
-        assert!(matches!(action, Action::BeginCreateProject(_)));
+        let prompt = ui.prompt.as_ref().unwrap();
+        assert_eq!(prompt.kind, PromptKind::NewDirectory);
+        assert_eq!(prompt.target, Some(PromptTarget::NewDirectory(cwd.clone())));
+        for ch in "newdir".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::CreateDirectory {
+                parent: cwd,
+                name: "newdir".into(),
+            }
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn page_keys_move_the_project_switcher() {
+        let (dir, session, mut ui) = session();
+        handle_key(&mut ui, &session, &ctrl('v'));
+        handle_key(&mut ui, &session, &ctrl('t'));
+        assert_eq!(ui.switcher.selected, 1);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp));
+        assert_eq!(ui.switcher.selected, 0);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.switcher.selected, 1);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.switcher.selected, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn plain_j_and_k_do_not_navigate_lists() {
+        let (dir, session, mut ui) = session();
+        handle_key(&mut ui, &session, &ctrl('v'));
+        handle_key(&mut ui, &session, &ctrl('t'));
+        ui.switcher.selected = 0;
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j'))),
+            Action::None
+        );
+        assert_eq!(ui.switcher.selected, 0);
+        ui.switcher.selected = 1;
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k'))),
+            Action::None
+        );
+        assert_eq!(ui.switcher.selected, 1);
+
+        ui.pop_screen();
+        ui.open_memory();
+        for index in 0..2 {
+            ui.memory
+                .docs
+                .push(doc(&format!("note-{index}"), &format!("Note {index}")));
+        }
+        ui.memory.selected = 0;
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j')));
+        assert_eq!(ui.memory.selected, 0);
+        ui.memory.selected = 1;
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k')));
+        assert_eq!(ui.memory.selected, 1);
+
+        ui.pop_screen();
+        ui.open_help();
+        ui.help_scroll = 0;
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j')));
+        assert_eq!(ui.help_scroll, 0);
+        ui.help_scroll = 1;
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k')));
+        assert_eq!(ui.help_scroll, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn page_keys_move_the_memory_list_and_ctrl_scrolls_the_preview() {
+        let (dir, session, mut ui) = session();
+        ui.open_memory();
+        for index in 0..12 {
+            ui.memory
+                .docs
+                .push(doc(&format!("note-{index}"), &format!("Note {index}")));
+        }
+        ui.memory.selected = 0;
+        assert!(matches!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown)),
+            Action::ReadMemory(_)
+        ));
+        assert_eq!(ui.memory.selected, PAGE_STEP);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.memory.selected, 11);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp));
+        assert_eq!(ui.memory.selected, 1);
+
+        ui.memory.scroll = 20;
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('u')), Action::None);
+        assert_eq!(ui.memory.scroll, 10);
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('d')), Action::None);
+        assert_eq!(ui.memory.scroll, 20);
+        drop(dir);
+    }
+
+    #[test]
+    fn page_keys_move_the_path_picker() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        let directories = (0..12)
+            .map(|index| cwd.join(format!("dir-{index:02}")))
+            .collect();
+        ui.open_path_picker(crate::ui::PathPicker::new(cwd, directories));
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, PAGE_STEP);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 12);
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp));
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 2);
+        drop(dir);
+    }
+
+    #[test]
+    fn typing_a_path_in_the_path_picker_selects_it() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        ui.open_path_picker(crate::ui::PathPicker::new(cwd, Vec::new()));
+        for ch in "child".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        assert_eq!(ui.path_picker.as_ref().unwrap().query, "child");
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Backspace));
+        assert_eq!(ui.path_picker.as_ref().unwrap().query, "chil");
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('d')));
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::ChooseProjectPath
+        );
+
+        // Esc clears the typed path before it closes the picker.
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::PathPicker);
+        assert!(ui.path_picker.as_ref().unwrap().query.is_empty());
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
+        assert_eq!(ui.mode, Mode::Normal);
+        drop(dir);
+    }
+
+    #[test]
+    fn typing_live_filters_the_path_picker() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        let directories = ["alpha", "beta", "child-notes", "delta"]
+            .iter()
+            .map(|name| cwd.join(name))
+            .collect();
+        ui.open_path_picker(crate::ui::PathPicker::new(cwd, directories));
+
+        for ch in "chi".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        let picker = ui.path_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "chi");
+        assert_eq!(picker.entries.len(), 2);
+        assert!(matches!(
+            &picker.entries[0],
+            crate::ui::PathEntry::New { name } if name == "chi"
+        ));
+        assert!(matches!(
+            &picker.entries[1],
+            crate::ui::PathEntry::Directory { name, .. } if name == "child-notes"
+        ));
+
+        // Arrow navigation operates on the filtered rows without clearing it.
+        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Down));
+        assert_eq!(ui.path_picker.as_ref().unwrap().query, "chi");
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 1);
+
+        // Right keeps the filter long enough for the server to resolve the
+        // highlighted row, then the server clears it after entering the dir.
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Right)),
+            Action::EnterPathDir
+        );
+        assert_eq!(ui.path_picker.as_ref().unwrap().query, "chi");
+        assert_eq!(ui.path_picker.as_ref().unwrap().selected, 1);
+
+        // The prefix remains available on this full-screen text screen.
+        handle_key(&mut ui, &session, &ctrl('v'));
+        assert!(ui.prefix);
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('g')), Action::None);
+        assert!(!ui.prefix);
+        assert_eq!(ui.mode, Mode::PathPicker);
+
+        handle_key(&mut ui, &session, &ctrl('u'));
+        let picker = ui.path_picker.as_ref().unwrap();
+        assert!(picker.query.is_empty());
+        assert_eq!(picker.entries.len(), 5);
+        drop(dir);
+    }
+
+    #[test]
+    fn filtered_name_prefills_the_new_directory_prompt() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        ui.open_path_picker(crate::ui::PathPicker::new(
+            cwd.clone(),
+            vec![cwd.join("alpha")],
+        ));
+        for ch in "newproj".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('n')), Action::None);
+        assert_eq!(ui.mode, Mode::Prompt);
+        let prompt = ui.prompt.as_ref().unwrap();
+        assert_eq!(prompt.kind, PromptKind::NewDirectory);
+        assert_eq!(prompt.text(), "newproj");
+        assert_eq!(prompt.target, Some(PromptTarget::NewDirectory(cwd)));
+        drop(dir);
+    }
+
+    #[test]
+    fn new_project_name_prompt_returns_create_project() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        let mut prompt = Prompt::new(PromptKind::NewProjectName, "project name: ", "custom");
+        prompt.target = Some(PromptTarget::NewProjectDir(cwd.clone()));
+        ui.open_prompt(prompt);
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
+            Action::CreateProject {
+                cwd,
+                name: "custom".into(),
+            }
+        );
         drop(dir);
     }
 }

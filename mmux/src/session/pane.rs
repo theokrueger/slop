@@ -189,8 +189,7 @@ struct Process {
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        self.signal(Signal::SIGKILL);
+        self.kill();
     }
 }
 

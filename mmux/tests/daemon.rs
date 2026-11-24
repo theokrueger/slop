@@ -206,21 +206,76 @@ impl TestClient {
         }
         self.screen.text().contains(needle)
     }
+
+    async fn wait_for_text_count(&mut self, needle: &str, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.screen.text().matches(needle).count() >= count {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if self
+                .read_draw(remaining.min(Duration::from_millis(500)))
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.screen.text().matches(needle).count() >= count
+    }
 }
 
-async fn create_project(client: &mut TestClient, dir: &Path) {
+async fn open_projects(client: &mut TestClient) {
     client.ctrl('v').await;
     client.ctrl('t').await;
     assert!(
         client
-            .wait_for_text("projects", Duration::from_secs(5))
+            .wait_for_text("[projects]", Duration::from_secs(5))
             .await,
         "{}",
         client.screen.text()
     );
+}
+
+async fn open_new_project_picker(client: &mut TestClient) {
+    open_projects(client).await;
     client.key(KeyCodeMsg::Char('n')).await;
-    client.ctrl('u').await;
+    assert!(
+        client
+            .wait_for_text("new project:", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    assert!(
+        client.screen.text().contains("[project path]"),
+        "status bar missing the path picker label: {}",
+        client.screen.text()
+    );
+}
+
+async fn choose_project_directory(client: &mut TestClient, dir: &Path) {
+    // Typing the path selects it directly; no list navigation needed.
     client.chars(&dir.to_string_lossy()).await;
+    client.key(KeyCodeMsg::Enter).await;
+    assert!(
+        client
+            .wait_for_text("project name", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    assert!(
+        client.screen.text().contains("[project name]"),
+        "status bar missing the naming prompt label: {}",
+        client.screen.text()
+    );
+}
+
+async fn open_project_selector(client: &mut TestClient, dir: &Path) {
+    choose_project_directory(client, dir).await;
+    // Accept the prefilled directory name; the selector is pane content.
     client.key(KeyCodeMsg::Enter).await;
     assert!(
         client
@@ -229,8 +284,33 @@ async fn create_project(client: &mut TestClient, dir: &Path) {
         "{}",
         client.screen.text()
     );
+    assert!(
+        client.screen.text().contains("[pane 0]"),
+        "status bar missing the selector pane label: {}",
+        client.screen.text()
+    );
+}
+
+async fn create_project(client: &mut TestClient, dir: &Path) {
+    open_new_project_picker(client).await;
+    open_project_selector(client, dir).await;
     // Select the first integration (the configured shell).
     client.key(KeyCodeMsg::Enter).await;
+}
+
+async fn assert_resize_redraws(client: &mut TestClient, rows: u16, cols: u16, what: &str) {
+    client.resize(rows, cols).await;
+    assert!(
+        client.read_draw(Duration::from_secs(5)).await.is_some(),
+        "no redraw after resizing the {what}"
+    );
+    assert!(
+        client
+            .wait_for_text("[projects]", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
 }
 
 async fn wait_for_start(client: &mut TestClient) {
@@ -282,18 +362,7 @@ async fn end_to_end_session_lifecycle() {
     );
 
     // Resizing while a full-screen panel is open must still force a redraw.
-    client.resize(24, 80).await;
-    assert!(
-        client.read_draw(Duration::from_secs(5)).await.is_some(),
-        "no redraw after resizing the project selector"
-    );
-    assert!(
-        client
-            .wait_for_text("[projects]", Duration::from_secs(5))
-            .await,
-        "{}",
-        client.screen.text()
-    );
+    assert_resize_redraws(&mut client, 24, 80, "project selector").await;
 
     // C-v C-h works from the project screen, and closing help returns here.
     client.ctrl('v').await;
@@ -303,6 +372,11 @@ async fn end_to_end_session_lifecycle() {
             .wait_for_text("project switcher", Duration::from_secs(5))
             .await,
         "{}",
+        client.screen.text()
+    );
+    assert!(
+        client.screen.text().contains("[help]"),
+        "status bar missing the help label: {}",
         client.screen.text()
     );
     client.key(KeyCodeMsg::Esc).await;
@@ -330,18 +404,7 @@ async fn end_to_end_session_lifecycle() {
     );
 
     // Resizing while a full-screen panel is open must still force a redraw.
-    client.resize(24, 80).await;
-    assert!(
-        client.read_draw(Duration::from_secs(5)).await.is_some(),
-        "no redraw after resizing the project selector"
-    );
-    assert!(
-        client
-            .wait_for_text("[projects]", Duration::from_secs(5))
-            .await,
-        "{}",
-        client.screen.text()
-    );
+    assert_resize_redraws(&mut client, 24, 80, "project selector").await;
 
     create_project(&mut client, &project_dir).await;
     mark_started(&mut client).await;
@@ -371,6 +434,10 @@ async fn end_to_end_session_lifecycle() {
     assert!(
         last.contains("project"),
         "status bar missing project: {last:?}"
+    );
+    assert!(
+        last.contains("[pane 0]"),
+        "status bar missing the pane label: {last:?}"
     );
 
     // Type into the pane's shell.
@@ -440,6 +507,14 @@ async fn end_to_end_session_lifecycle() {
         "{}",
         again.screen.text()
     );
+    assert!(
+        again.screen.text().contains("[projects]"),
+        "status bar missing the project switcher label: {}",
+        again.screen.text()
+    );
+    // Page keys stay on the one-project list, so Enter still opens it.
+    again.key(KeyCodeMsg::PageDown).await;
+    again.key(KeyCodeMsg::PageUp).await;
     again.key(KeyCodeMsg::Enter).await;
     assert!(
         again
@@ -470,5 +545,140 @@ async fn end_to_end_session_lifecycle() {
     );
     restored.key(KeyCodeMsg::Enter).await;
     mark_started(&mut restored).await;
+    daemon.terminate();
+}
+
+#[tokio::test]
+async fn path_picker_creates_and_deletes_empty_directories() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+
+    open_new_project_picker(&mut client).await;
+
+    // C-n creates a child directory and highlights it.
+    client.ctrl('n').await;
+    assert!(
+        client
+            .wait_for_text("new directory", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.chars("scratch").await;
+    client.key(KeyCodeMsg::Enter).await;
+    assert!(
+        client
+            .wait_for_text("scratch/", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    assert!(root.path().join("scratch").is_dir());
+
+    // C-d removes it because it is empty.
+    client.ctrl('d').await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && root.path().join("scratch").exists() {
+        client.read_draw(Duration::from_millis(200)).await;
+    }
+    assert!(!root.path().join("scratch").exists());
+
+    // Typing a new name offers it as the top row; Enter creates it.
+    client.chars("quickdir").await;
+    assert!(
+        client
+            .wait_for_text("quickdir", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.key(KeyCodeMsg::Enter).await;
+    assert!(
+        client
+            .wait_for_text("project name", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    assert!(root.path().join("quickdir").is_dir());
+    daemon.terminate();
+}
+
+#[tokio::test]
+async fn path_picker_right_enters_a_filtered_directory() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    std::fs::create_dir_all(root.path().join("child").join("grandchild")).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+
+    client.ctrl('v').await;
+    client.ctrl('t').await;
+    assert!(
+        client
+            .wait_for_text("projects", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.key(KeyCodeMsg::Char('n')).await;
+    assert!(
+        client
+            .wait_for_text("new project:", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.chars("chi").await;
+    client.key(KeyCodeMsg::Down).await;
+    client.key(KeyCodeMsg::Right).await;
+    assert!(
+        client
+            .wait_for_text("grandchild/", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    daemon.terminate();
+}
+
+#[tokio::test]
+async fn selector_panes_stay_inside_their_own_pane() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+
+    // Create a project but do not commit to an integration yet.
+    open_new_project_picker(&mut client).await;
+    open_project_selector(&mut client, &project_dir).await;
+    assert!(
+        client.screen.text().contains("Enter open"),
+        "{}",
+        client.screen.text()
+    );
+
+    // Splitting adds another selector pane; each keeps its own footer.
+    client.ctrl('v').await;
+    client.key(KeyCodeMsg::Char('2')).await;
+    assert!(
+        client
+            .wait_for_text_count("Enter open", 2, Duration::from_secs(5))
+            .await,
+        "selector did not stay inside the split pane: {}",
+        client.screen.text()
+    );
+    assert!(
+        client.screen.text().contains("[pane 1]"),
+        "status bar missing the focused pane label: {}",
+        client.screen.text()
+    );
     daemon.terminate();
 }

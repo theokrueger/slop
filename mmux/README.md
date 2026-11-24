@@ -12,8 +12,8 @@ it, and several terminals can attach to the same session at once.
   project memory.
 - A simple, minimal TUI rendered with ratatui. The daemon owns the screen and
   sends per-client terminal updates over a Unix socket, the way tmux does.
-- Emacs-style `C-v` prefix for multiplexer commands; every other key goes to the
-  focused terminal.
+- Emacs-style `C-v` prefix for multiplexer commands; in a terminal pane,
+  every other key goes to the terminal.
 - Project memory is a plaintext vault exposed to agents through a stdio MCP
   server (`mmux mcp`).
 - Optional pi integration check that warns when pi cannot see the memory MCP
@@ -50,7 +50,9 @@ loginctl enable-linger "$USER"   # keep it running across logout
 
 The service and the CLI share one socket:
 `$XDG_RUNTIME_DIR/mmux.sock` (or a per-user file under the temp directory).
-Use `--socket` / `MMUX_SOCKET` when you need a different one.
+Use `--socket` / `MMUX_SOCKET` when you need a different one. Both read the
+default config file `~/.config/mmux.toml`; `--config` / `MMUX_CONFIG` points
+them at another one.
 
 ### CLI
 
@@ -79,9 +81,13 @@ literal `C-v` to the terminal.
 | `C-v C-g` | cancel the prefix |
 | `C-v C-v` | send `C-v` to the focused pane |
 | `C-v 0` | close the focused pane |
-| `C-v 2` | open an integration below the focused pane |
-| `C-v 3` | open an integration to the right of the focused pane |
+| `C-v 2` | add an integration selector below the focused pane |
+| `C-v 3` | add an integration selector to the right of the focused pane |
 | `C-v Up/Down/Left/Right` | move focus between panes (Ctrl optional) |
+
+After the prefix, the pane digits and arrows work with or without Ctrl: `C-v 0`
+and `C-v C-0` are equivalent, as are `C-v Up` and `C-v C-Up`. `h`, `m`, and
+`t` likewise accept plain or Ctrl forms; `C-d`, `C-g`, and `C-v` are Ctrl-only.
 
 ### Mouse
 
@@ -95,17 +101,23 @@ application has enabled SGR mouse reporting (for example pi). A left-button
 drag stays in the pane where it started and is clamped to that pane, so text
 selection cannot span panes.
 
-All other keys, including arrows and function keys, are forwarded to the focused
-pane.
+In a normal terminal pane, every key that is not a mmux binding, including
+arrows and function keys, is forwarded to the focused pane. A selector pane is
+different: while it has focus it consumes the keys itself, where `Up`/`Down`
+move its list, `PgUp`/`PgDn` page through it, and `Enter` opens the highlighted
+integration; other keys are ignored rather than forwarded. `C-v` remains the
+prefix in both cases.
 
-Creating a project or splitting a pane opens the integration picker. The
-`bash` integration opens the configured shell (default `bash`); existing panes
-keep the shell they were opened with. `pi` opens pi with a session id owned by
-that pane and reused after daemon restarts; `emacs` opens `emacs -nw`.
+Creating a project or splitting a pane adds a pane that hosts the integration
+selector. The selector fills that pane instead of the whole screen, so a layout
+of empty selector panes can be built and rearranged before committing to an
+integration for any single pane. Selecting an integration chainloads it into
+the pane in place: `bash` opens the configured shell (default `bash`); existing
+panes keep the shell they were opened with. `pi` opens pi with a session id
+owned by that pane and reused after daemon restarts; `emacs` opens `emacs -nw`.
 
 Each client has its own screen stack. Opening help, memory, the project
-switcher, the integration picker, or a prompt pushes a screen; `C-g` pops back
-to the previous one.
+switcher, or a prompt pushes a screen; `C-g` pops back to the previous one.
 Selecting a project from the switcher always starts a fresh stack with that
 project's pane screen.
 
@@ -114,30 +126,44 @@ edge. The focused pane's border is the accent color `#aa759f`; inactive
 pane borders are
 `#657b83`.
 
-The project switcher, memory panel, help dialog, integration picker, and
-new-project prompt fill the screen above the persistent status bar; they are
-not floating modals.
+The project switcher, memory panel, help dialog, and new-project path picker
+fill the screen above the persistent status bar; they are not floating modals.
+The integration selector is pane content, so it participates in the layout.
 
 ### Project switcher
 
-Arrow keys select and `Enter` switches. `C-r` renames the selected project,
+Arrow keys select and `Enter` switches. `PgUp`/`PgDn` page through the list.
+`C-r` renames the selected project,
 `C-s` edits a live filter (`Enter` applies it, `C-g` clears it), `C-n` creates a
 project, `C-k` archives the selected project after a `y/n` confirmation, and
-`C-b` toggles the archived listing. In the archive, `Enter` restores the
-selected project after `y/n` and `C-k` deletes it permanently after `y/n`.
+`C-b` toggles the archived listing. Creating a project opens an interactive
+path picker. Typing live-filters the remaining directories with fuzzy,
+token-based matching (`chi` matches `child-notes`, and space-separated tokens
+must all match). When filtering by a plain name, the first row shows the typed
+name as a new directory; `Enter` creates it and proceeds to the project-name
+prompt. `C-n` opens the new-directory prompt prefilled with that name.
+`Up`/`Down` and `PgUp`/`PgDn` move through the rows. `Enter` selects the typed
+path when it resolves to an existing directory (relative, absolute, or
+`~`-prefixed), otherwise it selects the highlighted row. `Right` browses into
+the highlighted directory and `Left` moves to its parent. `Backspace` edits the
+filter, or moves to the parent when the filter is empty, and `C-u` clears it.
+`C-d` deletes the highlighted directory when it is empty, and `C-g` clears the
+filter or closes the picker. After choosing a directory, mmux asks for a project
+name prefilled with the directory's basename. In the archive, `Enter` restores
+the selected project after `y/n` and `C-k` deletes it permanently after `y/n`.
 `C-g` closes the switcher.
 
 
 ### Memory panel
 
 The panel lists documents for the active project's working directory and shows
-the selected document. Arrow keys select, `Enter` edits the selected document
-in the configured integration (default `emacs`), `C-r` renames the selected
-document, `C-s` edits a live filter, `C-n` creates a note, `C-k` archives the
-selected document after `y/n`, and `C-b` toggles the archived listing. In the
-archive, `Enter` restores the selected document after `y/n` and `C-k` deletes it
-permanently after `y/n`. `PgUp`/`PgDn` scroll the preview and `C-g` closes the
-panel.
+the selected document. Arrow keys select, `PgUp`/`PgDn` page the list, and
+`C-u`/`C-d` scroll the preview. `Enter` edits the selected document in the
+configured integration (default `emacs`), `C-r` renames the selected document,
+`C-s` edits a live filter, `C-n` creates a note, `C-k` archives the selected
+document after `y/n`, and `C-b` toggles the archived listing. In the archive,
+`Enter` restores the selected document after `y/n` and `C-k` deletes it
+permanently after `y/n`. `C-g` closes the panel.
 
 ## Project memory
 
@@ -188,9 +214,10 @@ the same check and copy-paste advice.
 
 ## Configuration
 
-`~/.config/mmux.toml` (or `--config PATH` / `MMUX_CONFIG`) is optional. See
-[`mmux.toml`](mmux.toml) for every setting and its default.
-The important parts:
+`~/.config/mmux.toml` is optional. It is the default for the service and for a
+manually started daemon; `--config PATH` or `MMUX_CONFIG` overrides it. See
+[`mmux.toml`](mmux.toml) for every setting and its default. The important
+parts:
 
 ```toml
 [terminal]
@@ -203,6 +230,7 @@ root = "~"                # base for relative paths; fallback when no project is
 
 [memory]
 enabled = true
+max_doc_bytes = 65536      # maximum size of one document
 history_versions = 20      # revisions kept per document (0 disables)
 agent_writes = true       # allow MCP writes; reads are always allowed
 editor = "emacs"          # integration used to edit a memory document
@@ -240,12 +268,18 @@ outside tmux avoids the conversion entirely.
 The persistent bottom bar is:
 
 ```text
-mmux  <project>  <N> memories        <status>  [<mode>]
+mmux  <project>  [<active>]  1 memory        <status>
+mmux  <project>  [<active>]  4 memories      <status>
 ```
 
-The project name is shown as the highlighted accent badge, `<N>` is the number
-of live memory documents for that project, and the transient status message and
-mode label are right-aligned.
+The project name is shown as the highlighted accent badge. `<active>` names what
+has focus: `pane <n>` for a terminal pane, `project path` for the new-project
+path picker, `project name` for the naming prompt, `projects`, `memories`,
+`help`, and prompt screens such as `new directory` or `rename memory`. It is
+`prefix` while the `C-v` prefix is pending, and `no project` or `no pane` when
+nothing is focused. `<N>` is the number of live memory documents for the active
+project, written as `1 memory` or `4 memories`. The transient status message is
+right-aligned.
 
 ## How sessions behave
 

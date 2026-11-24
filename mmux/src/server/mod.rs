@@ -1,5 +1,6 @@
 //! The daemon-side event loop: accept clients, apply input, and stream
-//! per-client terminal redraws. UI state is shared, like a tmux session.
+//! per-client terminal redraws. Each client has its own screen while the
+//! session below it (projects and panes) is shared.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,10 +19,13 @@ use crate::protocol::{
     write_message,
 };
 use crate::session::layout::Direction;
-use crate::session::{PaneId, ProjectId, Session, SessionEvent};
+use crate::session::{PaneId, ProjectId, Session, SessionEvent, default_project_name};
 mod tty;
 
-use crate::ui::{self, Action, ArchivedProjectItem, Mode, PaneRequest, UiState, input::handle_key};
+use crate::ui::{
+    self, Action, ArchivedProjectItem, Mode, PathPicker, Prompt, PromptKind, PromptTarget, UiState,
+    input::handle_key,
+};
 use tty::Tty;
 
 type ClientId = u64;
@@ -242,7 +246,7 @@ impl Server {
                         }
                         self.dirty = true;
                     }
-                    Mode::Projects | Mode::Memory | Mode::Help | Mode::Integrations => {}
+                    Mode::Projects | Mode::PathPicker | Mode::Memory | Mode::Help => {}
                 }
             }
             ControlEvent::Resize { id, rows, cols } => {
@@ -392,35 +396,33 @@ impl Server {
                 }
             }
             Action::CloseClient => self.close_client(client, "detached"),
-            Action::OpenPane {
-                request,
-                integration,
-            } => match request {
-                PaneRequest::NewProject { cwd } => {
-                    match self.session.create_project(cwd, None, integration) {
-                        Ok(project) => {
-                            self.refresh_memory_count();
-                            self.session.save();
-                            self.resize();
-                            if let Some(client) = self.clients.get_mut(&client) {
-                                client.ui.reset_to_project();
-                            }
-                            self.set_status(client, format!("created project {}", project.name));
-                            self.dirty = true;
-                        }
-                        Err(err) => self.set_error(client, err.to_string()),
-                    }
+            Action::SplitPane(direction) => {
+                if self
+                    .session
+                    .split_focused(direction, PaneIntegration::Select)
+                    .is_some()
+                {
+                    self.session.save();
+                    self.resize();
+                    self.dirty = true;
+                } else {
+                    self.set_error(client, "could not split the focused pane");
                 }
-                PaneRequest::Split(direction) => {
-                    if self.session.split_focused(direction, integration).is_some() {
-                        self.session.save();
-                        self.resize();
-                        self.dirty = true;
-                    } else {
-                        self.set_error(client, "could not split the focused pane");
-                    }
+            }
+            Action::MoveSelector { pane, delta } => {
+                if self.session.move_selector(pane, delta) {
+                    self.dirty = true;
                 }
-            },
+            }
+            Action::CommitSelector { pane, integration } => {
+                if self.session.choose_integration(pane, integration) {
+                    self.session.save();
+                    self.resize();
+                    self.dirty = true;
+                } else {
+                    self.set_error(client, "could not open the selected integration");
+                }
+            }
             Action::ClosePane => {
                 if self.session.close_focused_pane() {
                     self.session.save();
@@ -442,7 +444,15 @@ impl Server {
                     self.dirty = true;
                 }
             }
-            Action::BeginCreateProject(value) => self.begin_create_project(client, &value),
+            Action::CreateProject { cwd, name } => self.create_project(client, cwd, &name),
+            Action::OpenProjectPicker(path) => self.open_project_picker(client, path),
+            Action::ChooseProjectPath => self.choose_project_path(client),
+            Action::EnterPathDir => self.enter_path_dir(client),
+            Action::PathPickerParent => self.path_picker_parent(client),
+            Action::CreateDirectory { parent, name } => {
+                self.create_directory(client, parent, &name)
+            }
+            Action::DeleteDirectory => self.delete_directory(client),
             Action::ArchiveProject(id) => self.archive_project(client, id),
             Action::RestoreProject(id) => self.restore_project(client, id),
             Action::DeleteProject(id) => self.delete_project(client, id),
@@ -466,17 +476,217 @@ impl Server {
         }
     }
 
-    fn begin_create_project(&mut self, client: ClientId, value: &str) {
-        let resolved = self.resolve_project_path(value);
-        self.pop_prompt(client);
-        match resolved {
-            Ok(cwd) => {
+    fn path_picker(&self, client: ClientId) -> Option<&PathPicker> {
+        self.clients
+            .get(&client)
+            .and_then(|client| client.ui.path_picker.as_ref())
+    }
+
+    fn open_project_picker(&mut self, client: ClientId, start: PathBuf) {
+        let cwd = match canonical_directory(&start) {
+            Ok(path) => path,
+            Err(err) => {
+                self.set_error(client, err);
+                return;
+            }
+        };
+        match list_directories(&cwd) {
+            Ok(directories) => {
                 if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.open_pane_picker(PaneRequest::NewProject { cwd });
+                    client
+                        .ui
+                        .open_path_picker(PathPicker::new(cwd, directories));
                 }
                 self.dirty = true;
             }
+            Err(err) => self.set_error(client, format!("could not read {}: {err}", cwd.display())),
+        }
+    }
+
+    fn choose_project_path(&mut self, client: ClientId) {
+        let Some((cwd, typed, selected, path_like, new_name)) =
+            self.path_picker(client).map(|picker| {
+                (
+                    picker.cwd.clone(),
+                    picker.query.trim().to_owned(),
+                    picker.selected_path(),
+                    picker.typed_is_path_like(),
+                    picker.new_directory_name().map(str::to_owned),
+                )
+            })
+        else {
+            self.set_error(client, "no directory selected");
+            return;
+        };
+        if let Some(name) = new_name {
+            match create_child_directory(&cwd, &name) {
+                Ok(path) => {
+                    self.set_status(client, format!("created directory {}", path.display()));
+                    self.open_project_name_prompt(client, path);
+                }
+                Err(err) => self.set_error(client, err),
+            }
+            return;
+        }
+        let mut candidates = Vec::new();
+        if !typed.is_empty() {
+            let mut path = crate::fsutil::expand_tilde(Path::new(&typed));
+            if !path.is_absolute() {
+                path = cwd.join(path);
+            }
+            candidates.push(path);
+        }
+        if !path_like && let Some(path) = selected {
+            candidates.push(path);
+        }
+        let mut chosen = None;
+        let mut error = None;
+        for candidate in candidates {
+            match canonical_directory(&candidate) {
+                Ok(path) => {
+                    chosen = Some(path);
+                    break;
+                }
+                Err(err) => error = Some(err),
+            }
+        }
+        let Some(cwd) = chosen else {
+            self.set_error(
+                client,
+                error.unwrap_or_else(|| "no directory selected".to_owned()),
+            );
+            return;
+        };
+        self.open_project_name_prompt(client, cwd);
+    }
+
+    fn open_project_name_prompt(&mut self, client: ClientId, cwd: PathBuf) {
+        if let Some(client) = self.clients.get_mut(&client) {
+            client.ui.pop_screen();
+            let mut prompt = Prompt::new(
+                PromptKind::NewProjectName,
+                "project name: ",
+                default_project_name(&cwd),
+            );
+            prompt.target = Some(PromptTarget::NewProjectDir(cwd));
+            client.ui.open_prompt(prompt);
+        }
+        self.dirty = true;
+    }
+
+    fn enter_path_dir(&mut self, client: ClientId) {
+        let Some(path) = self
+            .path_picker(client)
+            .and_then(|picker| picker.selected_directory())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        if let Some(picker) = self
+            .clients
+            .get_mut(&client)
+            .and_then(|client| client.ui.path_picker.as_mut())
+        {
+            picker.clear_query();
+        }
+        self.load_path_picker(client, path, None);
+        if let Some(picker) = self
+            .clients
+            .get_mut(&client)
+            .and_then(|client| client.ui.path_picker.as_mut())
+        {
+            picker.selected = 0;
+        }
+    }
+
+    fn path_picker_parent(&mut self, client: ClientId) {
+        let Some(cwd) = self.path_picker(client).map(|picker| picker.cwd.clone()) else {
+            return;
+        };
+        let Some(parent) = cwd.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        self.load_path_picker(client, parent, Some(&cwd));
+    }
+
+    fn load_path_picker(&mut self, client: ClientId, cwd: PathBuf, select: Option<&Path>) {
+        match list_directories(&cwd) {
+            Ok(directories) => {
+                if let Some(picker) = self
+                    .clients
+                    .get_mut(&client)
+                    .and_then(|client| client.ui.path_picker.as_mut())
+                {
+                    picker.cwd = cwd;
+                    picker.set_directories(directories);
+                    if let Some(path) = select {
+                        picker.select_path(path);
+                    }
+                }
+                self.dirty = true;
+            }
+            Err(err) => self.set_error(client, format!("could not read {}: {err}", cwd.display())),
+        }
+    }
+
+    fn create_directory(&mut self, client: ClientId, parent: PathBuf, name: &str) {
+        self.pop_prompt(client);
+        let path = match create_child_directory(&parent, name.trim()) {
+            Ok(path) => path,
+            Err(err) => {
+                self.set_error(client, err);
+                return;
+            }
+        };
+        if let Some(picker) = self
+            .clients
+            .get_mut(&client)
+            .and_then(|client| client.ui.path_picker.as_mut())
+        {
+            picker.clear_query();
+        }
+        self.load_path_picker(client, parent, Some(&path));
+        self.set_status(client, format!("created directory {}", path.display()));
+    }
+
+    fn delete_directory(&mut self, client: ClientId) {
+        let Some(path) = self
+            .path_picker(client)
+            .and_then(|picker| picker.selected_directory())
+            .map(Path::to_path_buf)
+        else {
+            self.set_error(client, "highlight a child directory to delete");
+            return;
+        };
+        let cwd = self.path_picker(client).map(|picker| picker.cwd.clone());
+        match remove_empty_directory(&path) {
+            Ok(()) => {
+                if let Some(cwd) = cwd {
+                    self.load_path_picker(client, cwd, None);
+                }
+                self.set_status(client, format!("deleted directory {}", path.display()));
+            }
             Err(err) => self.set_error(client, err),
+        }
+    }
+
+    fn create_project(&mut self, client: ClientId, cwd: PathBuf, name: &str) {
+        self.pop_prompt(client);
+        match self
+            .session
+            .create_project(cwd, Some(name.to_owned()), PaneIntegration::Select)
+        {
+            Ok(project) => {
+                self.refresh_memory_count();
+                self.session.save();
+                self.resize();
+                if let Some(client) = self.clients.get_mut(&client) {
+                    client.ui.reset_to_project();
+                }
+                self.set_status(client, format!("created project {}", project.name));
+                self.dirty = true;
+            }
+            Err(err) => self.set_error(client, err.to_string()),
         }
     }
 
@@ -523,19 +733,6 @@ impl Server {
             }
             Err(err) => self.set_memory_error(client, err.to_string()),
         }
-    }
-
-    fn resolve_project_path(&self, value: &str) -> Result<PathBuf, String> {
-        let mut path = crate::fsutil::expand_tilde(Path::new(value));
-        if !path.is_absolute() {
-            path = self.workspace_root.join(path);
-        }
-        let path =
-            std::fs::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        if !path.is_dir() {
-            return Err(format!("{} is not a directory", path.display()));
-        }
-        Ok(path)
     }
 
     fn archive_project(&mut self, client: ClientId, id: ProjectId) {
@@ -1046,12 +1243,53 @@ fn pane_rect(rects: &[(PaneId, Rect)], pane: PaneId) -> Option<Rect> {
         .map(|(_, rect)| *rect)
 }
 
+/// Canonicalizes a path picker entry and confirms it is a directory. Errors
+/// carry the text shown in the picker.
+fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
+    match std::fs::canonicalize(path) {
+        Ok(path) if path.is_dir() => Ok(path),
+        Ok(path) => Err(format!("not a directory: {}", path.display())),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+fn list_directories(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            directories.push(path);
+        }
+    }
+    Ok(directories)
+}
+
+fn create_child_directory(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(format!("invalid directory name: {name:?}"));
+    }
+    let path = parent.join(name);
+    std::fs::create_dir(&path)
+        .map_err(|err| format!("could not create {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+fn remove_empty_directory(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+    if !metadata.is_dir() {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    std::fs::remove_dir(path).map_err(|err| format!("could not delete {}: {err}", path.display()))
+}
+
 fn count_memories(session: &Session, memory: &Memory) -> usize {
-    let Some(cwd) = session.active_project().map(|project| project.cwd.clone()) else {
+    let Some(project) = session.active_project() else {
         return 0;
     };
     memory
-        .workspace_view(&cwd)
+        .workspace_view(&project.cwd)
         .map(|workspace| memory.doc_count(&workspace))
         .unwrap_or(0)
 }
@@ -1211,5 +1449,40 @@ mod tests {
             Some(PaneId::new(2))
         );
         assert!(pane_at(&rects, 0, 5).is_none());
+    }
+
+    #[test]
+    fn path_picker_helpers_list_and_delete_only_empty_directories() {
+        let root = tempfile::TempDir::new().unwrap();
+        let parent = root.path();
+        std::fs::create_dir(parent.join("alpha")).unwrap();
+        std::fs::create_dir(parent.join("nested")).unwrap();
+        std::fs::write(parent.join("file"), b"x").unwrap();
+        std::fs::write(parent.join("nested").join("keep"), b"x").unwrap();
+
+        let names: Vec<String> = list_directories(parent)
+            .unwrap()
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"alpha".to_owned()));
+        assert!(names.contains(&"nested".to_owned()));
+        assert!(!names.contains(&"file".to_owned()));
+
+        let created = create_child_directory(parent, "beta").unwrap();
+        assert!(created.is_dir());
+        assert!(create_child_directory(parent, "beta").is_err());
+        assert!(create_child_directory(parent, "..").is_err());
+        assert!(create_child_directory(parent, "a/b").is_err());
+
+        assert!(remove_empty_directory(&parent.join("nested")).is_err());
+        std::fs::remove_file(parent.join("nested").join("keep")).unwrap();
+        assert!(remove_empty_directory(&parent.join("nested")).is_ok());
+        assert!(!parent.join("nested").exists());
     }
 }

@@ -106,7 +106,25 @@ pub struct Project {
     pub cwd: PathBuf,
     pub layout: Option<Layout>,
     pub panes: HashMap<PaneId, Arc<Pane>>,
+    /// Panes that are still showing the integration selector. They occupy a
+    /// leaf in the layout and have no PTY until an integration is chosen.
+    pub selectors: HashMap<PaneId, Selector>,
     pub focus: Option<PaneId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Selector {
+    pub selected: usize,
+    config: PaneConfig,
+}
+
+impl Selector {
+    fn new(config: PaneConfig) -> Self {
+        Self {
+            selected: 0,
+            config,
+        }
+    }
 }
 
 impl Project {
@@ -115,7 +133,7 @@ impl Project {
             id: self.id,
             name: self.name.clone(),
             cwd: self.cwd.clone(),
-            pane_count: self.panes.len(),
+            pane_count: self.panes.len() + self.selectors.len(),
             active,
         }
     }
@@ -131,11 +149,22 @@ impl Project {
             .unwrap_or_default()
     }
 
+    pub fn selector(&self, pane: PaneId) -> Option<&Selector> {
+        self.selectors.get(&pane)
+    }
+
     fn pane_configs(&self) -> HashMap<PaneId, PaneConfig> {
-        self.panes
+        let mut configs: HashMap<PaneId, PaneConfig> = self
+            .panes
             .iter()
             .map(|(id, pane)| (*id, pane.config().clone()))
-            .collect()
+            .collect();
+        configs.extend(
+            self.selectors
+                .iter()
+                .map(|(id, selector)| (*id, selector.config.clone())),
+        );
+        configs
     }
 }
 
@@ -282,11 +311,16 @@ impl Session {
         }
 
         let mut panes = HashMap::new();
+        let mut selectors = HashMap::new();
         for pane_id in &leaves {
             let config = configs
                 .get(pane_id)
                 .cloned()
                 .ok_or_else(|| SessionError::Other(anyhow::anyhow!("missing pane config")))?;
+            if is_selector_config(&config) {
+                selectors.insert(*pane_id, Selector::new(config));
+                continue;
+            }
             let spec = self.pane_spec(project_id, &name, &cwd, *pane_id, &config);
             panes.insert(
                 *pane_id,
@@ -307,6 +341,7 @@ impl Session {
             cwd,
             layout: layout.filter(|_| !leaves.is_empty()),
             panes,
+            selectors,
             focus,
         });
         Ok(project_id)
@@ -434,7 +469,7 @@ impl Session {
                 project.name.clone(),
                 project.cwd.clone(),
                 project.focus,
-                project.panes.len(),
+                project.panes.len() + project.selectors.len(),
             )
         };
         if pane_count >= MAX_PANES_PER_PROJECT {
@@ -442,8 +477,11 @@ impl Session {
         }
         let pane_id = PaneId::new(self.next_pane);
         self.next_pane += 1;
-        let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
-        let pane = Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone());
+        let selector = is_selector_config(&config);
+        let pane = (!selector).then(|| {
+            let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
+            Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone())
+        });
 
         let (axis, new_first) = match direction {
             Direction::Up => (Axis::Horizontal, true),
@@ -455,7 +493,9 @@ impl Session {
         match (target, project.layout.as_mut()) {
             (Some(target), Some(layout)) => {
                 if !layout.split(target, axis, pane_id, new_first) {
-                    pane.kill();
+                    if let Some(pane) = pane {
+                        pane.kill();
+                    }
                     return None;
                 }
             }
@@ -464,7 +504,14 @@ impl Session {
                 project.layout = Some(Layout::leaf(pane_id));
             }
         }
-        project.panes.insert(pane_id, pane);
+        match pane {
+            Some(pane) => {
+                project.panes.insert(pane_id, pane);
+            }
+            None => {
+                project.selectors.insert(pane_id, Selector::new(config));
+            }
+        }
         project.focus = Some(pane_id);
         Some(pane_id)
     }
@@ -483,6 +530,8 @@ impl Session {
         let remaining = layout.remove(target);
         if let Some(pane) = project.panes.remove(&target) {
             pane.terminate();
+        } else {
+            project.selectors.remove(&target);
         }
         let leaves = remaining.as_ref().map(Layout::leaves).unwrap_or_default();
         let next_focus = leaves.first().copied();
@@ -510,12 +559,69 @@ impl Session {
         let Some(project) = self.active_project_mut() else {
             return false;
         };
-        if !project.panes.contains_key(&pane) {
+        if !project.panes.contains_key(&pane) && !project.selectors.contains_key(&pane) {
             return false;
         }
         let changed = project.focus != Some(pane);
         project.focus = Some(pane);
         changed
+    }
+
+    pub fn focused_selector(&self) -> Option<PaneId> {
+        let project = self.active_project()?;
+        project
+            .focus
+            .filter(|pane| project.selectors.contains_key(pane))
+    }
+
+    pub fn selector_selected(&self, pane: PaneId) -> Option<usize> {
+        self.active_project()?
+            .selector(pane)
+            .map(|selector| selector.selected)
+    }
+
+    /// Moves the selector highlight within the integration list, clamped.
+    pub fn move_selector(&mut self, pane: PaneId, delta: isize) -> bool {
+        let count = PaneIntegration::ALL.len() as isize;
+        let Some(selector) = self
+            .active_project_mut()
+            .and_then(|project| project.selectors.get_mut(&pane))
+        else {
+            return false;
+        };
+        let next = (selector.selected as isize + delta).clamp(0, count - 1) as usize;
+        if next == selector.selected {
+            return false;
+        }
+        selector.selected = next;
+        true
+    }
+
+    /// Replaces a selector pane with a real pane for `integration`.
+    pub fn choose_integration(&mut self, pane: PaneId, integration: PaneIntegration) -> bool {
+        if integration.is_selector() {
+            return false;
+        }
+        let Some(project) = self.active_project() else {
+            return false;
+        };
+        if !project.selectors.contains_key(&pane) {
+            return false;
+        }
+        let project_id = project.id;
+        let name = project.name.clone();
+        let cwd = project.cwd.clone();
+        let config = integration.create();
+        let spec = self.pane_spec(project_id, &name, &cwd, pane, &config);
+        let pane_handle = Pane::spawn(pane, spec, self.config.default_size, self.events.clone());
+        let Some(project) = self.active_project_mut() else {
+            pane_handle.kill();
+            return false;
+        };
+        project.selectors.remove(&pane);
+        project.panes.insert(pane, pane_handle);
+        project.focus = Some(pane);
+        true
     }
 
     /// Applies the pane area to every pane in the active project.
@@ -680,6 +786,10 @@ fn project_record(project: &Project) -> ProjectRecord {
         cwd: project.cwd.to_string_lossy().into_owned(),
         layout,
     }
+}
+
+fn is_selector_config(config: &PaneConfig) -> bool {
+    PaneIntegration::from_config(config).is_some_and(PaneIntegration::is_selector)
 }
 
 fn session_id_in(command: &[String]) -> Option<String> {
@@ -896,6 +1006,68 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, SessionError::Conflict(_)));
+    }
+
+    #[test]
+    fn selectors_hold_layout_until_an_integration_is_chosen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = session();
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("layout".into()),
+                PaneIntegration::Select,
+            )
+            .unwrap();
+        let first = session.active_project().unwrap().focus.unwrap();
+        assert_eq!(session.focused_selector(), Some(first));
+        assert!(session.active_pane().is_none());
+
+        let right = session
+            .split_focused(Direction::Right, PaneIntegration::Select)
+            .unwrap();
+        assert_eq!(session.focused_selector(), Some(right));
+        let project = session.active_project().unwrap();
+        assert_eq!(project.selectors.len(), 2);
+        assert!(project.panes.is_empty());
+
+        // Chainload a real integration into the first selector pane.
+        assert!(session.focus_pane(first));
+        assert!(session.choose_integration(first, PaneIntegration::Bash));
+        let project = session.active_project().unwrap();
+        assert_eq!(project.selectors.len(), 1);
+        assert_eq!(project.panes.len(), 1);
+        assert_eq!(project.focus, Some(first));
+        assert!(project.selectors.contains_key(&right));
+        assert!(session.active_pane().is_some());
+        session.shutdown();
+    }
+
+    #[test]
+    fn selectors_survive_a_restart_without_starting_a_program() {
+        let root = tempfile::TempDir::new().unwrap();
+        let state = root.path().join("state");
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let mut session = Session::new(config(Some(state.clone())), events);
+        session
+            .create_project(cwd.clone(), Some("layout".into()), PaneIntegration::Select)
+            .unwrap();
+        session
+            .split_focused(Direction::Down, PaneIntegration::Select)
+            .unwrap();
+        assert!(session.save());
+        session.shutdown();
+
+        let (events, _) = mpsc::unbounded_channel();
+        let mut restored = Session::new(config(Some(state)), events);
+        assert_eq!(restored.restore(), 1);
+        let project = restored.active_project().unwrap();
+        assert_eq!(project.selectors.len(), 2);
+        assert!(project.panes.is_empty());
+        assert!(restored.focused_selector().is_some());
+        restored.shutdown();
     }
 
     #[test]

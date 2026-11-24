@@ -11,27 +11,43 @@ pub const TEXT: &str = r#"C-v is the prefix for all mmux commands
 
 open pane
     Up/Down      select integration
+    PgUp/PgDn    page
     Enter        open
-    C-g          cancel
 
 projects
     Up/Down      select
+    PgUp/PgDn    page
     Enter        switch
     C-r          rename
-    C-s          filter
+    C-s          filter (type to filter)
     C-n          new project
     C-k          archive / delete archived
     C-b          archived list
-    C-g          close
+    C-g          cancel filter / close
+
+project path
+    type         filter list / enter a path
+    Up/Down      select directory
+    PgUp/PgDn    page
+    Enter        choose path / create filtered name
+    Right        enter directory
+    Left         parent directory
+    Backspace    edit filter / parent when empty
+    C-u          clear filter
+    C-n          create directory (prefilled from filter)
+    C-d          delete empty directory
+    C-g          cancel filter / close
 
 memories
     Up/Down      select
+    PgUp/PgDn    page list
+    C-u/C-d      scroll preview
     Enter        edit / restore archived
     C-r          rename
-    C-s          filter
+    C-s          filter (type to filter)
     C-n          new memory
     C-k          archive / delete archived
     C-b          archived list
-    C-g          close
+    C-g          cancel filter / close
 
 C-g to cancel mmux actions"#;

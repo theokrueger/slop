@@ -5,7 +5,7 @@ mod help;
 pub mod input;
 mod render;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::buffer::Buffer;
 
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::memory::DocSummary;
 use crate::memory::ops::ArchivedSummary;
-use crate::session::{ProjectId, ProjectSummary, layout::Direction};
+use crate::session::{ProjectId, ProjectSummary};
 
 pub use input::Action;
 pub use input::handle_key;
@@ -22,10 +22,10 @@ pub use input::handle_key;
 pub enum Mode {
     Normal,
     Projects,
+    PathPicker,
     Memory,
     Help,
     Prompt,
-    Integrations,
 }
 
 impl Mode {
@@ -33,21 +33,9 @@ impl Mode {
     pub fn is_fullscreen(self) -> bool {
         matches!(
             self,
-            Mode::Projects | Mode::Memory | Mode::Help | Mode::Prompt | Mode::Integrations
+            Mode::Projects | Mode::PathPicker | Mode::Memory | Mode::Help | Mode::Prompt
         )
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PaneRequest {
-    NewProject { cwd: PathBuf },
-    Split(Direction),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PanePicker {
-    pub selected: usize,
-    pub request: PaneRequest,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +53,176 @@ pub struct ArchivedProjectItem {
     pub id: Uuid,
     pub name: String,
     pub cwd: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEntry {
+    /// Use the picker's current directory as the project directory.
+    Current,
+    /// The typed search term, offered as a new directory to create.
+    New { name: String },
+    /// A child directory that can be selected, entered, or deleted.
+    Directory { name: String, path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+pub struct PathPicker {
+    pub cwd: PathBuf,
+    directories: Vec<PathBuf>,
+    pub entries: Vec<PathEntry>,
+    pub selected: usize,
+    /// Typed text, used both as a live filter and as a directly typed path.
+    pub query: String,
+}
+
+impl PathPicker {
+    pub fn new(cwd: PathBuf, directories: Vec<PathBuf>) -> Self {
+        let mut picker = Self {
+            cwd,
+            directories: Vec::new(),
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+        };
+        picker.set_directories(directories);
+        picker
+    }
+
+    /// Replaces the child directories and reapplies the live filter.
+    pub fn set_directories(&mut self, mut directories: Vec<PathBuf>) {
+        directories.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        self.directories = directories;
+        self.refilter();
+    }
+
+    pub fn clear_query(&mut self) {
+        if self.query.is_empty() {
+            return;
+        }
+        self.query.clear();
+        self.selected = 0;
+        self.refilter();
+    }
+
+    pub fn push_query(&mut self, ch: char) {
+        self.query.push(ch);
+        self.selected = 0;
+        self.refilter();
+    }
+
+    pub fn typed_is_path_like(&self) -> bool {
+        query_is_path_like(self.query.trim())
+    }
+
+    /// Returns false when the query was already empty.
+    pub fn pop_query(&mut self) -> bool {
+        if self.query.pop().is_none() {
+            return false;
+        }
+        self.selected = 0;
+        self.refilter();
+        true
+    }
+
+    fn refilter(&mut self) {
+        let query = self.query.trim();
+        // An empty or path-like query shows every child directory; only a plain
+        // name query narrows the rows.
+        let show_all = query.is_empty() || query_is_path_like(query);
+        let mut entries = Vec::new();
+        if query.is_empty() {
+            entries.push(PathEntry::Current);
+        } else if !show_all
+            && !self.directories.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(query))
+            })
+        {
+            entries.push(PathEntry::New {
+                name: query.to_owned(),
+            });
+        }
+        entries.extend(
+            self.directories
+                .iter()
+                .filter(|path| show_all || directory_matches(path, query))
+                .map(|path| directory_entry(path.as_path())),
+        );
+        self.entries = entries;
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        match self.entries.get(self.selected)? {
+            PathEntry::Current => Some(self.cwd.clone()),
+            PathEntry::New { .. } => None,
+            PathEntry::Directory { path, .. } => Some(path.clone()),
+        }
+    }
+
+    /// The highlighted child directory. Current and New are not deletable.
+    pub fn selected_directory(&self) -> Option<&Path> {
+        match self.entries.get(self.selected)? {
+            PathEntry::Current | PathEntry::New { .. } => None,
+            PathEntry::Directory { path, .. } => Some(path),
+        }
+    }
+
+    /// The filtered search term as a new-directory name, when offered.
+    pub fn new_directory_name(&self) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            PathEntry::New { name } => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn select_path(&mut self, path: &Path) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| {
+            matches!(entry, PathEntry::Directory { path: candidate, .. } if candidate == path)
+        }) else {
+            return false;
+        };
+        self.selected = index;
+        true
+    }
+}
+
+fn directory_entry(path: &Path) -> PathEntry {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    PathEntry::Directory {
+        name,
+        path: path.to_path_buf(),
+    }
+}
+
+fn query_is_path_like(query: &str) -> bool {
+    query.contains('/') || query.starts_with('~') || query == "." || query == ".."
+}
+
+fn directory_matches(path: &Path, query: &str) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    query
+        .split_whitespace()
+        .all(|token| fuzzy_match(token, &name))
+}
+
+fn fuzzy_match(needle: &str, haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    let mut haystack = haystack.chars();
+    needle
+        .to_lowercase()
+        .chars()
+        .all(|ch| haystack.by_ref().any(|candidate| candidate == ch))
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +260,8 @@ pub struct MemoryPanel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
-    NewProject,
+    NewProjectName,
+    NewDirectory,
     NewMemory,
     RenameProject,
     RenameMemory,
@@ -112,6 +271,8 @@ pub enum PromptKind {
 pub enum PromptTarget {
     Project(ProjectId),
     Memory(String),
+    NewProjectDir(PathBuf),
+    NewDirectory(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -194,9 +355,9 @@ impl Prompt {
 pub struct UiState {
     pub mode: Mode,
     pub switcher: ProjectSwitcher,
+    pub path_picker: Option<PathPicker>,
     pub memory: MemoryPanel,
     pub prompt: Option<Prompt>,
-    pub pane_picker: Option<PanePicker>,
     pub help_scroll: u16,
     pub stack: Vec<Mode>,
     pub prefix: bool,
@@ -210,9 +371,9 @@ impl UiState {
         Self {
             mode: Mode::Normal,
             switcher: ProjectSwitcher::default(),
+            path_picker: None,
             memory: MemoryPanel::default(),
             prompt: None,
-            pane_picker: None,
             help_scroll: 0,
             stack: vec![Mode::Normal],
             prefix: false,
@@ -238,21 +399,18 @@ impl UiState {
         }
     }
 
-    pub fn start_screen(&mut self, screen: Mode) {
+    fn start_screen(&mut self, screen: Mode) {
         self.stack = vec![screen];
         self.mode = screen;
         self.prefix = false;
         self.prompt = None;
-        self.pane_picker = None;
+        self.path_picker = None;
         self.help_scroll = 0;
     }
 
     pub fn push_screen(&mut self, screen: Mode) {
         if self.mode == screen {
             return;
-        }
-        if self.mode == Mode::Integrations {
-            self.pane_picker = None;
         }
         self.stack.push(screen);
         self.mode = screen;
@@ -271,7 +429,7 @@ impl UiState {
             }
             Mode::Help => self.help_scroll = 0,
             Mode::Prompt => self.prompt = None,
-            Mode::Integrations => self.pane_picker = None,
+            Mode::PathPicker => self.path_picker = None,
             Mode::Normal => {}
         }
         self.prefix = false;
@@ -287,7 +445,7 @@ impl UiState {
         self.mode = Mode::Normal;
         self.prefix = false;
         self.prompt = None;
-        self.pane_picker = None;
+        self.path_picker = None;
         self.help_scroll = 0;
         self.switcher.filter_editing = false;
         self.switcher.pending = None;
@@ -316,6 +474,11 @@ impl UiState {
         self.push_screen(Mode::Memory);
     }
 
+    pub fn open_path_picker(&mut self, picker: PathPicker) {
+        self.path_picker = Some(picker);
+        self.push_screen(Mode::PathPicker);
+    }
+
     pub fn open_help(&mut self) {
         if self.mode == Mode::Help {
             self.help_scroll = 0;
@@ -328,18 +491,6 @@ impl UiState {
     pub fn open_prompt(&mut self, prompt: Prompt) {
         self.prompt = Some(prompt);
         self.push_screen(Mode::Prompt);
-    }
-
-    pub fn open_pane_picker(&mut self, request: PaneRequest) {
-        self.pane_picker = Some(PanePicker {
-            selected: 0,
-            request,
-        });
-        self.push_screen(Mode::Integrations);
-    }
-
-    pub fn close_overlay(&mut self) {
-        self.pop_screen();
     }
 
     pub fn set_memory_docs(&mut self, docs: Vec<DocSummary>, warning: Option<String>) {
@@ -453,7 +604,7 @@ mod tests {
 
     #[test]
     fn prompt_editing_moves_the_cursor() {
-        let mut prompt = Prompt::new(PromptKind::NewProject, "dir: ", "/tmp");
+        let mut prompt = Prompt::new(PromptKind::NewProjectName, "dir: ", "/tmp");
         prompt.left();
         prompt.insert('x');
         assert_eq!(prompt.text(), "/tmxp");

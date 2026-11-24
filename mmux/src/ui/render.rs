@@ -15,6 +15,11 @@ use crate::ui::{Mode, Rendered, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
 const STATUS_FG: Color = Color::Rgb(0xff, 0xff, 0xff);
+/// Brand prefix of the left status segment; its width is the badge offset.
+const BRAND: &str = "mmux  ";
+/// Selection style shared by every selectable list.
+const HIGHLIGHT: Style = Style::new().fg(STATUS_FG).bg(ACCENT);
+const HIGHLIGHT_SYMBOL: &str = "> ";
 
 pub fn render(
     session: &Session,
@@ -45,6 +50,10 @@ pub fn render(
                 render_projects(ui, session, content, &mut buffer);
                 None
             }
+            Mode::PathPicker => {
+                render_path_picker(ui, content, &mut buffer);
+                None
+            }
             Mode::Memory => {
                 render_memory(ui, session, content, &mut buffer, integration_warning);
                 None
@@ -54,10 +63,6 @@ pub fn render(
                 None
             }
             Mode::Prompt => render_prompt(ui, content, &mut buffer),
-            Mode::Integrations => {
-                render_integrations(ui, session, content, &mut buffer);
-                None
-            }
             Mode::Normal => None,
         };
         if let Some(status) = status {
@@ -68,7 +73,7 @@ pub fn render(
 
     if let Some(project) = session.active_project() {
         if project.layout.is_some() {
-            render_project(project, content, &mut buffer, &mut cursor, ui.mode);
+            render_project(project, session, content, &mut buffer, &mut cursor, ui.mode);
         } else {
             render_message(&mut buffer, content, "No panes. C-v 2 to open one.");
         }
@@ -86,6 +91,7 @@ pub fn render(
 
 fn render_project(
     project: &Project,
+    session: &Session,
     area: Rect,
     buffer: &mut Buffer,
     cursor: &mut Option<(u16, u16)>,
@@ -98,6 +104,9 @@ fn render_project(
             if mode == Mode::Normal && project.focus == Some(*pane_id) {
                 *cursor = pane_cursor(pane, *rect);
             }
+        } else if let Some(selector) = project.selector(*pane_id) {
+            let focused = mode == Mode::Normal && project.focus == Some(*pane_id);
+            render_selector(selector, session.shell(), *rect, buffer, focused);
         }
     }
     draw_pane_borders(&rects, project.focus, area, buffer);
@@ -195,20 +204,9 @@ fn border_symbol((x, y): (u16, u16), cells: &HashSet<(u16, u16)>) -> &'static st
     let mask =
         u8::from(up) | (u8::from(down) << 1) | (u8::from(left) << 2) | (u8::from(right) << 3);
     match mask {
-        3 => "│",
-        12 => "─",
-        5 => "┘",
-        9 => "└",
-        6 => "┐",
-        10 => "┌",
-        7 => "┤",
-        11 => "├",
-        13 => "┴",
-        14 => "┬",
-        15 => "┼",
-        1 | 2 => "│",
-        4 | 8 => "─",
-        _ => "│",
+        1..=3 => "|",
+        4 | 8 | 12 => "-",
+        _ => "+",
     }
 }
 
@@ -324,46 +322,23 @@ fn render_status(
         .active_project()
         .map(|project| project.name.as_str())
         .unwrap_or("projects");
+    let active = active_label(ui, session);
     let noun = if memories == 1 { "memory" } else { "memories" };
-    let left = format!("mmux  {project}  {memories} {noun}");
+    let left = format!("{BRAND}{project}  [{active}]  {memories} {noun}");
     let left = truncate(&left, area.width as usize);
     buffer.set_stringn(area.x, area.y, &left, area.width as usize, style);
 
     let badge = Style::default().fg(ACCENT).bg(STATUS_FG);
-    let project_offset = 6u16;
+    let project_offset = BRAND.chars().count() as u16;
     if project_offset < area.width {
         let badge_width = (project.chars().count() as u16)
             .min(area.width.saturating_sub(project_offset)) as usize;
         buffer.set_stringn(area.x + project_offset, area.y, project, badge_width, badge);
     }
 
-    let mode = if ui.prefix {
-        "[PREFIX]"
-    } else {
-        match ui.mode {
-            Mode::Projects => "[projects]",
-            Mode::Memory => "[memory]",
-            Mode::Help => "[help]",
-            Mode::Prompt => match ui.prompt.as_ref().map(|prompt| prompt.kind) {
-                Some(crate::ui::PromptKind::NewMemory) => "[new memory]",
-                Some(crate::ui::PromptKind::RenameProject) => "[rename project]",
-                Some(crate::ui::PromptKind::RenameMemory) => "[rename memory]",
-                _ => "[new project]",
-            },
-            Mode::Integrations => "[open pane]",
-            Mode::Normal => "",
-        }
-    };
-    let mut right = ui.status.clone().unwrap_or_default();
-    if !mode.is_empty() {
-        if !right.is_empty() {
-            right.push_str("  ");
-        }
-        right.push_str(mode);
-    }
     let left_len = left.chars().count() as u16;
     let available = area.width.saturating_sub(left_len + 1) as usize;
-    let right = truncate_left(&right, available);
+    let right = truncate_left(ui.status.as_deref().unwrap_or_default(), available);
     let right_len = right.chars().count() as u16;
     if right_len > 0 && right_len <= area.width {
         buffer.set_stringn(
@@ -376,19 +351,61 @@ fn render_status(
     }
 }
 
-/// Truncate from the left so the mode label at the end survives.
+/// The focused pane or full-screen panel shown by this client.
+fn active_label(ui: &UiState, session: &Session) -> String {
+    if ui.prefix {
+        return "prefix".to_owned();
+    }
+    match ui.mode {
+        Mode::Projects => "projects".to_owned(),
+        Mode::PathPicker => "project path".to_owned(),
+        Mode::Memory => "memories".to_owned(),
+        Mode::Help => "help".to_owned(),
+        Mode::Prompt => match ui.prompt.as_ref().map(|prompt| prompt.kind) {
+            Some(crate::ui::PromptKind::NewProjectName) => "project name",
+            Some(crate::ui::PromptKind::NewDirectory) => "new directory",
+            Some(crate::ui::PromptKind::NewMemory) => "new memory",
+            Some(crate::ui::PromptKind::RenameProject) => "rename project",
+            Some(crate::ui::PromptKind::RenameMemory) => "rename memory",
+            None => "prompt",
+        }
+        .to_owned(),
+        Mode::Normal => {
+            let Some(project) = session.active_project() else {
+                return "no project".to_owned();
+            };
+            let Some(focus) = project.focus else {
+                return "no pane".to_owned();
+            };
+            let index = project
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.leaves().iter().position(|pane| *pane == focus));
+            index.map_or_else(|| "no pane".to_owned(), |index| format!("pane {index}"))
+        }
+    }
+}
+
+/// Truncate from the left so the tail of the transient status survives.
 fn truncate_left(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
-    if max == 0 {
-        return String::new();
+    if max <= 3 {
+        return text
+            .chars()
+            .rev()
+            .take(max)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
     }
-    let mut out: String = "…".to_owned();
+    let mut out = String::from("...");
     out.extend(
         text.chars()
             .rev()
-            .take(max.saturating_sub(1))
+            .take(max - 3)
             .collect::<Vec<_>>()
             .into_iter()
             .rev(),
@@ -409,11 +426,37 @@ fn render_footer(buffer: &mut Buffer, area: Rect, text: &str, error: bool) {
         .render(area, buffer);
 }
 
-fn draw_vline(area: Rect, color: Color, buffer: &mut Buffer) {
+/// The muted placeholder drawn in place of a list with no rows.
+fn render_empty(buffer: &mut Buffer, area: Rect, text: &str) {
+    Paragraph::new(text)
+        .style(Style::default().fg(Color::Gray))
+        .render(area, buffer);
+}
+
+/// Draw `items` with the shared highlight on the row at `selected`.
+fn render_selectable_list(
+    items: impl IntoIterator<Item = ListItem<'static>>,
+    selected: Option<usize>,
+    area: Rect,
+    buffer: &mut Buffer,
+) {
+    let mut state = ListState::default().with_selected(selected);
+    StatefulWidget::render(
+        List::new(items)
+            .highlight_symbol(HIGHLIGHT_SYMBOL)
+            .highlight_style(HIGHLIGHT),
+        area,
+        buffer,
+        &mut state,
+    );
+}
+
+/// Fill `area` with vertical separator glyphs; a one-column area is a line.
+fn draw_separator(area: Rect, color: Color, buffer: &mut Buffer) {
     for y in area.y..area.y.saturating_add(area.height) {
         for x in area.x..area.x.saturating_add(area.width) {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_symbol("│");
+                cell.set_symbol("|");
                 cell.set_style(Style::default().fg(color));
             }
         }
@@ -443,6 +486,60 @@ fn pending_footer(pending: &crate::ui::Pending) -> String {
         PendingAction::DeleteProject(_) | PendingAction::DeleteMemory(_) => "delete permanently",
     };
     format!("{verb} \"{}\"? (y/n) | C-g cancel", pending.label)
+}
+
+fn render_path_picker(ui: &UiState, area: Rect, buffer: &mut Buffer) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let Some(picker) = ui.path_picker.as_ref() else {
+        return;
+    };
+    render_header(
+        buffer,
+        chunks[0],
+        &format!("new project: {}", picker.cwd.display()),
+    );
+    let path_line = if picker.query.is_empty() {
+        " path: type to filter or enter a path".to_owned()
+    } else {
+        format!(" path: {}", picker.query)
+    };
+    Paragraph::new(path_line)
+        .style(Style::default().fg(Color::Gray))
+        .render(chunks[1], buffer);
+    if picker.entries.is_empty() {
+        render_empty(buffer, chunks[2], " no matching directories");
+        render_footer(
+            buffer,
+            chunks[3],
+            "Enter choose | C-u clear filter | C-n new dir | C-g cancel",
+            false,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = picker
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            crate::ui::PathEntry::Current => ListItem::new(" ."),
+            crate::ui::PathEntry::New { name } => {
+                ListItem::new(format!(" + {name}/  (new directory)"))
+            }
+            crate::ui::PathEntry::Directory { name, .. } => ListItem::new(format!(" {name}/")),
+        })
+        .collect();
+    render_selectable_list(items, Some(picker.selected), chunks[2], buffer);
+    render_footer(
+        buffer,
+        chunks[3],
+        "Enter choose | Right enter | Left up | C-n new dir | C-d delete | C-g cancel",
+        false,
+    );
 }
 
 fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
@@ -480,7 +577,7 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
             .iter()
             .filter(|project| crate::ui::project_visible(project, &ui.switcher.filter))
         {
-            let marker = if project.active { "●" } else { " " };
+            let marker = if project.active { "*" } else { " " };
             items.push(ListItem::new(format!(
                 " {marker} {:<24}  {}  ({} panes)",
                 project.name,
@@ -495,19 +592,9 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
         } else {
             "none!"
         };
-        Paragraph::new(message)
-            .style(Style::default().fg(Color::Gray))
-            .render(chunks[1], buffer);
+        render_empty(buffer, chunks[1], message);
     } else {
-        let mut state = ListState::default().with_selected(Some(ui.switcher.selected));
-        StatefulWidget::render(
-            List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
-            chunks[1],
-            buffer,
-            &mut state,
-        );
+        render_selectable_list(items, Some(ui.switcher.selected), chunks[1], buffer);
     }
 
     let footer = if let Some(pending) = &ui.switcher.pending {
@@ -567,7 +654,7 @@ fn render_memory(
     );
     render_memory_list(ui, list_chunks[1], buffer);
 
-    draw_vline(columns[1], Color::DarkGray, buffer);
+    draw_separator(columns[1], Color::DarkGray, buffer);
 
     let preview_chunks =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(columns[2]);
@@ -601,33 +688,22 @@ fn render_memory_list(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let rows: Vec<String> = if ui.memory.archived {
+    let items: Vec<ListItem> = if ui.memory.archived {
         ui.visible_archived_docs()
             .iter()
-            .map(|doc| doc_row(&doc.archived_at, doc.kind, &doc.title))
+            .map(|doc| ListItem::new(doc_row(&doc.archived_at, doc.kind, &doc.title)))
             .collect()
     } else {
         ui.visible_docs()
             .iter()
-            .map(|doc| doc_row(&doc.updated, doc.kind, &doc.title))
+            .map(|doc| ListItem::new(doc_row(&doc.updated, doc.kind, &doc.title)))
             .collect()
     };
-    if rows.is_empty() {
-        Paragraph::new("none!")
-            .style(Style::default().fg(Color::Gray))
-            .render(area, buffer);
+    if items.is_empty() {
+        render_empty(buffer, area, "none!");
         return;
     }
-    let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
-    let mut state = ListState::default().with_selected(Some(ui.memory.selected));
-    StatefulWidget::render(
-        List::new(items)
-            .highlight_symbol("› ")
-            .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
-        area,
-        buffer,
-        &mut state,
-    );
+    render_selectable_list(items, Some(ui.memory.selected), area, buffer);
 }
 
 fn doc_row(date: &str, kind: DocKind, title: &str) -> String {
@@ -680,29 +756,39 @@ fn render_help(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     render_footer(buffer, chunks[2], "Up/Down scroll | C-g close", false);
 }
 
-fn render_integrations(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .split(area);
-    render_header(buffer, chunks[0], "open pane");
+fn render_selector(
+    selector: &crate::session::Selector,
+    shell: &str,
+    area: Rect,
+    buffer: &mut Buffer,
+    focused: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (header, list_area, footer) = if area.height >= 3 {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        (Some(chunks[0]), chunks[1], Some(chunks[2]))
+    } else {
+        (None, area, None)
+    };
+    if let Some(header) = header {
+        render_header(buffer, header, "open pane");
+    }
     let items: Vec<ListItem> = PaneIntegration::ALL
         .iter()
-        .map(|integration| ListItem::new(format!(" {}", integration.label(session.shell()))))
+        .map(|integration| ListItem::new(format!(" {}", integration.label(shell))))
         .collect();
-    let selected = ui.pane_picker.as_ref().map_or(0, |picker| picker.selected);
-    let mut state = ListState::default().with_selected(Some(selected));
-    StatefulWidget::render(
-        List::new(items)
-            .highlight_symbol("› ")
-            .highlight_style(Style::default().fg(STATUS_FG).bg(ACCENT)),
-        chunks[1],
-        buffer,
-        &mut state,
-    );
-    render_footer(buffer, chunks[2], "Enter open | Esc cancel", false);
+    let selected = focused.then_some(selector.selected);
+    render_selectable_list(items, selected, list_area, buffer);
+    if let Some(footer) = footer {
+        render_footer(buffer, footer, "Enter open", false);
+    }
 }
 
 fn render_prompt(ui: &UiState, area: Rect, buffer: &mut Buffer) -> Option<(u16, u16)> {
@@ -760,8 +846,11 @@ fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
+    if max <= 3 {
+        return text.chars().take(max).collect();
+    }
+    let mut out: String = text.chars().take(max - 3).collect();
+    out.push_str("...");
     out
 }
 
@@ -804,6 +893,7 @@ mod tests {
         let text = text(&rendered.buffer);
         assert!(text.contains("mmux"), "{text}");
         assert!(text.contains("api"), "{text}");
+        assert!(text.contains("[pane 0]"), "{text}");
         let brand = &rendered.buffer[(0, 23)];
         assert_eq!(brand.fg, STATUS_FG);
         assert_eq!(brand.bg, ACCENT);
@@ -826,8 +916,7 @@ mod tests {
             text.lines()
                 .last()
                 .unwrap_or_default()
-                .trim_end()
-                .ends_with("[projects]"),
+                .contains("[projects]"),
             "{text}"
         );
         // The selected menu row uses the accent background.
@@ -856,6 +945,7 @@ mod tests {
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let text = text(&rendered.buffer);
         assert!(text.contains("documents"), "{text}");
+        assert!(text.contains("[memories]"), "{text}");
         assert!(text.contains("Restart policy"), "{text}");
         assert!(text.contains("panes are relaunched"), "{text}");
         drop(dir);
@@ -930,12 +1020,16 @@ mod tests {
     }
 
     #[test]
-    fn renders_the_integration_picker() {
-        let (dir, session) = session();
-        let mut ui = UiState::new(dir.path().to_path_buf());
-        ui.open_pane_picker(crate::ui::PaneRequest::Split(
-            crate::session::layout::Direction::Down,
-        ));
+    fn renders_the_integration_selector_inside_its_pane() {
+        let (dir, mut session) = session();
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("select".into()),
+                PaneIntegration::Select,
+            )
+            .unwrap();
+        let ui = UiState::new(dir.path().to_path_buf());
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let text = text(&rendered.buffer);
         assert!(text.contains("open pane"), "{text}");
@@ -943,6 +1037,11 @@ mod tests {
         assert!(text.contains("pi"), "{text}");
         assert!(text.contains("emacs"), "{text}");
         assert!(text.contains("Enter open"), "{text}");
+        assert!(text.contains("[pane 0]"), "{text}");
+        assert!(!text.contains("[open pane]"), "{text}");
+        // The selector is pane content; the status bar still spans the screen.
+        assert!(text.lines().last().unwrap_or_default().contains("mmux"));
+        session.shutdown();
         drop(dir);
     }
 
@@ -964,11 +1063,49 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_tracks_the_focused_pane_index() {
+        use crate::session::layout::Direction;
+
+        let (dir, mut session) = session();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
+        let ui = UiState::new(dir.path().to_path_buf());
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let text = text(&rendered.buffer);
+        assert!(text.contains("[pane 1]"), "{text}");
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn renders_the_project_path_picker() {
+        let (dir, session) = session();
+        let mut ui = UiState::new(dir.path().to_path_buf());
+        ui.open_path_picker(crate::ui::PathPicker::new(
+            dir.path().to_path_buf(),
+            vec![dir.path().join("child")],
+        ));
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let text = text(&rendered.buffer);
+        assert!(text.contains("new project:"), "{text}");
+        assert!(
+            text.lines().any(|line| line.trim_end().ends_with(" .")),
+            "{text}"
+        );
+        assert!(!text.contains("use this directory"), "{text}");
+        assert!(text.contains("child/"), "{text}");
+        assert!(text.contains("C-n new dir"), "{text}");
+        assert!(text.contains("[project path]"), "{text}");
+        drop(dir);
+    }
+
+    #[test]
     fn renders_the_help_overlay() {
         let (dir, session) = session();
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.open_help();
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 40), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 60), 0, None);
         let text = text(&rendered.buffer);
         assert_eq!(text.lines().next().unwrap_or_default().trim_end(), "help");
         assert!(rendered.buffer[(0, 0)].modifier.contains(Modifier::BOLD));
@@ -995,9 +1132,9 @@ mod tests {
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.mode = Mode::Prompt;
         ui.prompt = Some(crate::ui::Prompt::new(
-            crate::ui::PromptKind::NewProject,
-            "dir: ",
-            "/tmp",
+            crate::ui::PromptKind::NewProjectName,
+            "project name: ",
+            "api",
         ));
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let (x, y) = rendered.cursor.unwrap();

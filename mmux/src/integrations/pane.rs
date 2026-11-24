@@ -6,8 +6,16 @@ use uuid::Uuid;
 
 use crate::config::PaneConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const SESSION_ID_KEY: &str = "session_id";
+const FILE_KEY: &str = "file";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PaneIntegration {
+    /// Pane that hosts the integration selector until one is chosen. This is
+    /// the default so a project can be laid out before any integration is
+    /// committed to a pane.
+    #[default]
+    Select,
     /// Shell pane using the configured shell.
     Bash,
     /// pi with a session id owned by this pane.
@@ -17,10 +25,13 @@ pub enum PaneIntegration {
 }
 
 impl PaneIntegration {
+    /// Integrations a selector pane can chainload. `Select` is intentionally
+    /// absent: choosing it would leave the pane as a selector.
     pub const ALL: [Self; 3] = [Self::Bash, Self::Pi, Self::Emacs];
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Select => "select",
             Self::Bash => "bash",
             Self::Pi => "pi",
             Self::Emacs => "emacs",
@@ -29,6 +40,7 @@ impl PaneIntegration {
 
     pub fn parse(id: &str) -> Option<Self> {
         match id {
+            "select" => Some(Self::Select),
             "bash" => Some(Self::Bash),
             "pi" => Some(Self::Pi),
             "emacs" => Some(Self::Emacs),
@@ -36,9 +48,19 @@ impl PaneIntegration {
         }
     }
 
-    /// Label shown in the picker.
+    /// The integration a pane was created from, if any.
+    pub fn from_config(config: &PaneConfig) -> Option<Self> {
+        config.integration.as_deref().and_then(Self::parse)
+    }
+
+    pub fn is_selector(self) -> bool {
+        matches!(self, Self::Select)
+    }
+
+    /// Label shown in the selector.
     pub fn label(self, shell: &str) -> String {
         match self {
+            Self::Select => "select".to_owned(),
             Self::Bash => shell.to_owned(),
             Self::Pi => "pi".to_owned(),
             Self::Emacs => "emacs".to_owned(),
@@ -53,7 +75,7 @@ impl PaneIntegration {
         };
         if matches!(self, Self::Pi) {
             pane.metadata
-                .insert("session_id".into(), Uuid::new_v4().to_string());
+                .insert(SESSION_ID_KEY.into(), Uuid::new_v4().to_string());
         }
         pane
     }
@@ -70,25 +92,25 @@ impl PaneIntegration {
         }
         let mut pane = self.create();
         pane.metadata
-            .insert("file".into(), path.to_string_lossy().into_owned());
+            .insert(FILE_KEY.into(), path.to_string_lossy().into_owned());
         Some(pane)
     }
 
     /// Resolves a pane's command from its stored integration metadata.
     pub fn apply(self, pane: &mut PaneConfig) {
         match self {
-            Self::Bash => {}
+            Self::Select | Self::Bash => {}
             Self::Pi => {
                 let session = pane
                     .metadata
-                    .entry("session_id".into())
+                    .entry(SESSION_ID_KEY.into())
                     .or_insert_with(|| Uuid::new_v4().to_string())
                     .clone();
                 pane.command = vec!["pi".into(), "--session-id".into(), session];
             }
             Self::Emacs => {
                 let mut command = vec!["emacs".into(), "-nw".into()];
-                if let Some(file) = pane.metadata.get("file") {
+                if let Some(file) = pane.metadata.get(FILE_KEY) {
                     command.push(file.clone());
                 }
                 pane.command = command;
@@ -175,6 +197,21 @@ mod tests {
     #[test]
     fn unknown_ids_are_ignored() {
         assert_eq!(PaneIntegration::parse("nope"), None);
+    }
+
+    #[test]
+    fn select_is_the_default_and_does_not_run_a_program() {
+        let mut pane = PaneIntegration::default().create();
+        assert_eq!(pane.integration.as_deref(), Some("select"));
+        assert!(pane.command.is_empty());
+        PaneIntegration::Select.apply(&mut pane);
+        assert!(pane.command.is_empty());
+        assert_eq!(
+            PaneIntegration::from_config(&pane),
+            Some(PaneIntegration::Select)
+        );
+        assert!(PaneIntegration::Select.is_selector());
+        assert!(!PaneIntegration::ALL.contains(&PaneIntegration::Select));
     }
 
     #[test]
