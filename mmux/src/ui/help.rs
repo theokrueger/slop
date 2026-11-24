@@ -4,7 +4,7 @@ pub const TEXT: &str = r#"C-v is the prefix for all mmux commands
     h/C-h        display help
     C-d          detach this client
     <arrows>     select pane
-    C-{0,2,3}    {close,open below,open right} current pane
+    C-{0,1,2,3}  {close,toggle monocle,open below,open right} current pane
     m/C-m        open memory panel
     t/C-t        open project switcher
     C-v          send C-v to pane
@@ -21,7 +21,7 @@ projects
     C-r          rename
     C-s          filter (type to filter)
     C-n          new project
-    C-k          archive / delete archived
+    C-d          archive / delete archived
     C-b          archived list
     C-g          cancel filter / close
 
@@ -34,6 +34,7 @@ project path
     Left         parent directory
     Backspace    edit filter / parent when empty
     C-u          clear filter
+    C-h          toggle hidden directories
     C-n          create directory (prefilled from filter)
     C-d          delete empty directory
     C-g          cancel filter / close
@@ -41,12 +42,12 @@ project path
 memories
     Up/Down      select
     PgUp/PgDn    page list
-    C-u/C-d      scroll preview
+    C-u/C-f      scroll preview
     Enter        edit / restore archived
     C-r          rename
     C-s          filter (type to filter)
     C-n          new memory
-    C-k          archive / delete archived
+    C-d          archive / delete archived
     C-b          archived list
     C-g          cancel filter / close
 

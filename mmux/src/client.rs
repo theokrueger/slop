@@ -254,6 +254,18 @@ fn convert_button(button: CtMouseButton) -> MouseButton {
 }
 
 #[cfg(target_os = "linux")]
+const GPM_HARD: u16 = 0x100;
+#[cfg(target_os = "linux")]
+const GPM_SHIFT: u16 = 1;
+
+/// Capture every non-Shift mouse event for panes and click-to-focus, while
+/// leaving Shift+mouse to gpm's built-in selection handler.
+#[cfg(target_os = "linux")]
+fn gpm_masks() -> [u16; 4] {
+    [u16::MAX, !GPM_HARD, 0, !GPM_SHIFT]
+}
+
+#[cfg(target_os = "linux")]
 fn start_gpm(tx: tokio::sync::mpsc::UnboundedSender<MouseEventMsg>) -> bool {
     use std::io::Read;
 
@@ -266,8 +278,8 @@ fn start_gpm(tx: tokio::sync::mpsc::UnboundedSender<MouseEventMsg>) -> bool {
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect("/dev/gpmctl") else {
         return false;
     };
-    let mut connect = Vec::with_capacity(16);
-    for field in [u16::MAX, 0, 0, u16::MAX] {
+    let mut connect = Vec::with_capacity(20);
+    for field in gpm_masks() {
         connect.extend_from_slice(&field.to_ne_bytes());
     }
     connect.extend_from_slice(&(std::process::id() as i32).to_ne_bytes());
@@ -420,6 +432,17 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpm_masks_reserve_shift_for_selection() {
+        let [event, default, min, max] = gpm_masks();
+        assert_eq!(event, u16::MAX);
+        assert_eq!(default & GPM_HARD, 0);
+        assert_ne!(default, 0);
+        assert_eq!(min, 0);
+        assert_eq!(max & GPM_SHIFT, 0);
     }
 
     #[cfg(target_os = "linux")]

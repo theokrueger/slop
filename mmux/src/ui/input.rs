@@ -24,6 +24,7 @@ pub enum Action {
     Forward(Vec<u8>),
     CloseClient,
     ClosePane,
+    ToggleMonocle,
     Focus(Direction),
     SwitchProject(ProjectId),
     CreateProject {
@@ -43,8 +44,8 @@ pub enum Action {
         parent: PathBuf,
         name: String,
     },
-    /// Delete the highlighted child directory when it is empty.
-    DeleteDirectory,
+    /// Delete the confirmed child directory when it is empty.
+    DeleteDirectory(PathBuf),
     /// Split the focused pane and put a fresh integration selector there.
     SplitPane(Direction),
     /// Move a selector pane's highlight by `delta` rows.
@@ -160,6 +161,9 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
     if is_control(key, '0') || is_plain_char(key, '0') {
         return Action::ClosePane;
     }
+    if is_control(key, '1') || is_plain_char(key, '1') {
+        return Action::ToggleMonocle;
+    }
     if is_control(key, '2') || is_plain_char(key, '2') {
         return Action::SplitPane(Direction::Down);
     }
@@ -238,7 +242,7 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
     }
     ui.switcher.selected = ui.switcher.selected.min(count - 1);
 
-    if is_control(key, 'k') {
+    if is_control(key, 'd') {
         if ui.switcher.archived {
             if let Some(project) = archived.get(ui.switcher.selected) {
                 ui.switcher.pending = Some(Pending {
@@ -342,7 +346,7 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     }
     ui.memory.selected = ui.memory.selected.min(count - 1);
 
-    if is_control(key, 'k') {
+    if is_control(key, 'd') {
         let pending = pending_memory_delete(ui);
         ui.memory.pending = pending;
         return Action::None;
@@ -362,7 +366,7 @@ fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         ui.memory.scroll = ui.memory.scroll.saturating_sub(PAGE_STEP as u16);
         return Action::None;
     }
-    if is_control(key, 'd') {
+    if is_control(key, 'f') {
         ui.memory.scroll = ui.memory.scroll.saturating_add(PAGE_STEP as u16);
         return Action::None;
     }
@@ -518,6 +522,14 @@ fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
 }
 
 fn handle_path_picker(ui: &mut UiState, key: &KeyEventMsg) -> Action {
+    if let Some(picker) = ui.path_picker.as_mut()
+        && let Some(action) = handle_pending(&mut picker.pending, key, |action| match action {
+            PendingAction::DeleteDirectory(path) => Action::DeleteDirectory(path),
+            _ => Action::None,
+        })
+    {
+        return action;
+    }
     if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
         if let Some(picker) = ui.path_picker.as_mut()
             && !picker.query.is_empty()
@@ -531,6 +543,12 @@ fn handle_path_picker(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     if is_control(key, 'u') {
         if let Some(picker) = ui.path_picker.as_mut() {
             picker.clear_query();
+        }
+        return Action::None;
+    }
+    if is_control(key, 'h') {
+        if let Some(picker) = ui.path_picker.as_mut() {
+            picker.toggle_hidden();
         }
         return Action::None;
     }
@@ -550,7 +568,27 @@ fn handle_path_picker(ui: &mut UiState, key: &KeyEventMsg) -> Action {
         return Action::None;
     }
     if is_control(key, 'd') {
-        return Action::DeleteDirectory;
+        let target = ui.path_picker.as_ref().and_then(|picker| {
+            picker.selected_directory().map(|path| {
+                let label = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                (path.to_path_buf(), label)
+            })
+        });
+        match target {
+            Some((path, label)) => {
+                if let Some(picker) = ui.path_picker.as_mut() {
+                    picker.pending = Some(Pending {
+                        action: PendingAction::DeleteDirectory(path),
+                        label,
+                    });
+                }
+            }
+            None => ui.set_error("highlight a child directory to delete"),
+        }
+        return Action::None;
     }
     let Some(picker) = ui.path_picker.as_mut() else {
         ui.pop_screen();
@@ -979,6 +1017,12 @@ mod tests {
 
         handle_key(&mut ui, &session, &ctrl('v'));
         assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('1'))),
+            Action::ToggleMonocle
+        );
+
+        handle_key(&mut ui, &session, &ctrl('v'));
+        assert_eq!(
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('3'))),
             Action::SplitPane(Direction::Right)
         );
@@ -1038,11 +1082,11 @@ mod tests {
     }
 
     #[test]
-    fn c_k_starts_an_archive_confirmation() {
+    fn c_d_starts_an_archive_confirmation() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
         handle_key(&mut ui, &session, &ctrl('t'));
-        assert_eq!(handle_key(&mut ui, &session, &ctrl('k')), Action::None);
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('d')), Action::None);
         assert!(ui.switcher.pending.is_some());
         let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('n')));
         assert_eq!(action, Action::None);
@@ -1051,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn c_k_in_archive_confirms_permanent_delete() {
+    fn c_d_in_archive_confirms_permanent_delete() {
         let (dir, session, mut ui) = session();
         handle_key(&mut ui, &session, &ctrl('v'));
         handle_key(&mut ui, &session, &ctrl('t'));
@@ -1064,7 +1108,7 @@ mod tests {
                 cwd: dir.path().to_path_buf(),
             });
         ui.switcher.selected = 0;
-        handle_key(&mut ui, &session, &ctrl('k'));
+        handle_key(&mut ui, &session, &ctrl('d'));
         assert!(matches!(
             ui.switcher.pending.as_ref().map(|pending| &pending.action),
             Some(PendingAction::DeleteProject(_))
@@ -1084,7 +1128,7 @@ mod tests {
                 archived_at: "2026-11-16T00:00:00Z".into(),
             });
         ui.memory.selected = 0;
-        handle_key(&mut ui, &session, &ctrl('k'));
+        handle_key(&mut ui, &session, &ctrl('d'));
         assert!(matches!(
             ui.memory.pending.as_ref().map(|pending| &pending.action),
             Some(PendingAction::DeleteMemory(_))
@@ -1152,7 +1196,7 @@ mod tests {
         let (dir, session, mut ui) = session();
         let cwd = dir.path().to_path_buf();
         let child = cwd.join("child");
-        ui.open_path_picker(crate::ui::PathPicker::new(cwd.clone(), vec![child]));
+        ui.open_path_picker(crate::ui::PathPicker::new(cwd.clone(), vec![child.clone()]));
         assert_eq!(ui.mode, Mode::PathPicker);
         assert_eq!(ui.path_picker.as_ref().unwrap().selected, 0);
 
@@ -1170,10 +1214,10 @@ mod tests {
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Left)),
             Action::PathPickerParent
         );
-        assert_eq!(
-            handle_key(&mut ui, &session, &ctrl('d')),
-            Action::DeleteDirectory
-        );
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('d')), Action::None);
+        assert!(ui.path_picker.as_ref().unwrap().pending.is_some());
+        let delete = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('y')));
+        assert!(matches!(delete, Action::DeleteDirectory(path) if path == child));
 
         assert_eq!(handle_key(&mut ui, &session, &ctrl('n')), Action::None);
         assert_eq!(ui.mode, Mode::Prompt);
@@ -1274,7 +1318,7 @@ mod tests {
         ui.memory.scroll = 20;
         assert_eq!(handle_key(&mut ui, &session, &ctrl('u')), Action::None);
         assert_eq!(ui.memory.scroll, 10);
-        assert_eq!(handle_key(&mut ui, &session, &ctrl('d')), Action::None);
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('f')), Action::None);
         assert_eq!(ui.memory.scroll, 20);
         drop(dir);
     }
@@ -1293,6 +1337,52 @@ mod tests {
         assert_eq!(ui.path_picker.as_ref().unwrap().selected, 12);
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp));
         assert_eq!(ui.path_picker.as_ref().unwrap().selected, 2);
+        drop(dir);
+    }
+
+    #[test]
+    fn c_h_toggles_hidden_directories() {
+        let (dir, session, mut ui) = session();
+        let cwd = dir.path().to_path_buf();
+        let hidden = cwd.join(".hidden");
+        let visible = cwd.join("visible");
+        ui.open_path_picker(crate::ui::PathPicker::new(
+            cwd,
+            vec![hidden.clone(), visible.clone()],
+        ));
+        assert_eq!(ui.path_picker.as_ref().unwrap().entries.len(), 2);
+
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('h')), Action::None);
+        let picker = ui.path_picker.as_ref().unwrap();
+        assert!(picker.show_hidden);
+        assert_eq!(picker.entries.len(), 3);
+        assert!(picker.entries.iter().any(|entry| {
+            matches!(entry, crate::ui::PathEntry::Directory { path, .. } if path == &hidden)
+        }));
+
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('h')), Action::None);
+        let picker = ui.path_picker.as_ref().unwrap();
+        assert!(!picker.show_hidden);
+        assert_eq!(picker.entries.len(), 2);
+        assert!(picker.entries.iter().all(|entry| {
+            !matches!(entry, crate::ui::PathEntry::Directory { path, .. } if path == &hidden)
+        }));
+
+        // A leading dot explicitly reveals hidden matches while toggled off.
+        for ch in ".h".chars() {
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char(ch)));
+        }
+        assert!(
+            ui.path_picker
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| {
+                    matches!(entry, crate::ui::PathEntry::Directory { path, .. } if path == &hidden)
+                })
+        );
+        assert!(!ui.path_picker.as_ref().unwrap().show_hidden);
         drop(dir);
     }
 

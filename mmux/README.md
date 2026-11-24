@@ -81,6 +81,7 @@ literal `C-v` to the terminal.
 | `C-v C-g` | cancel the prefix |
 | `C-v C-v` | send `C-v` to the focused pane |
 | `C-v 0` | close the focused pane |
+| `C-v 1` | toggle monocle mode (focused pane fullscreen) |
 | `C-v 2` | add an integration selector below the focused pane |
 | `C-v 3` | add an integration selector to the right of the focused pane |
 | `C-v Up/Down/Left/Right` | move focus between panes (Ctrl optional) |
@@ -89,17 +90,25 @@ After the prefix, the pane digits and arrows work with or without Ctrl: `C-v 0`
 and `C-v C-0` are equivalent, as are `C-v Up` and `C-v C-Up`. `h`, `m`, and
 `t` likewise accept plain or Ctrl forms; `C-d`, `C-g`, and `C-v` are Ctrl-only.
 
+`C-v 1` toggles monocle mode: the focused pane fills the content area, while
+focus navigation keeps working so `C-v` arrows switch which pane is shown.
+
 ### Mouse
 
-While attached, mmux enables terminal mouse reporting. On a bare Linux console
-it talks to GPM directly through `/dev/gpmctl` when `TERM=linux` and the gpm
-service is running; otherwise it uses normal terminal mouse reports.
+mmux captures the mouse while attached, so clicking a pane focuses it. On a bare
+Linux console it talks to GPM directly through `/dev/gpmctl` when `TERM=linux`
+and the gpm service is running; otherwise it uses normal terminal mouse reports.
 
-Clicking a pane focuses it. Clicks, drags, and wheel scrolling are forwarded to
-the pane under the cursor in pane-local coordinates, but only when that pane's
-application has enabled SGR mouse reporting (for example pi). A left-button
-drag stays in the pane where it started and is clamped to that pane, so text
-selection cannot span panes.
+Clicks, drags, and wheel scrolling are forwarded to the pane under the cursor in
+pane-local coordinates, but only when that pane's application has enabled SGR
+mouse reporting. An app-enabled left-button drag stays in the pane where it
+started and is clamped to that pane, so the application's own text selection
+cannot span panes.
+
+To select text, hold Shift while dragging. On a normal terminal this uses the
+terminal's native selection; on the Linux console the gpm connection reserves
+Shift+mouse for gpm's built-in selection. Middle-click paste follows the same
+path, and console selection can span pane boundaries.
 
 In a normal terminal pane, every key that is not a mmux binding, including
 arrows and function keys, is forwarded to the focused pane. A selector pane is
@@ -135,13 +144,15 @@ The integration selector is pane content, so it participates in the layout.
 Arrow keys select and `Enter` switches. `PgUp`/`PgDn` page through the list.
 `C-r` renames the selected project,
 `C-s` edits a live filter (`Enter` applies it, `C-g` clears it), `C-n` creates a
-project, `C-k` archives the selected project after a `y/n` confirmation, and
+project, `C-d` archives the selected project after a `y/n` confirmation, and
 `C-b` toggles the archived listing. Creating a project opens an interactive
 path picker. Typing live-filters the remaining directories with fuzzy,
 token-based matching (`chi` matches `child-notes`, and space-separated tokens
 must all match). When filtering by a plain name, the first row shows the typed
 name as a new directory; `Enter` creates it and proceeds to the project-name
-prompt. `C-n` opens the new-directory prompt prefilled with that name.
+prompt. `C-n` opens the new-directory prompt prefilled with that name. `C-h` toggles
+hidden (dot) directories; typing a leading `.` reveals matching hidden
+directories even when the toggle is off.
 `Up`/`Down` and `PgUp`/`PgDn` move through the rows. `Enter` selects the typed
 path when it resolves to an existing directory (relative, absolute, or
 `~`-prefixed), otherwise it selects the highlighted row. `Right` browses into
@@ -150,7 +161,7 @@ filter, or moves to the parent when the filter is empty, and `C-u` clears it.
 `C-d` deletes the highlighted directory when it is empty, and `C-g` clears the
 filter or closes the picker. After choosing a directory, mmux asks for a project
 name prefilled with the directory's basename. In the archive, `Enter` restores
-the selected project after `y/n` and `C-k` deletes it permanently after `y/n`.
+the selected project after `y/n` and `C-d` deletes it permanently after `y/n`.
 `C-g` closes the switcher.
 
 
@@ -158,11 +169,11 @@ the selected project after `y/n` and `C-k` deletes it permanently after `y/n`.
 
 The panel lists documents for the active project's working directory and shows
 the selected document. Arrow keys select, `PgUp`/`PgDn` page the list, and
-`C-u`/`C-d` scroll the preview. `Enter` edits the selected document in the
+`C-u`/`C-f` scroll the preview. `Enter` edits the selected document in the
 configured integration (default `emacs`), `C-r` renames the selected document,
-`C-s` edits a live filter, `C-n` creates a note, `C-k` archives the selected
+`C-s` edits a live filter, `C-n` creates a note, `C-d` archives the selected
 document after `y/n`, and `C-b` toggles the archived listing. In the archive,
-`Enter` restores the selected document after `y/n` and `C-k` deletes it
+`Enter` restores the selected document after `y/n` and `C-d` deletes it
 permanently after `y/n`. `C-g` closes the panel.
 
 ## Project memory
@@ -279,7 +290,8 @@ path picker, `project name` for the naming prompt, `projects`, `memories`,
 `prefix` while the `C-v` prefix is pending, and `no project` or `no pane` when
 nothing is focused. `<N>` is the number of live memory documents for the active
 project, written as `1 memory` or `4 memories`. The transient status message is
-right-aligned.
+right-aligned, and `[monocle]` is appended at the far right while monocle mode
+is active.
 
 ## How sessions behave
 

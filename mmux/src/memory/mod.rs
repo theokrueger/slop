@@ -12,7 +12,6 @@ pub mod vault;
 
 pub use crate::config::MemoryConfig;
 pub use doc::{Doc, DocKind, DocSource, DocSummary};
-pub use identity::Origin;
 pub use ops::{Author, Filters, Hit, NewDoc, Update};
 pub use vault::{Memory, Workspace};
 
@@ -25,8 +24,6 @@ pub enum MemoryError {
     Conflict(String),
     #[error("{0}")]
     Invalid(String),
-    #[error("project memory is disabled")]
-    Disabled,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

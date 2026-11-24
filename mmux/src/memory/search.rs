@@ -51,10 +51,6 @@ impl Query {
         }
         query
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.phrases.is_empty() && self.terms.is_empty() && self.excludes.is_empty()
-    }
 }
 
 fn push_phrase(query: &mut Query, phrase: &str) {

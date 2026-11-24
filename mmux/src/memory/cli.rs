@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 
 use crate::config::Config;
 use crate::integrations::pi::MemoryReadiness;
-use crate::memory::{DocKind, Filters, Memory, NewDoc, Origin, Update, identity, mcp};
+use crate::memory::{DocKind, Filters, Memory, NewDoc, Update, identity, mcp};
 
 #[derive(Debug, Args)]
 pub struct MemArgs {
@@ -165,7 +165,7 @@ fn open_memory(config: &Config, state_dir: Option<&Path>) -> Result<Memory> {
 }
 
 fn run_action(memory: &Memory, cwd: &Path, action: MemAction) -> Result<()> {
-    let author = identity::author(Origin::Cli);
+    let author = identity::author();
     match action {
         MemAction::Add(args) => {
             let workspace = memory.workspace_for(cwd)?;

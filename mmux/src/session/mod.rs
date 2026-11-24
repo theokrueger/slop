@@ -110,6 +110,8 @@ pub struct Project {
     /// leaf in the layout and have no PTY until an integration is chosen.
     pub selectors: HashMap<PaneId, Selector>,
     pub focus: Option<PaneId>,
+    /// Render only the focused pane, filling the content area.
+    pub monocle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +149,22 @@ impl Project {
             .as_ref()
             .map(|layout| layout.geometry(area))
             .unwrap_or_default()
+    }
+
+    /// Geometry that should be rendered. In monocle mode only the focused
+    /// leaf is visible, but it still uses the whole content area.
+    pub fn visible_geometry(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        if !self.monocle {
+            return self.geometry(area);
+        }
+        let Some(focus) = self.focus else {
+            return Vec::new();
+        };
+        self.geometry(area)
+            .into_iter()
+            .filter(|(pane, _)| *pane == focus)
+            .map(|(pane, _)| (pane, area))
+            .collect()
     }
 
     pub fn selector(&self, pane: PaneId) -> Option<&Selector> {
@@ -343,6 +361,7 @@ impl Session {
             panes,
             selectors,
             focus,
+            monocle: false,
         });
         Ok(project_id)
     }
@@ -540,6 +559,17 @@ impl Session {
         true
     }
 
+    pub fn toggle_monocle(&mut self) -> bool {
+        let Some(project) = self.active_project_mut() else {
+            return false;
+        };
+        if project.focus.is_none() {
+            return false;
+        }
+        project.monocle = !project.monocle;
+        true
+    }
+
     pub fn focus_direction(&mut self, direction: Direction, area: Rect) -> bool {
         let Some(project) = self.active_project_mut() else {
             return false;
@@ -630,7 +660,7 @@ impl Session {
             return false;
         };
         let mut changed = false;
-        let geometry = project.geometry(area);
+        let geometry = project.visible_geometry(area);
         for (pane_id, rect) in geometry {
             if let Some(pane) = project.panes.get(&pane_id) {
                 let size = (rect.height.max(1), rect.width.max(1));
@@ -977,6 +1007,50 @@ mod tests {
         assert!(session.close_focused_pane());
         assert_eq!(session.active_project().unwrap().panes.len(), 2);
         let _ = first;
+        session.shutdown();
+    }
+
+    #[test]
+    fn monocle_shows_the_focused_pane_and_keeps_focus_navigation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = session();
+        session
+            .create_project(dir.path().to_path_buf(), None, PaneIntegration::Bash)
+            .unwrap();
+        let first = session.active_project().unwrap().focus.unwrap();
+        let right = session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
+        let area = Rect::new(0, 0, 80, 24);
+        assert_eq!(
+            session
+                .active_project()
+                .unwrap()
+                .visible_geometry(area)
+                .len(),
+            2
+        );
+
+        assert!(session.toggle_monocle());
+        let visible = session.active_project().unwrap().visible_geometry(area);
+        assert_eq!(visible, vec![(right, area)]);
+
+        assert!(session.focus_direction(Direction::Left, area));
+        assert_eq!(session.active_project().unwrap().focus, Some(first));
+        assert_eq!(
+            session.active_project().unwrap().visible_geometry(area),
+            vec![(first, area)]
+        );
+
+        assert!(session.toggle_monocle());
+        assert_eq!(
+            session
+                .active_project()
+                .unwrap()
+                .visible_geometry(area)
+                .len(),
+            2
+        );
         session.shutdown();
     }
 

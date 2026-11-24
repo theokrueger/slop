@@ -578,8 +578,16 @@ async fn path_picker_creates_and_deletes_empty_directories() {
     );
     assert!(root.path().join("scratch").is_dir());
 
-    // C-d removes it because it is empty.
+    // C-d asks first; y removes it because it is empty.
     client.ctrl('d').await;
+    assert!(
+        client
+            .wait_for_text("delete \"scratch\"?", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    client.key(KeyCodeMsg::Char('y')).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && root.path().join("scratch").exists() {
         client.read_draw(Duration::from_millis(200)).await;

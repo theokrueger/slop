@@ -97,7 +97,7 @@ fn render_project(
     cursor: &mut Option<(u16, u16)>,
     mode: Mode,
 ) {
-    let rects = project.geometry(area);
+    let rects = project.visible_geometry(area);
     for (pane_id, rect) in &rects {
         if let Some(pane) = project.panes.get(pane_id) {
             render_pane(pane, *rect, buffer);
@@ -338,7 +338,17 @@ fn render_status(
 
     let left_len = left.chars().count() as u16;
     let available = area.width.saturating_sub(left_len + 1) as usize;
-    let right = truncate_left(ui.status.as_deref().unwrap_or_default(), available);
+    let mut right = ui.status.clone().unwrap_or_default();
+    if session
+        .active_project()
+        .is_some_and(|project| project.monocle)
+    {
+        if !right.is_empty() {
+            right.push_str("  ");
+        }
+        right.push_str("[monocle]");
+    }
+    let right = truncate_left(&right, available);
     let right_len = right.chars().count() as u16;
     if right_len > 0 && right_len <= area.width {
         buffer.set_stringn(
@@ -484,6 +494,7 @@ fn pending_footer(pending: &crate::ui::Pending) -> String {
         PendingAction::ArchiveProject(_) | PendingAction::ArchiveMemory(_) => "archive",
         PendingAction::RestoreProject(_) | PendingAction::RestoreMemory(_) => "restore",
         PendingAction::DeleteProject(_) | PendingAction::DeleteMemory(_) => "delete permanently",
+        PendingAction::DeleteDirectory(_) => "delete",
     };
     format!("{verb} \"{}\"? (y/n) | C-g cancel", pending.label)
 }
@@ -499,11 +510,12 @@ fn render_path_picker(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     let Some(picker) = ui.path_picker.as_ref() else {
         return;
     };
-    render_header(
-        buffer,
-        chunks[0],
-        &format!("new project: {}", picker.cwd.display()),
-    );
+    let header = if picker.show_hidden {
+        format!("new project: {}  [hidden]", picker.cwd.display())
+    } else {
+        format!("new project: {}", picker.cwd.display())
+    };
+    render_header(buffer, chunks[0], &header);
     let path_line = if picker.query.is_empty() {
         " path: type to filter or enter a path".to_owned()
     } else {
@@ -512,14 +524,18 @@ fn render_path_picker(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     Paragraph::new(path_line)
         .style(Style::default().fg(Color::Gray))
         .render(chunks[1], buffer);
+    let default_footer = if picker.entries.is_empty() {
+        "Enter choose | C-u clear filter | C-n new dir | C-h hidden | C-g cancel"
+    } else {
+        "Enter choose | Right enter | Left up | C-n new dir | C-d delete | C-h hidden | C-g cancel"
+    };
+    let footer = picker
+        .pending
+        .as_ref()
+        .map_or_else(|| default_footer.to_owned(), pending_footer);
     if picker.entries.is_empty() {
         render_empty(buffer, chunks[2], " no matching directories");
-        render_footer(
-            buffer,
-            chunks[3],
-            "Enter choose | C-u clear filter | C-n new dir | C-g cancel",
-            false,
-        );
+        render_footer(buffer, chunks[3], &footer, false);
         return;
     }
     let items: Vec<ListItem> = picker
@@ -534,12 +550,7 @@ fn render_path_picker(ui: &UiState, area: Rect, buffer: &mut Buffer) {
         })
         .collect();
     render_selectable_list(items, Some(picker.selected), chunks[2], buffer);
-    render_footer(
-        buffer,
-        chunks[3],
-        "Enter choose | Right enter | Left up | C-n new dir | C-d delete | C-g cancel",
-        false,
-    );
+    render_footer(buffer, chunks[3], &footer, false);
 }
 
 fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
@@ -602,9 +613,9 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
     } else if ui.switcher.filter_editing {
         "filter: type | Enter apply | C-g cancel".to_owned()
     } else if ui.switcher.archived {
-        "Enter restore | C-k delete | C-s filter | C-b back".to_owned()
+        "Enter restore | C-d delete | C-s filter | C-b back".to_owned()
     } else {
-        "C-r rename | C-n new | C-s filter | C-k archive | C-b archives".to_owned()
+        "C-r rename | C-n new | C-s filter | C-d archive | C-b archives".to_owned()
     };
     render_footer(buffer, chunks[2], &footer, false);
 }
@@ -677,9 +688,9 @@ fn render_memory(
     } else if let Some(warning) = integration_warning.or(ui.memory.warning.as_deref()) {
         warning.to_owned()
     } else if ui.memory.archived {
-        "Enter restore | C-k delete | C-s filter | C-b back".to_owned()
+        "Enter restore | C-d delete | C-s filter | C-b back".to_owned()
     } else {
-        "Enter edit | C-r rename | C-n new | C-s filter | C-k archive | C-b archives".to_owned()
+        "Enter edit | C-r rename | C-n new | C-s filter | C-d archive | C-b archives".to_owned()
     };
     render_footer(buffer, chunks[2], &footer, ui.memory.error.is_some());
 }
@@ -904,6 +915,21 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_shows_monocle_mode_right_aligned() {
+        let (dir, mut session) = session();
+        assert!(session.toggle_monocle());
+        let mut ui = UiState::new(dir.path().to_path_buf());
+        ui.set_status("ready");
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let text = text(&rendered.buffer);
+        let last = text.lines().last().unwrap_or_default().trim_end();
+        assert!(last.contains("ready"), "{text}");
+        assert!(last.ends_with("ready  [monocle]"), "{text}");
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
     fn renders_the_project_switcher() {
         let (dir, session) = session();
         let mut ui = UiState::new(dir.path().to_path_buf());
@@ -1115,7 +1141,7 @@ mod tests {
         );
         assert!(text.contains("Up/Down scroll | C-g close"), "{text}");
         assert!(text.contains("open project switcher"), "{text}");
-        assert!(text.contains("C-{0,2,3}"), "{text}");
+        assert!(text.contains("C-{0,1,2,3}"), "{text}");
         assert!(text.contains("C-g to cancel mmux actions"), "{text}");
         assert!(text.contains("h/C-h"), "{text}");
         assert!(text.contains("<arrows>     select pane"), "{text}");

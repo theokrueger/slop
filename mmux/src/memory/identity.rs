@@ -4,21 +4,8 @@
 use super::doc::DocSource;
 use super::ops::Author;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// The TUI acts as the signed-in user.
-    Ui,
-    /// `mmux mem` in a shell.
-    Cli,
-    /// A tool call arriving through the MCP server.
-    Mcp,
-}
-
-pub fn author(origin: Origin) -> Author {
-    match origin {
-        Origin::Ui => Author::user(),
-        Origin::Cli | Origin::Mcp => from_environment(),
-    }
+pub fn author() -> Author {
+    from_environment()
 }
 
 fn from_environment() -> Author {

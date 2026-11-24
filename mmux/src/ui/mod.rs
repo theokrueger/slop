@@ -73,6 +73,8 @@ pub struct PathPicker {
     pub selected: usize,
     /// Typed text, used both as a live filter and as a directly typed path.
     pub query: String,
+    pub pending: Option<Pending>,
+    pub show_hidden: bool,
 }
 
 impl PathPicker {
@@ -83,6 +85,8 @@ impl PathPicker {
             entries: Vec::new(),
             selected: 0,
             query: String::new(),
+            pending: None,
+            show_hidden: false,
         };
         picker.set_directories(directories);
         picker
@@ -118,6 +122,12 @@ impl PathPicker {
         query_is_path_like(self.query.trim())
     }
 
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.selected = 0;
+        self.refilter();
+    }
+
     /// Returns false when the query was already empty.
     pub fn pop_query(&mut self) -> bool {
         if self.query.pop().is_none() {
@@ -131,16 +141,23 @@ impl PathPicker {
     fn refilter(&mut self) {
         let query = self.query.trim();
         // An empty or path-like query shows every child directory; only a plain
-        // name query narrows the rows.
+        // name query narrows the rows. Typing a leading dot explicitly asks for
+        // hidden directories even when the toggle is off.
         let show_all = query.is_empty() || query_is_path_like(query);
+        let include_hidden = self.show_hidden || query.starts_with('.');
+        let is_visible = |path: &PathBuf| include_hidden || !is_hidden_directory(path);
         let mut entries = Vec::new();
         if query.is_empty() {
             entries.push(PathEntry::Current);
         } else if !show_all
-            && !self.directories.iter().any(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(query))
-            })
+            && !self
+                .directories
+                .iter()
+                .filter(|path| is_visible(path))
+                .any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(query))
+                })
         {
             entries.push(PathEntry::New {
                 name: query.to_owned(),
@@ -149,7 +166,7 @@ impl PathPicker {
         entries.extend(
             self.directories
                 .iter()
-                .filter(|path| show_all || directory_matches(path, query))
+                .filter(|path| is_visible(path) && (show_all || directory_matches(path, query)))
                 .map(|path| directory_entry(path.as_path())),
         );
         self.entries = entries;
@@ -202,6 +219,11 @@ fn directory_entry(path: &Path) -> PathEntry {
     }
 }
 
+fn is_hidden_directory(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
 fn query_is_path_like(query: &str) -> bool {
     query.contains('/') || query.starts_with('~') || query == "." || query == ".."
 }
@@ -239,6 +261,7 @@ pub enum PendingAction {
     ArchiveMemory(String),
     RestoreMemory(String),
     DeleteMemory(String),
+    DeleteDirectory(PathBuf),
 }
 
 #[derive(Debug, Clone, Default)]

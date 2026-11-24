@@ -219,7 +219,7 @@ impl Server {
         }
         let workspace = self.workspace(true)?;
         let mode = string_arg(args, "mode").unwrap_or_else(|| "create".into());
-        let author = super::identity::author(super::Origin::Mcp);
+        let author = super::identity::author();
 
         let doc = match mode.as_str() {
             "create" => {

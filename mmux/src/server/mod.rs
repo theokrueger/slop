@@ -289,7 +289,7 @@ impl Server {
         let Some(project) = self.session.active_project() else {
             return;
         };
-        let rects = project.geometry(content);
+        let rects = project.visible_geometry(content);
         let target = pane_at(&rects, mouse.column, mouse.row);
         let drag = self.clients.get(&id).and_then(|client| client.drag_pane);
         let (pane_id, rect) = match mouse.kind {
@@ -346,10 +346,7 @@ impl Server {
         else {
             return;
         };
-        let mouse_enabled = pane.with_screen(|screen| {
-            screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
-                && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
-        });
+        let mouse_enabled = pane_mouse_enabled(&pane);
         if !mouse_enabled {
             return;
         }
@@ -433,6 +430,13 @@ impl Server {
             Action::Focus(direction) => {
                 let content = self.content_area();
                 if self.session.focus_direction(direction, content) {
+                    self.resize();
+                    self.dirty = true;
+                }
+            }
+            Action::ToggleMonocle => {
+                if self.session.toggle_monocle() {
+                    self.resize();
                     self.dirty = true;
                 }
             }
@@ -452,7 +456,7 @@ impl Server {
             Action::CreateDirectory { parent, name } => {
                 self.create_directory(client, parent, &name)
             }
-            Action::DeleteDirectory => self.delete_directory(client),
+            Action::DeleteDirectory(path) => self.delete_directory(client, path),
             Action::ArchiveProject(id) => self.archive_project(client, id),
             Action::RestoreProject(id) => self.restore_project(client, id),
             Action::DeleteProject(id) => self.delete_project(client, id),
@@ -649,15 +653,7 @@ impl Server {
         self.set_status(client, format!("created directory {}", path.display()));
     }
 
-    fn delete_directory(&mut self, client: ClientId) {
-        let Some(path) = self
-            .path_picker(client)
-            .and_then(|picker| picker.selected_directory())
-            .map(Path::to_path_buf)
-        else {
-            self.set_error(client, "highlight a child directory to delete");
-            return;
-        };
+    fn delete_directory(&mut self, client: ClientId, path: PathBuf) {
         let cwd = self.path_picker(client).map(|picker| picker.cwd.clone());
         match remove_empty_directory(&path) {
             Ok(()) => {
@@ -1223,6 +1219,13 @@ impl Server {
             self.recompute_size();
         }
     }
+}
+
+fn pane_mouse_enabled(pane: &crate::session::pane::Pane) -> bool {
+    pane.with_screen(|screen| {
+        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+    })
 }
 
 fn pane_at(rects: &[(PaneId, Rect)], column: u16, row: u16) -> Option<(PaneId, Rect)> {
