@@ -19,7 +19,7 @@ use crate::protocol::{
     write_message,
 };
 use crate::session::layout::Direction;
-use crate::session::{PaneId, ProjectId, Session, SessionEvent, default_project_name};
+use crate::session::{PaneId, ProjectId, Session, SessionEvent, View, default_project_name};
 mod tty;
 
 use crate::ui::{
@@ -84,8 +84,9 @@ pub struct Server {
     editor: PaneIntegration,
     workspace_root: PathBuf,
     integration_warning: Option<String>,
-    view_size: (u16, u16),
-    memory_count: usize,
+    /// Memory document count per project, for the status bar of whichever
+    /// project a client is looking at.
+    memory_counts: HashMap<ProjectId, usize>,
     dirty: bool,
 }
 
@@ -100,14 +101,10 @@ impl Server {
         let integration_warning = integrations::check_all(&config)
             .into_iter()
             .find_map(|status| status.readiness.message());
-        let view_size = (config.terminal.rows, config.terminal.cols);
         let editor = PaneIntegration::parse(&config.memory.editor)
             .filter(|integration| integration.can_edit_files())
             .unwrap_or(PaneIntegration::Emacs);
-        let memory_count = memory
-            .as_ref()
-            .map_or(0, |memory| count_memories(&session, memory));
-        Self {
+        let mut server = Self {
             session,
             clients: HashMap::new(),
             next_client: 1,
@@ -117,10 +114,11 @@ impl Server {
             editor,
             workspace_root,
             integration_warning,
-            view_size,
-            memory_count,
+            memory_counts: HashMap::new(),
             dirty: true,
-        }
+        };
+        server.refresh_memory_counts();
+        server
     }
 
     /// Runs until SIGINT/SIGTERM, then saves and stops every pane.
@@ -193,6 +191,7 @@ impl Server {
                 let projects = self.session.projects();
                 let active = projects.iter().position(|project| project.active);
                 ui.start_projects(active, projects.len());
+                ui.view = self.session.default_view();
                 self.clients.insert(
                     id,
                     Client {
@@ -205,7 +204,6 @@ impl Server {
                         ui,
                     },
                 );
-                self.recompute_size();
                 self.dirty = true;
             }
             ControlEvent::Key { id, key } => {
@@ -214,8 +212,6 @@ impl Server {
                 };
                 let action = handle_key(&mut client.ui, &self.session, &key);
                 self.apply_action(id, action);
-                // A mode change can change the shared pane size.
-                self.recompute_size();
                 self.dirty = true;
             }
             ControlEvent::Paste { id, text } => {
@@ -224,7 +220,8 @@ impl Server {
                 };
                 match mode {
                     Mode::Normal => {
-                        if let Some(pane) = self.session.active_pane() {
+                        let view = self.view(id);
+                        if let Some(pane) = self.session.view_pane(&view) {
                             let bracketed = pane.with_screen(|screen| screen.bracketed_paste());
                             let payload = if bracketed {
                                 format!("\x1b[200~{text}\x1b[201~")
@@ -256,22 +253,65 @@ impl Server {
                     client.needs_redraw = true;
                     client.tty = Tty::default();
                 }
-                self.recompute_size();
-                // The client terminal changed size even if the shared view did not.
+                // The viewed project takes the new size; the most recent
+                // resize wins over any other client looking at it.
+                self.resize_client_project(id);
                 self.dirty = true;
             }
             ControlEvent::Gone { id } => {
                 self.clients.remove(&id);
-                self.recompute_size();
+                self.dirty = true;
             }
             ControlEvent::Mouse { id, mouse } => self.handle_mouse(id, mouse),
+        }
+    }
+
+    /// This client's resolved view. A client that has not chosen a project
+    /// follows the session default, which keeps single-client semantics.
+    fn view(&self, id: ClientId) -> View {
+        self.clients
+            .get(&id)
+            .map(|client| self.session.resolve(&client.ui.view))
+            .unwrap_or_default()
+    }
+
+    fn set_view(&mut self, id: ClientId, view: View) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.ui.view = view;
+        }
+    }
+
+    /// Records this client's terminal size as its project's size and applies
+    /// it to that project's panes. Other clients viewing the same project see
+    /// the same geometry, clipped or padded to their own terminal.
+    fn resize_client_project(&mut self, id: ClientId) -> bool {
+        let Some(client) = self.clients.get(&id) else {
+            return false;
+        };
+        let size = (client.rows, client.cols);
+        let Some(project) = self.session.resolve(&client.ui.view).project else {
+            return false;
+        };
+        self.session.set_project_view_size(project, size);
+        self.session.resize_project(project)
+    }
+
+    /// Reapplies `view`'s project size after this client changed its layout.
+    fn resize_view(&mut self, view: &View) {
+        if let Some(project) = view.project {
+            self.session.resize_project(project);
         }
     }
 
     fn handle_session(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::PaneOutput { pane } | SessionEvent::PaneStatus { pane } => {
-                if self.session.pane_is_active(pane) {
+                // Repaint when any attached client can see the pane's project.
+                let visible = self
+                    .clients
+                    .values()
+                    .any(|client| self.session.pane_visible_in(pane, &client.ui.view));
+                if visible {
                     self.dirty = true;
                 }
             }
@@ -285,11 +325,18 @@ impl Server {
         if mode != Mode::Normal {
             return;
         }
-        let content = self.content_area();
-        let Some(project) = self.session.active_project() else {
+        let view = self.view(id);
+        let Some(project_id) = view.project else {
             return;
         };
-        let rects = project.visible_geometry(content);
+        let Some(content) = self.session.project_content_area(project_id) else {
+            return;
+        };
+        let rects = self
+            .session
+            .project(project_id)
+            .map(|project| project.visible_geometry(content))
+            .unwrap_or_default();
         let target = pane_at(&rects, mouse.column, mouse.row);
         let drag = self.clients.get(&id).and_then(|client| client.drag_pane);
         let (pane_id, rect) = match mouse.kind {
@@ -297,7 +344,9 @@ impl Server {
                 let Some(hit) = target else {
                     return;
                 };
-                if self.session.focus_pane(hit.0) {
+                let mut view = view;
+                if self.session.focus_pane_in(&mut view, hit.0) {
+                    self.set_view(id, view);
                     self.dirty = true;
                 }
                 if mouse.button == MouseButton::Left
@@ -340,7 +389,7 @@ impl Server {
         }
         let Some(pane) = self
             .session
-            .active_project()
+            .project(project_id)
             .and_then(|project| project.panes.get(&pane_id))
             .cloned()
         else {
@@ -360,33 +409,12 @@ impl Server {
         }
     }
 
-    fn recompute_size(&mut self) {
-        // Only pane views constrain the shared geometry.
-        let rows = self
-            .clients
-            .values()
-            .filter(|client| !client.ui.mode.is_fullscreen())
-            .map(|client| client.rows)
-            .min()
-            .unwrap_or(self.view_size.0);
-        let cols = self
-            .clients
-            .values()
-            .filter(|client| !client.ui.mode.is_fullscreen())
-            .map(|client| client.cols)
-            .min()
-            .unwrap_or(self.view_size.1);
-        if (rows, cols) != self.view_size {
-            self.view_size = (rows, cols);
-            self.dirty = true;
-        }
-    }
-
     fn apply_action(&mut self, client: ClientId, action: Action) {
+        let mut view = self.view(client);
         match action {
             Action::None => {}
             Action::Forward(bytes) => {
-                if let Some(pane) = self.session.active_pane()
+                if let Some(pane) = self.session.view_pane(&view)
                     && let Err(err) = pane.write_input(&bytes)
                 {
                     tracing::debug!(error = %err, "could not write to pane");
@@ -396,55 +424,72 @@ impl Server {
             Action::SplitPane(direction) => {
                 if self
                     .session
-                    .split_focused(direction, PaneIntegration::Select)
+                    .split_focused_in(&mut view, direction, PaneIntegration::Select)
                     .is_some()
                 {
+                    self.set_view(client, view);
                     self.session.save();
-                    self.resize();
+                    self.resize_view(&view);
                     self.dirty = true;
                 } else {
                     self.set_error(client, "could not split the focused pane");
                 }
             }
             Action::MoveSelector { pane, delta } => {
-                if self.session.move_selector(pane, delta) {
+                if self.session.move_selector_in(&view, pane, delta) {
                     self.dirty = true;
                 }
             }
             Action::CommitSelector { pane, integration } => {
-                if self.session.choose_integration(pane, integration) {
+                if self
+                    .session
+                    .choose_integration_in(&mut view, pane, integration)
+                {
+                    self.set_view(client, view);
                     self.session.save();
-                    self.resize();
+                    self.resize_view(&view);
                     self.dirty = true;
                 } else {
                     self.set_error(client, "could not open the selected integration");
                 }
             }
             Action::ClosePane => {
-                if self.session.close_focused_pane() {
+                if self.session.close_focused_pane_in(&mut view) {
+                    self.set_view(client, view);
                     self.session.save();
-                    self.resize();
+                    self.resize_view(&view);
                     self.dirty = true;
                 }
             }
             Action::Focus(direction) => {
-                let content = self.content_area();
-                if self.session.focus_direction(direction, content) {
-                    self.resize();
+                let area = view
+                    .project
+                    .and_then(|project| self.session.project_content_area(project))
+                    .unwrap_or_default();
+                if self.session.focus_direction_in(&mut view, direction, area) {
+                    self.set_view(client, view);
                     self.dirty = true;
                 }
             }
             Action::ToggleMonocle => {
-                if self.session.toggle_monocle() {
-                    self.resize();
+                if self.session.toggle_monocle_in(&view) {
+                    self.resize_view(&view);
                     self.dirty = true;
                 }
             }
             Action::SwitchProject(id) => {
                 if self.session.switch_project(id) {
-                    self.refresh_memory_count();
+                    let focus = self.session.project(id).and_then(|project| project.focus);
+                    view = View::of(id, focus);
+                    self.set_view(client, view);
+                    // Opening a project makes this client its most recent size.
+                    if let Some(client) = self.clients.get(&client) {
+                        self.session
+                            .set_project_view_size(id, (client.rows, client.cols));
+                    }
+                    self.session.resize_project(id);
+                    self.refresh_memory_counts();
                     self.session.save();
-                    self.resize();
                     self.dirty = true;
                 }
             }
@@ -673,9 +718,16 @@ impl Server {
             .create_project(cwd, Some(name.to_owned()), PaneIntegration::Select)
         {
             Ok(project) => {
-                self.refresh_memory_count();
+                self.refresh_memory_counts();
                 self.session.save();
-                self.resize();
+                let focus = self.session.project(project.id).and_then(|p| p.focus);
+                let view = View::of(project.id, focus);
+                self.set_view(client, view);
+                if let Some(c) = self.clients.get(&client) {
+                    self.session
+                        .set_project_view_size(project.id, (c.rows, c.cols));
+                }
+                self.resize_view(&view);
                 if let Some(client) = self.clients.get_mut(&client) {
                     client.ui.reset_to_project();
                 }
@@ -740,7 +792,6 @@ impl Server {
             }
         };
         self.session.save();
-        self.resize();
         self.dirty = true;
         let live = self.session.projects().len();
         for other in self.clients.values_mut() {
@@ -757,15 +808,21 @@ impl Server {
             other.ui.switcher.selected = other.ui.switcher.selected.min(len.saturating_sub(1));
         }
         self.set_status(client, format!("archived project {}", record.name));
-        if self.session.active_project().is_none() {
-            for other in self.clients.values_mut() {
-                if other.ui.mode == Mode::Normal {
-                    other.ui.start_projects(None, 0);
-                }
+        // A client whose project just disappeared follows the session default.
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        for id in ids {
+            let view = self.view(id);
+            self.set_view(id, view);
+            let no_project = view.project.is_none();
+            if let Some(other) = self.clients.get_mut(&id)
+                && no_project
+                && other.ui.mode == Mode::Normal
+            {
+                other.ui.start_projects(None, 0);
             }
         }
         self.refresh_project_archives();
-        self.refresh_memory_count();
+        self.refresh_memory_counts();
     }
 
     fn load_archives(&mut self, client: ClientId) {
@@ -800,7 +857,7 @@ impl Server {
     fn load_archived_memory(&mut self, client: ClientId) {
         let Some(cwd) = self
             .session
-            .active_project()
+            .view_project(&self.view(client))
             .map(|project| project.cwd.clone())
         else {
             self.set_memory_error(client, "no active project");
@@ -858,9 +915,9 @@ impl Server {
     fn restore_project(&mut self, client: ClientId, id: uuid::Uuid) {
         match self.session.restore_archived(id) {
             Ok(project) => {
-                self.refresh_memory_count();
+                self.refresh_memory_counts();
                 self.session.save();
-                self.resize();
+                self.session.resize_project(project.id);
                 self.refresh_project_archives();
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.ui.switcher.archived = false;
@@ -912,7 +969,7 @@ impl Server {
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
                 self.select_memory(client, &doc.slug);
-                self.refresh_memory_count();
+                self.refresh_memory_counts();
                 self.set_status(client, format!("created memory {}", doc.slug));
                 self.dirty = true;
             }
@@ -928,7 +985,7 @@ impl Server {
             Ok(doc) => {
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
-                self.refresh_memory_count();
+                self.refresh_memory_counts();
                 self.set_status(client, format!("archived memory {}", doc.slug));
                 self.dirty = true;
             }
@@ -965,7 +1022,7 @@ impl Server {
                 self.reload_memory_for(client);
                 self.load_memory_preview_for(client);
                 self.select_memory(client, &doc.slug);
-                self.refresh_memory_count();
+                self.refresh_memory_counts();
                 self.set_status(client, format!("restored memory {}", doc.slug));
                 self.dirty = true;
             }
@@ -979,37 +1036,27 @@ impl Server {
                 reason: reason.to_owned(),
             });
         }
-        self.recompute_size();
         self.dirty = true;
     }
 
-    fn content_area(&self) -> Rect {
-        let (rows, cols) = self.view_size;
-        if rows >= 2 {
-            Rect::new(0, 0, cols, rows - 1)
-        } else {
-            Rect::new(0, 0, cols, rows)
+    /// Memory document counts per project, so the status bar can show the
+    /// count for whichever project each client is looking at.
+    fn refresh_memory_counts(&mut self) {
+        let Some(memory) = self.memory.clone() else {
+            return;
+        };
+        let mut counts = HashMap::new();
+        for project in self.session.projects() {
+            counts.insert(project.id, count_memories(&memory, &project.cwd));
         }
-    }
-
-    fn resize(&mut self) {
-        let content = self.content_area();
-        self.session.resize_active(content);
-    }
-
-    fn refresh_memory_count(&mut self) {
-        let count = self
-            .memory
-            .as_ref()
-            .map_or(0, |memory| count_memories(&self.session, memory));
-        if count != self.memory_count {
-            self.memory_count = count;
+        if counts != self.memory_counts {
+            self.memory_counts = counts;
             self.dirty = true;
         }
     }
 
     fn tick(&mut self) {
-        self.refresh_memory_count();
+        self.refresh_memory_counts();
         let memory_clients: Vec<ClientId> = self
             .clients
             .iter()
@@ -1047,7 +1094,7 @@ impl Server {
     fn memory_context(&mut self, id: ClientId, create: bool) -> Option<(Arc<Memory>, Workspace)> {
         let Some(cwd) = self
             .session
-            .active_project()
+            .view_project(&self.view(id))
             .map(|project| project.cwd.clone())
         else {
             self.set_memory_error(id, "no active project");
@@ -1119,16 +1166,18 @@ impl Server {
             );
             return;
         }
+        let mut view = self.view(client);
         if self
             .session
-            .split_focused_with_file(Direction::Right, self.editor, &path)
+            .split_focused_with_file_in(&mut view, Direction::Right, self.editor, &path)
             .is_none()
         {
             self.set_memory_error(client, "could not open the memory for editing");
             return;
         }
+        self.set_view(client, view);
         self.session.save();
-        self.resize();
+        self.resize_view(&view);
         self.dirty = true;
         if let Some(client) = self.clients.get_mut(&client) {
             client.ui.reset_to_project();
@@ -1172,31 +1221,27 @@ impl Server {
         if !self.dirty {
             return;
         }
-        let (rows, cols) = self.view_size;
-        let area = Rect::new(0, 0, cols, rows);
-        self.resize();
 
         let warning = self.integration_warning.clone();
         let mut failed = Vec::new();
         for (id, client) in self.clients.iter_mut() {
-            // There is no empty pane screen: when no project is active, the
-            // project listing is the root screen.
-            if self.session.active_project().is_none() && client.ui.mode == Mode::Normal {
+            let view = self.session.resolve(&client.ui.view);
+            // There is no empty pane screen: a client without a project sees
+            // the project listing instead.
+            if view.project.is_none() && client.ui.mode == Mode::Normal {
                 client.ui.start_projects(None, 0);
                 client.needs_redraw = true;
             }
-            // Full-screen panels use the client's own terminal size. Pane
-            // views use the shared minimum size so one PTY has one geometry.
-            let area = if client.ui.mode.is_fullscreen() {
-                Rect::new(0, 0, client.cols, client.rows)
-            } else {
-                area
-            };
+            let area = Rect::new(0, 0, client.cols, client.rows);
+            let memories = view
+                .project
+                .and_then(|id| self.memory_counts.get(&id).copied())
+                .unwrap_or(0);
             let rendered = ui::render(
                 &self.session,
                 &client.ui,
                 area,
-                self.memory_count,
+                memories,
                 warning.as_deref(),
             );
             let data = client
@@ -1214,10 +1259,6 @@ impl Server {
             self.clients.remove(&id);
         }
         self.dirty = false;
-        // Removing a client can change the shared size; leave `dirty` set then.
-        if !self.clients.is_empty() {
-            self.recompute_size();
-        }
     }
 }
 
@@ -1287,12 +1328,9 @@ fn remove_empty_directory(path: &Path) -> Result<(), String> {
     std::fs::remove_dir(path).map_err(|err| format!("could not delete {}: {err}", path.display()))
 }
 
-fn count_memories(session: &Session, memory: &Memory) -> usize {
-    let Some(project) = session.active_project() else {
-        return 0;
-    };
+fn count_memories(memory: &Memory, cwd: &Path) -> usize {
     memory
-        .workspace_view(&project.cwd)
+        .workspace_view(cwd)
         .map(|workspace| memory.doc_count(&workspace))
         .unwrap_or(0)
 }

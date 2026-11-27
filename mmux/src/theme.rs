@@ -1,7 +1,29 @@
 use serde::{Deserialize, Serialize};
 
-/// The global mmux accent color (status bar, focus border, menu selection).
-pub const ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0xaa, 0x75, 0x9f);
+/// The global mmux accent color (status bar, menu selection, focused border).
+/// Components are kept apart so derived shades can be computed at compile time.
+const ACCENT_RGB: (u8, u8, u8) = (0xaa, 0x75, 0x9f);
+
+pub const ACCENT: ratatui::style::Color =
+    ratatui::style::Color::Rgb(ACCENT_RGB.0, ACCENT_RGB.1, ACCENT_RGB.2);
+
+/// Two-thirds of `value`, in const context (the intermediate product needs
+/// more than eight bits).
+const fn two_thirds(value: u8) -> u8 {
+    (value as u16 * 2 / 3) as u8
+}
+
+/// The focused pane's separator: two-thirds of the way from black to
+/// [`ACCENT`], derived at compile time so the highlight cannot drift from the
+/// palette. `#714e6a`.
+pub const FOCUS_BORDER: ratatui::style::Color = {
+    const RGB: (u8, u8, u8) = (
+        two_thirds(ACCENT_RGB.0),
+        two_thirds(ACCENT_RGB.1),
+        two_thirds(ACCENT_RGB.2),
+    );
+    ratatui::style::Color::Rgb(RGB.0, RGB.1, RGB.2)
+};
 
 /// Appearance. Fixed for the whole session because panes may start before a
 /// client connects and applications query terminal colors at startup.
@@ -85,6 +107,12 @@ pub fn palette(appearance: Appearance) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_border_is_two_thirds_of_the_accent() {
+        assert_eq!(ACCENT, ratatui::style::Color::Rgb(0xaa, 0x75, 0x9f));
+        assert_eq!(FOCUS_BORDER, ratatui::style::Color::Rgb(0x71, 0x4e, 0x6a));
+    }
 
     #[test]
     fn xterm_color_format_doubles_components() {

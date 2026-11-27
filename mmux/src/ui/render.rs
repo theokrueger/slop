@@ -10,8 +10,8 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Wid
 
 use crate::integrations::PaneIntegration;
 use crate::memory::DocKind;
-use crate::session::{Project, Session};
-use crate::theme::ACCENT;
+use crate::session::{PaneId, Project, Session};
+use crate::theme::{ACCENT, FOCUS_BORDER};
 use crate::ui::{Mode, Rendered, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
@@ -64,74 +64,122 @@ fn short_hostname() -> String {
 pub fn render(
     session: &Session,
     ui: &UiState,
-    area: Rect,
+    screen: Rect,
     memories: usize,
     integration_warning: Option<&str>,
 ) -> Rendered {
-    let mut buffer = Buffer::empty(area);
-    let mut cursor = None;
-    if area.height == 0 || area.width == 0 {
-        return Rendered { buffer, cursor };
+    let mut buffer = Buffer::empty(screen);
+    if screen.height == 0 || screen.width == 0 {
+        return Rendered {
+            buffer,
+            cursor: None,
+        };
     }
+    let (screen_content, screen_status) = split_status(screen);
 
-    let (content, status) = if area.height >= 2 {
-        (
-            Rect::new(area.x, area.y, area.width, area.height - 1),
-            Some(Rect::new(area.x, area.y + area.height - 1, area.width, 1)),
-        )
-    } else {
-        (area, None)
-    };
-
-    // Panels replace the panes.
+    // Panels replace the panes and use this client's own terminal size.
     if ui.mode.is_fullscreen() {
-        cursor = match ui.mode {
+        let cursor = match ui.mode {
             Mode::Projects => {
-                render_projects(ui, session, content, &mut buffer);
+                render_projects(ui, session, screen_content, &mut buffer);
                 None
             }
             Mode::PathPicker => {
-                render_path_picker(ui, content, &mut buffer);
+                render_path_picker(ui, screen_content, &mut buffer);
                 None
             }
             Mode::Memory => {
-                render_memory(ui, session, content, &mut buffer, integration_warning);
+                render_memory(
+                    ui,
+                    session,
+                    screen_content,
+                    &mut buffer,
+                    integration_warning,
+                );
                 None
             }
             Mode::Help => {
-                render_help(ui, content, &mut buffer);
+                render_help(ui, screen_content, &mut buffer);
                 None
             }
-            Mode::Prompt => render_prompt(ui, content, &mut buffer),
+            Mode::Prompt => render_prompt(ui, screen_content, &mut buffer),
             Mode::Normal => None,
         };
-        if let Some(status) = status {
+        if let Some(status) = screen_status {
             render_status(ui, session, memories, status, &mut buffer);
         }
         return Rendered { buffer, cursor };
     }
 
-    if let Some(project) = session.active_project() {
+    // Pane views use the project's recorded size, not this client's terminal:
+    // two clients viewing one project must agree on the pane geometry. The
+    // most recent resize wins; a smaller client sees the top-left of it and a
+    // larger one gets blank space around it.
+    let view = session.resolve(&ui.view);
+    let mut cursor = None;
+    if let Some(project) = session.view_project(&view) {
         if project.layout.is_some() {
-            render_project(project, session, content, &mut buffer, &mut cursor, ui.mode);
+            let geometry = session
+                .project_content_area(project.id)
+                .unwrap_or(screen_content);
+            let mut panes = Buffer::empty(geometry);
+            render_project(
+                project,
+                session,
+                view.focus,
+                geometry,
+                &mut panes,
+                &mut cursor,
+                ui.mode,
+            );
+            copy_cells(&mut buffer, &panes);
         } else {
-            render_message(&mut buffer, content, "No panes. C-v 2 to open one.");
+            render_message(&mut buffer, screen_content, "No panes. C-v 2 to open one.");
         }
     }
 
     if ui.prefix {
         cursor = None;
     }
-    if let Some(status) = status {
+    // Keep the cursor on this client's terminal, not the project's layout.
+    if cursor.is_some_and(|(x, y)| x >= screen.width || y >= screen.height) {
+        cursor = None;
+    }
+    if let Some(status) = screen_status {
         render_status(ui, session, memories, status, &mut buffer);
     }
 
     Rendered { buffer, cursor }
 }
 
+fn split_status(area: Rect) -> (Rect, Option<Rect>) {
+    if area.height >= 2 {
+        (
+            Rect::new(area.x, area.y, area.width, area.height - 1),
+            Some(Rect::new(area.x, area.y + area.height - 1, area.width, 1)),
+        )
+    } else {
+        (area, None)
+    }
+}
+
+/// Copies the overlapping top-left region of `src` onto `dst`.
+fn copy_cells(dst: &mut Buffer, src: &Buffer) {
+    let width = dst.area.width.min(src.area.width);
+    let height = dst.area.height.min(src.area.height);
+    for y in 0..height {
+        for x in 0..width {
+            if let Some(target) = dst.cell_mut((x, y)) {
+                *target = src[(x, y)].clone();
+            }
+        }
+    }
+}
+
 fn render_project(
     project: &Project,
     session: &Session,
+    focus: Option<PaneId>,
     area: Rect,
     buffer: &mut Buffer,
     cursor: &mut Option<(u16, u16)>,
@@ -141,45 +189,20 @@ fn render_project(
     for (pane_id, rect) in &rects {
         if let Some(pane) = project.panes.get(pane_id) {
             render_pane(pane, *rect, buffer);
-            if mode == Mode::Normal && project.focus == Some(*pane_id) {
+            if mode == Mode::Normal && focus == Some(*pane_id) {
                 *cursor = pane_cursor(pane, *rect);
             }
         } else if let Some(selector) = project.selector(*pane_id) {
-            let focused = mode == Mode::Normal && project.focus == Some(*pane_id);
+            let focused = mode == Mode::Normal && focus == Some(*pane_id);
             render_selector(selector, session.shell(), *rect, buffer, focused);
         }
     }
-    draw_pane_borders(&rects, project.focus, area, buffer);
-}
-
-/// How a straight run of the focused pane's border points back at it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FocusArrow {
-    /// Top edge: points down into the pane.
-    Down,
-    /// Bottom edge: points up into the pane.
-    Up,
-    /// Left edge: points right into the pane.
-    Right,
-    /// Right edge: points left into the pane.
-    Left,
-}
-
-impl FocusArrow {
-    fn symbol(self) -> &'static str {
-        match self {
-            Self::Down => "v",
-            Self::Up => "^",
-            Self::Right => ">",
-            Self::Left => "<",
-        }
-    }
+    draw_pane_borders(&rects, focus, area, buffer);
 }
 
 /// Borders occupy only the gaps between panes, never the screen edge. The
-/// focused pane's border wins on shared edges, and its straight runs become
-/// arrows that point at the focused pane. Corners and junctions keep their
-/// plain glyphs so the grid still reads as a grid.
+/// focused pane's border wins on shared edges and is drawn as a solid band,
+/// which is the focus cue; every border keeps its plain glyph.
 fn draw_pane_borders(
     rects: &[(crate::session::PaneId, Rect)],
     focus: Option<crate::session::PaneId>,
@@ -189,7 +212,7 @@ fn draw_pane_borders(
     let content: Vec<Rect> = rects.iter().map(|(_, rect)| *rect).collect();
     let area_right = area.x.saturating_add(area.width);
     let area_bottom = area.y.saturating_add(area.height);
-    let mut borders: HashMap<(u16, u16), (Color, Option<FocusArrow>)> = HashMap::new();
+    let mut borders: HashMap<(u16, u16), Color> = HashMap::new();
     let inside_content = |x: u16, y: u16| {
         content.iter().any(|rect| {
             x >= rect.x
@@ -198,68 +221,75 @@ fn draw_pane_borders(
                 && y < rect.y.saturating_add(rect.height)
         })
     };
-    let mut add = |x: u16, y: u16, color: Color, arrow: Option<FocusArrow>| {
+    let mut add = |x: u16, y: u16, color: Color| {
         if x < area_right && y < area_bottom && !inside_content(x, y) {
-            let entry = borders.entry((x, y)).or_insert((color, arrow));
-            if color == ACCENT {
-                *entry = (ACCENT, arrow);
+            let entry = borders.entry((x, y)).or_insert(color);
+            if color == FOCUS_BORDER {
+                *entry = FOCUS_BORDER;
             }
         }
     };
 
     for (pane_id, rect) in rects {
-        let focused = Some(*pane_id) == focus;
-        let color = if focused { ACCENT } else { INACTIVE_BORDER };
-        let arrow = |side: FocusArrow| focused.then_some(side);
+        let color = if Some(*pane_id) == focus {
+            FOCUS_BORDER
+        } else {
+            INACTIVE_BORDER
+        };
         let bottom = rect.y.saturating_add(rect.height);
         let right = rect.x.saturating_add(rect.width);
         if rect.y > area.y {
             for x in rect.x..right {
-                add(x, rect.y - 1, color, arrow(FocusArrow::Down));
+                add(x, rect.y - 1, color);
             }
         }
         if bottom < area_bottom {
             for x in rect.x..right {
-                add(x, bottom, color, arrow(FocusArrow::Up));
+                add(x, bottom, color);
             }
         }
         if rect.x > area.x {
             for y in rect.y..bottom {
-                add(rect.x - 1, y, color, arrow(FocusArrow::Right));
+                add(rect.x - 1, y, color);
             }
         }
         if right < area_right {
             for y in rect.y..bottom {
-                add(right, y, color, arrow(FocusArrow::Left));
+                add(right, y, color);
             }
         }
         // Outer corners are not covered by the edge loops; claim them when
         // both adjacent gaps exist so separator crossings and the focused
         // pane's corners get the right color.
         if rect.x > area.x && rect.y > area.y {
-            add(rect.x - 1, rect.y - 1, color, None);
+            add(rect.x - 1, rect.y - 1, color);
         }
         if right < area_right && rect.y > area.y {
-            add(right, rect.y - 1, color, None);
+            add(right, rect.y - 1, color);
         }
         if rect.x > area.x && bottom < area_bottom {
-            add(rect.x - 1, bottom, color, None);
+            add(rect.x - 1, bottom, color);
         }
         if right < area_right && bottom < area_bottom {
-            add(right, bottom, color, None);
+            add(right, bottom, color);
         }
     }
 
     let cells: HashSet<(u16, u16)> = borders.keys().copied().collect();
-    for ((x, y), (color, arrow)) in borders {
-        let base = border_symbol((x, y), &cells);
-        let symbol = match (base, arrow) {
-            ("-" | "|", Some(arrow)) => arrow.symbol(),
-            _ => base,
-        };
+    for ((x, y), color) in borders {
+        let symbol = border_symbol((x, y), &cells);
         if let Some(cell) = buffer.cell_mut((x, y)) {
             cell.set_symbol(symbol);
-            cell.set_style(Style::default().fg(color));
+            // The focused separator is a solid band with white glyphs;
+            // inactive separators stay muted lines.
+            // The focused separator is a solid band: the glyphs are painted
+            // in the background color so the line disappears into the fill.
+            let style = if color == FOCUS_BORDER {
+                Style::default().fg(FOCUS_BORDER).bg(FOCUS_BORDER)
+            } else {
+                Style::default().fg(color)
+            };
+            cell.set_style(style);
         }
     }
 }
@@ -386,8 +416,9 @@ fn render_status(
         }
     }
 
+    let view = session.resolve(&ui.view);
     let project = session
-        .active_project()
+        .view_project(&view)
         .map(|project| project.name.as_str())
         .unwrap_or("projects");
     let active = active_label(ui, session);
@@ -408,7 +439,7 @@ fn render_status(
     let available = area.width.saturating_sub(left_len + 1) as usize;
     let mut right = ui.status.clone().unwrap_or_default();
     if session
-        .active_project()
+        .view_project(&view)
         .is_some_and(|project| project.monocle)
     {
         if !right.is_empty() {
@@ -449,10 +480,11 @@ fn active_label(ui: &UiState, session: &Session) -> String {
         }
         .to_owned(),
         Mode::Normal => {
-            let Some(project) = session.active_project() else {
+            let view = session.resolve(&ui.view);
+            let Some(project) = session.view_project(&view) else {
                 return "no project".to_owned();
             };
-            let Some(focus) = project.focus else {
+            let Some(focus) = view.focus else {
                 return "no pane".to_owned();
             };
             let index = project
@@ -637,6 +669,7 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
     render_header(buffer, chunks[0], &header);
 
     let projects = session.projects();
+    let view = session.resolve(&ui.view);
     let mut items = Vec::new();
     if ui.switcher.archived {
         for project in ui
@@ -656,7 +689,11 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
             .iter()
             .filter(|project| crate::ui::project_visible(project, &ui.switcher.filter))
         {
-            let marker = if project.active { "*" } else { " " };
+            let marker = if Some(project.id) == view.project {
+                "*"
+            } else {
+                " "
+            };
             items.push(ListItem::new(format!(
                 " {marker} {:<24}  {}  ({} panes)",
                 project.name,
@@ -1070,25 +1107,27 @@ mod tests {
         // Left and right columns meet at x=39. The upper pair is inactive;
         // the lower pair shares the focused pane's border.
         assert_eq!(buffer[(39, 0)].fg, INACTIVE_BORDER);
-        assert_eq!(buffer[(39, 20)].fg, ACCENT);
-        // Straight runs around the focused pane point at it: the top edge
-        // points down, the right edge points left.
-        assert_eq!(buffer[(10, 11)].fg, ACCENT);
-        assert_eq!(buffer[(10, 11)].symbol(), "v");
-        assert_eq!(buffer[(38, 11)].symbol(), "v");
-        assert_eq!(buffer[(39, 20)].symbol(), "<");
-        // The border between the two inactive right panes stays muted and
-        // keeps the plain characters.
+        assert_eq!(buffer[(39, 0)].bg, Color::Reset);
+        assert_eq!(buffer[(39, 20)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 20)].fg, FOCUS_BORDER);
+        // The focused separator is a solid band; its glyphs are invisible.
+        assert_eq!(buffer[(10, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(10, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(10, 11)].symbol(), "-");
+        assert_eq!(buffer[(38, 11)].symbol(), "-");
+        assert_eq!(buffer[(39, 20)].symbol(), "|");
+        // The border between the two inactive right panes stays muted.
         assert_eq!(buffer[(60, 11)].fg, INACTIVE_BORDER);
+        assert_eq!(buffer[(60, 11)].bg, Color::Reset);
         assert_eq!(buffer[(60, 11)].symbol(), "-");
         assert_eq!(buffer[(39, 0)].symbol(), "|");
-        // The separator crossing is a real junction, not a hole, and keeps
-        // its junction glyph rather than an arrow.
-        assert_eq!(buffer[(39, 11)].fg, ACCENT);
-        assert_ne!(buffer[(39, 11)].symbol(), " ");
-        assert_ne!(buffer[(39, 11)].symbol(), "<");
+        // The separator crossing is a real junction, not a hole.
+        assert_eq!(buffer[(39, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 11)].symbol(), "+");
         // The screen edge is not a border.
-        assert_ne!(buffer[(0, 0)].fg, ACCENT);
+        assert_ne!(buffer[(0, 0)].fg, FOCUS_BORDER);
+        assert_ne!(buffer[(0, 0)].bg, FOCUS_BORDER);
         assert_ne!(buffer[(0, 0)].fg, INACTIVE_BORDER);
 
         session.shutdown();
@@ -1096,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_border_arrows_point_into_the_pane() {
+    fn focused_border_is_a_highlighted_band() {
         use crate::session::layout::Direction;
 
         let (dir, mut session) = session();
@@ -1112,14 +1151,17 @@ mod tests {
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let buffer = &rendered.buffer;
 
-        // The focused upper-right pane: the shared vertical divider points
-        // right into it, the divider below it points up.
-        assert_eq!(buffer[(39, 5)].fg, ACCENT);
-        assert_eq!(buffer[(39, 5)].symbol(), ">");
-        assert_eq!(buffer[(60, 11)].fg, ACCENT);
-        assert_eq!(buffer[(60, 11)].symbol(), "^");
-        // A divider between two inactive panes keeps plain characters.
+        // The focused upper-right pane's separators are solid bands: glyph and
+        // background share one color, so the line itself is not visible.
+        assert_eq!(buffer[(39, 5)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 5)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 5)].symbol(), "|");
+        assert_eq!(buffer[(60, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(60, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(60, 11)].symbol(), "-");
+        // A divider between two inactive panes keeps the muted style.
         assert_eq!(buffer[(39, 20)].fg, INACTIVE_BORDER);
+        assert_eq!(buffer[(39, 20)].bg, Color::Reset);
         assert_eq!(buffer[(39, 20)].symbol(), "|");
 
         session.shutdown();
@@ -1145,11 +1187,14 @@ mod tests {
 
         // The focused bottom-left pane's top-right corner sits at the crossing
         // with the divider; it must not be left blank or muted.
-        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_eq!(buffer[(39, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
         assert_eq!(buffer[(39, 11)].symbol(), "+");
-        assert_eq!(buffer[(38, 11)].fg, ACCENT);
-        assert_eq!(buffer[(38, 11)].symbol(), "v");
+        assert_eq!(buffer[(38, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(38, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(38, 11)].symbol(), "-");
         assert_eq!(buffer[(39, 10)].fg, INACTIVE_BORDER);
+        assert_eq!(buffer[(39, 10)].bg, Color::Reset);
         assert_eq!(buffer[(39, 10)].symbol(), "|");
 
         session.shutdown();
@@ -1276,6 +1321,33 @@ mod tests {
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let (x, y) = rendered.cursor.unwrap();
         assert!(x < 80 && y < 24);
+        drop(dir);
+    }
+
+    #[test]
+    fn a_client_view_is_clipped_to_its_own_terminal() {
+        let (dir, mut session) = session();
+        let project = session.active_project().unwrap().id;
+
+        // The project is wider and taller than this client: the client sees
+        // its top-left, and the status bar stays on the client's last row.
+        session.set_project_view_size(project, (30, 100));
+        session.resize_project(project);
+        let ui = UiState::new(dir.path().to_path_buf());
+        let screen = Rect::new(0, 0, 60, 20);
+        let rendered = render(&session, &ui, screen, 0, None);
+        assert_eq!(rendered.buffer.area, screen);
+        assert_eq!(rendered.buffer[(0, 19)].bg, ACCENT);
+        assert_ne!(rendered.buffer[(0, 0)].bg, ACCENT);
+
+        // A client larger than the project pads instead of stretching panes.
+        session.set_project_view_size(project, (10, 30));
+        session.resize_project(project);
+        let rendered = render(&session, &ui, screen, 0, None);
+        assert_eq!(rendered.buffer[(0, 19)].bg, ACCENT);
+        assert_eq!(rendered.buffer[(50, 5)].symbol(), " ");
+
+        session.shutdown();
         drop(dir);
     }
 

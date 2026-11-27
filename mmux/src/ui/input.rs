@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::integrations::PaneIntegration;
 use crate::protocol::{KeyCodeMsg, KeyEventMsg};
 use crate::session::layout::Direction;
-use crate::session::{PaneId, ProjectId, Session};
+use crate::session::{PaneId, ProjectId, Session, View};
 use crate::ui::{
     Mode, Pending, PendingAction, Prompt, PromptKind, PromptTarget, UiState,
     archived_project_visible, project_visible,
@@ -99,9 +99,9 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
     }
     // A selector pane owns the keys while it has focus.
     if ui.mode == Mode::Normal
-        && let Some(pane) = session.focused_selector()
+        && let Some(pane) = session.view_focused_selector(&ui.view)
     {
-        return handle_selector(session, pane, key);
+        return handle_selector(session, &ui.view, pane, key);
     }
     match ui.mode {
         Mode::Normal => handle_normal(key),
@@ -428,12 +428,12 @@ fn handle_help(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     Action::None
 }
 
-fn handle_selector(session: &Session, pane: PaneId, key: &KeyEventMsg) -> Action {
+fn handle_selector(session: &Session, view: &View, pane: PaneId, key: &KeyEventMsg) -> Action {
     if let Some(delta) = selection_delta(key) {
         return Action::MoveSelector { pane, delta };
     }
     if matches!(key.code, KeyCodeMsg::Enter) {
-        let selected = session.selector_selected(pane).unwrap_or(0);
+        let selected = session.view_selector_selected(view, pane).unwrap_or(0);
         let integration = PaneIntegration::ALL[selected.min(PaneIntegration::ALL.len() - 1)];
         return Action::CommitSelector { pane, integration };
     }
@@ -752,14 +752,17 @@ fn pending_memory_rename(ui: &UiState) -> Option<Prompt> {
 
 fn default_dir(ui: &UiState, session: &Session) -> String {
     session
-        .active_project()
+        .view_project(&session.resolve(&ui.view))
         .map(|project| project.cwd.to_string_lossy().into_owned())
         .unwrap_or_else(|| ui.default_project_dir.to_string_lossy().into_owned())
 }
 
 fn show_projects(ui: &mut UiState, session: &Session) {
     let projects = session.projects();
-    let active = projects.iter().position(|project| project.active);
+    let view = session.resolve(&ui.view);
+    let active = projects
+        .iter()
+        .position(|project| Some(project.id) == view.project);
     ui.open_projects(active, projects.len());
 }
 

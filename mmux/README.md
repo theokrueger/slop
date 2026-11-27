@@ -4,12 +4,16 @@ A persistent, tmux-like TUI multiplexer for running agents.
 
 mmux keeps PTYs, terminal state, and projects in a long-lived user daemon.
 Closing the TUI never interrupts the agents, shells, or editors running inside
-it, and several terminals can attach to the same session at once.
+it, and several terminals can attach to the same session at once, each on its
+own project and pane.
 
 - One shared mmux session, like a tmux server. Running `mmux` attaches to the
   daemon started by the service; it never starts one itself.
 - Multiple projects, each with its own working directory, pane layout, and
   project memory.
+- Several attached clients work independently: each has its own project, focused
+  pane, and UI screen, so one terminal can edit project A while another edits
+  project B. Panes stay shared per project.
 - A simple, minimal TUI rendered with ratatui. The daemon owns the screen and
   sends per-client terminal updates over a Unix socket, the way tmux does.
 - Emacs-style `C-v` prefix for multiplexer commands; in a terminal pane,
@@ -139,9 +143,11 @@ Selecting a project from the switcher always starts a fresh stack with that
 project's pane screen.
 
 Pane borders are one cell wide and exist only between panes, never on the screen
-edge. The focused pane's border is the accent color `#aa759f`; inactive
-pane borders are
-`#657b83`.
+edge. The focused pane's border is a solid band two-thirds of the way from
+black to the accent color (`#714e6a`, derived from `#aa759f` at compile time);
+its glyphs are drawn in the band color too, so no `-`, `|` or `+` shows through.
+Inactive pane borders are plain `#657b83` lines. That highlight alone marks the
+focus.
 
 The project switcher, memory panel, help dialog, and new-project path picker
 fill the screen above the persistent status bar; they are not floating modals.
@@ -295,18 +301,22 @@ has focus: `pane <n>` for a terminal pane, `project path` for the new-project
 path picker, `project name` for the naming prompt, `projects`, `memories`,
 `help`, and prompt screens such as `new directory` or `rename memory`. It is
 `prefix` while the `C-v` prefix is pending, and `no project` or `no pane` when
-nothing is focused. `<N>` is the number of live memory documents for the active
-project, written as `1 memory` or `4 memories`. The transient status message is
-right-aligned, and `[monocle]` is appended at the far right while monocle mode
-is active.
+nothing is focused. `<N>` is the number of live memory documents for the
+project that client is viewing, written as `1 memory` or `4 memories`. The
+transient status message is right-aligned, and `[monocle]` is appended at the
+far right while monocle mode is active.
 
 ## How sessions behave
 
 - PTYs, panes, terminal state, and projects live in the daemon. A client socket
   is only a viewer and input forwarder.
 - Disconnecting all clients pauses nothing. Reconnecting triggers a full redraw.
-- Multiple clients share the same screen and focus, like attaching to the same
-  tmux session. When their terminal sizes differ, the smallest size is used.
+- Multiple clients work independently. Each has its own project, focused pane,
+  and full-screen panel, so two terminals can drive two projects (or two panes
+  of one project) at the same time.
+- Pane geometry is per project, not per client: the most recent resize wins.
+  Both clients viewing one project share that size; a smaller terminal shows the
+  top-left of it and a larger one gets blank space around it.
 - Programs in panes are restarted when they exit. Stopping the daemon terminates
   every pane; the next start restores project definitions and starts fresh panes
   in their saved working directories.

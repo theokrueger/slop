@@ -549,6 +549,116 @@ async fn end_to_end_session_lifecycle() {
 }
 
 #[tokio::test]
+async fn attached_clients_view_and_size_projects_independently() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    let alpha_dir = root.path().join("alpha");
+    let beta_dir = root.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+
+    // The first client creates two projects and ends up viewing beta.
+    let mut one = TestClient::connect(&daemon.socket, 30, 90).await;
+    create_project(&mut one, &alpha_dir).await;
+    mark_started(&mut one).await;
+    create_project(&mut one, &beta_dir).await;
+    assert!(
+        one.wait_for_text("[pane 0]", Duration::from_secs(5)).await,
+        "{}",
+        one.screen.text()
+    );
+
+    // A second client attaches and opens the other project.
+    let mut two = TestClient::connect(&daemon.socket, 30, 90).await;
+    assert!(
+        two.wait_for_text("[projects]", Duration::from_secs(5))
+            .await,
+        "{}",
+        two.screen.text()
+    );
+    two.key(KeyCodeMsg::Up).await;
+    two.key(KeyCodeMsg::Enter).await;
+    assert!(
+        two.wait_for_text("[pane 0]", Duration::from_secs(5)).await,
+        "{}",
+        two.screen.text()
+    );
+
+    // Typing reaches only the pane of the client's own project.
+    one.chars("printf 'BETA_ONLY\\n'").await;
+    one.key(KeyCodeMsg::Enter).await;
+    assert!(
+        one.wait_for_text("BETA_ONLY", Duration::from_secs(10))
+            .await,
+        "{}",
+        one.screen.text()
+    );
+    two.chars("printf 'ALPHA_ONLY\\n'").await;
+    two.key(KeyCodeMsg::Enter).await;
+    assert!(
+        two.wait_for_text("ALPHA_ONLY", Duration::from_secs(10))
+            .await,
+        "{}",
+        two.screen.text()
+    );
+    assert!(
+        !two.screen.text().contains("BETA_ONLY"),
+        "{}",
+        two.screen.text()
+    );
+    assert!(
+        !one.screen.text().contains("ALPHA_ONLY"),
+        "{}",
+        one.screen.text()
+    );
+
+    // A resize only affects the project that client is viewing.
+    one.resize(20, 60).await;
+    one.chars("stty size").await;
+    one.key(KeyCodeMsg::Enter).await;
+    assert!(
+        one.wait_for_text("19 60", Duration::from_secs(10)).await,
+        "{}",
+        one.screen.text()
+    );
+    two.chars("stty size").await;
+    two.key(KeyCodeMsg::Enter).await;
+    assert!(
+        two.wait_for_text("29 90", Duration::from_secs(10)).await,
+        "{}",
+        two.screen.text()
+    );
+
+    // When both clients view beta, the most recent resize wins; the smaller
+    // client sees the same geometry clipped to its own terminal.
+    open_projects(&mut two).await;
+    two.key(KeyCodeMsg::Down).await;
+    two.key(KeyCodeMsg::Enter).await;
+    assert!(
+        two.wait_for_text("BETA_ONLY", Duration::from_secs(10))
+            .await,
+        "{}",
+        two.screen.text()
+    );
+    two.chars("stty size").await;
+    two.key(KeyCodeMsg::Enter).await;
+    assert!(
+        two.wait_for_text("29 90", Duration::from_secs(10)).await,
+        "{}",
+        two.screen.text()
+    );
+    assert!(
+        one.wait_for_text("29 90", Duration::from_secs(10)).await,
+        "the smaller client should see the project's new geometry: {}",
+        one.screen.text()
+    );
+
+    daemon.terminate();
+}
+
+#[tokio::test]
 async fn path_picker_creates_and_deletes_empty_directories() {
     let root = tempfile::TempDir::new().unwrap();
     write_config(root.path());

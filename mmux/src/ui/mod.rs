@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::memory::DocSummary;
 use crate::memory::ops::ArchivedSummary;
-use crate::session::{ProjectId, ProjectSummary};
+use crate::session::{ProjectId, ProjectSummary, View};
 
 pub use input::Action;
 pub use input::handle_key;
@@ -377,6 +377,9 @@ impl Prompt {
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub mode: Mode,
+    /// This client's own project and pane. Two clients may look at the same
+    /// project or at different ones at the same time.
+    pub view: View,
     pub switcher: ProjectSwitcher,
     pub path_picker: Option<PathPicker>,
     pub memory: MemoryPanel,
@@ -393,6 +396,7 @@ impl UiState {
     pub fn new(default_project_dir: PathBuf) -> Self {
         Self {
             mode: Mode::Normal,
+            view: View::default(),
             switcher: ProjectSwitcher::default(),
             path_picker: None,
             memory: MemoryPanel::default(),

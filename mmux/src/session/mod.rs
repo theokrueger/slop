@@ -50,6 +50,27 @@ impl PaneId {
     }
 }
 
+/// One client's independent view into the shared session.
+///
+/// Projects and panes are shared daemon state; which project and which pane a
+/// client looks at is not. Two attached clients can therefore work in
+/// different projects — or in different panes of the same project — at the
+/// same time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct View {
+    pub project: Option<ProjectId>,
+    pub focus: Option<PaneId>,
+}
+
+impl View {
+    pub fn of(project: ProjectId, focus: Option<PaneId>) -> Self {
+        Self {
+            project: Some(project),
+            focus,
+        }
+    }
+}
+
 /// Events produced by background pane threads.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -110,6 +131,9 @@ pub struct Project {
     /// leaf in the layout and have no PTY until an integration is chosen.
     pub selectors: HashMap<PaneId, Selector>,
     pub focus: Option<PaneId>,
+    /// Full terminal size most recently reported by a client viewing this
+    /// project. Panes share one geometry, so the last resize wins.
+    pub view_size: (u16, u16),
     /// Render only the focused pane, filling the content area.
     pub monocle: bool,
 }
@@ -361,6 +385,7 @@ impl Session {
             panes,
             selectors,
             focus,
+            view_size: self.config.default_size,
             monocle: false,
         });
         Ok(project_id)
@@ -439,15 +464,95 @@ impl Session {
     }
 
     pub fn active_project(&self) -> Option<&Project> {
-        self.active.and_then(|id| self.project(id))
-    }
-
-    fn active_project_mut(&mut self) -> Option<&mut Project> {
-        self.active.and_then(|id| self.project_mut(id))
+        self.view_project(&self.default_view())
     }
 
     pub fn active_pane(&self) -> Option<Arc<Pane>> {
-        self.active_project().and_then(Project::focus_pane)
+        self.view_pane(&self.default_view())
+    }
+
+    /// The session-level default view: the project most recently opened by any
+    /// client, with its last focused pane. New clients start here.
+    pub fn default_view(&self) -> View {
+        View {
+            project: self.active,
+            focus: self
+                .active
+                .and_then(|id| self.project(id))
+                .and_then(|project| project.focus),
+        }
+    }
+
+    /// Resolves a client view against live state. A stale project or focus
+    /// (closed pane, archived project) falls back to the session default, so a
+    /// client can never render or write to something that no longer exists.
+    pub fn resolve(&self, view: &View) -> View {
+        let project = view
+            .project
+            .filter(|id| self.project(*id).is_some())
+            .or(self.active)
+            .or_else(|| self.projects.first().map(|project| project.id));
+        let focus = project.and_then(|id| {
+            let project = self.project(id)?;
+            view.focus
+                .filter(|pane| {
+                    project.panes.contains_key(pane) || project.selectors.contains_key(pane)
+                })
+                .or(project.focus)
+        });
+        View { project, focus }
+    }
+
+    pub fn view_project(&self, view: &View) -> Option<&Project> {
+        view.project.and_then(|id| self.project(id))
+    }
+
+    fn view_project_mut(&mut self, view: &View) -> Option<&mut Project> {
+        view.project.and_then(|id| self.project_mut(id))
+    }
+
+    pub fn view_pane(&self, view: &View) -> Option<Arc<Pane>> {
+        let view = self.resolve(view);
+        let project = self.view_project(&view)?;
+        view.focus
+            .and_then(|pane| project.panes.get(&pane).cloned())
+    }
+
+    pub fn view_focused_selector(&self, view: &View) -> Option<PaneId> {
+        let view = self.resolve(view);
+        let project = self.view_project(&view)?;
+        view.focus
+            .filter(|pane| project.selectors.contains_key(pane))
+    }
+
+    pub fn view_selector_selected(&self, view: &View, pane: PaneId) -> Option<usize> {
+        let view = self.resolve(view);
+        self.view_project(&view)?
+            .selector(pane)
+            .map(|selector| selector.selected)
+    }
+
+    /// Full terminal size stored for a project; the last client resize wins.
+    pub fn project_view_size(&self, id: ProjectId) -> Option<(u16, u16)> {
+        self.project(id).map(|project| project.view_size)
+    }
+
+    /// Records a client terminal size as the project's size.
+    pub fn set_project_view_size(&mut self, id: ProjectId, size: (u16, u16)) -> bool {
+        let Some(project) = self.project_mut(id) else {
+            return false;
+        };
+        if project.view_size == size {
+            return false;
+        }
+        project.view_size = size;
+        true
+    }
+
+    /// The content rect (status bar removed) for a project's recorded size.
+    pub fn project_content_area(&self, id: ProjectId) -> Option<Rect> {
+        let (rows, cols) = self.project_view_size(id)?;
+        Some(content_rect(rows, cols))
     }
 
     pub fn shell(&self) -> &str {
@@ -467,7 +572,8 @@ impl Session {
         direction: Direction,
         integration: PaneIntegration,
     ) -> Option<PaneId> {
-        self.split_focused_config(direction, integration.create())
+        let mut view = self.default_view();
+        self.split_focused_in(&mut view, direction, integration)
     }
 
     /// Splits the focused pane and opens `path` with an editor integration.
@@ -477,17 +583,44 @@ impl Session {
         integration: PaneIntegration,
         path: &Path,
     ) -> Option<PaneId> {
-        self.split_focused_config(direction, integration.edit_file(path)?)
+        let mut view = self.default_view();
+        self.split_focused_with_file_in(&mut view, direction, integration, path)
     }
 
-    fn split_focused_config(&mut self, direction: Direction, config: PaneConfig) -> Option<PaneId> {
+    pub fn split_focused_in(
+        &mut self,
+        view: &mut View,
+        direction: Direction,
+        integration: PaneIntegration,
+    ) -> Option<PaneId> {
+        self.split_focused_config_in(view, direction, integration.create())
+    }
+
+    /// Splits the pane focused by `view` and opens `path` with an editor.
+    pub fn split_focused_with_file_in(
+        &mut self,
+        view: &mut View,
+        direction: Direction,
+        integration: PaneIntegration,
+        path: &Path,
+    ) -> Option<PaneId> {
+        self.split_focused_config_in(view, direction, integration.edit_file(path)?)
+    }
+
+    fn split_focused_config_in(
+        &mut self,
+        view: &mut View,
+        direction: Direction,
+        config: PaneConfig,
+    ) -> Option<PaneId> {
+        let resolved = self.resolve(view);
         let (project_id, name, cwd, target, pane_count) = {
-            let project = self.active_project()?;
+            let project = self.view_project(&resolved)?;
             (
                 project.id,
                 project.name.clone(),
                 project.cwd.clone(),
-                project.focus,
+                resolved.focus,
                 project.panes.len() + project.selectors.len(),
             )
         };
@@ -499,7 +632,13 @@ impl Session {
         let selector = is_selector_config(&config);
         let pane = (!selector).then(|| {
             let spec = self.pane_spec(project_id, &name, &cwd, pane_id, &config);
-            Pane::spawn(pane_id, spec, self.config.default_size, self.events.clone())
+            Pane::spawn(
+                pane_id,
+                spec,
+                self.project_view_size(project_id)
+                    .unwrap_or(self.config.default_size),
+                self.events.clone(),
+            )
         });
 
         let (axis, new_first) = match direction {
@@ -508,7 +647,7 @@ impl Session {
             Direction::Left => (Axis::Vertical, true),
             Direction::Right => (Axis::Vertical, false),
         };
-        let project = self.active_project_mut()?;
+        let project = self.project_mut(project_id)?;
         match (target, project.layout.as_mut()) {
             (Some(target), Some(layout)) => {
                 if !layout.split(target, axis, pane_id, new_first) {
@@ -532,15 +671,25 @@ impl Session {
             }
         }
         project.focus = Some(pane_id);
+        *view = View::of(project_id, Some(pane_id));
         Some(pane_id)
     }
 
     /// Closes the focused pane. The project itself remains, even when empty.
     pub fn close_focused_pane(&mut self) -> bool {
-        let Some(project) = self.active_project_mut() else {
+        let mut view = self.default_view();
+        self.close_focused_pane_in(&mut view)
+    }
+
+    pub fn close_focused_pane_in(&mut self, view: &mut View) -> bool {
+        let resolved = self.resolve(view);
+        let Some(project_id) = resolved.project else {
             return false;
         };
-        let Some(target) = project.focus else {
+        let Some(project) = self.project_mut(project_id) else {
+            return false;
+        };
+        let Some(target) = resolved.focus else {
             return false;
         };
         let Some(layout) = project.layout.take() else {
@@ -556,65 +705,101 @@ impl Session {
         let next_focus = leaves.first().copied();
         project.layout = remaining.filter(|_| !leaves.is_empty());
         project.focus = next_focus;
+        *view = View::of(project_id, next_focus);
         true
     }
 
     pub fn toggle_monocle(&mut self) -> bool {
-        let Some(project) = self.active_project_mut() else {
+        let view = self.default_view();
+        self.toggle_monocle_in(&view)
+    }
+
+    pub fn toggle_monocle_in(&mut self, view: &View) -> bool {
+        let resolved = self.resolve(view);
+        let Some(project) = self.view_project_mut(&resolved) else {
             return false;
         };
-        if project.focus.is_none() {
+        if resolved.focus.is_none() {
             return false;
         }
+        // Monocle is a project property, so the pane it shows is the project's
+        // last focused pane; both clients viewing the project see the same one.
+        project.focus = resolved.focus;
         project.monocle = !project.monocle;
         true
     }
 
     pub fn focus_direction(&mut self, direction: Direction, area: Rect) -> bool {
-        let Some(project) = self.active_project_mut() else {
+        let mut view = self.default_view();
+        self.focus_direction_in(&mut view, direction, area)
+    }
+
+    pub fn focus_direction_in(
+        &mut self,
+        view: &mut View,
+        direction: Direction,
+        area: Rect,
+    ) -> bool {
+        let resolved = self.resolve(view);
+        let Some(project) = self.view_project(&resolved) else {
             return false;
         };
-        let Some(current) = project.focus else {
+        let Some(current) = resolved.focus else {
             return false;
         };
         let rects = project.geometry(area);
         let Some(next) = neighbor(&rects, current, direction) else {
             return false;
         };
-        project.focus = Some(next);
+        let project_id = project.id;
+        if let Some(project) = self.project_mut(project_id) {
+            project.focus = Some(next);
+        }
+        *view = View::of(project_id, Some(next));
         true
     }
 
     pub fn focus_pane(&mut self, pane: PaneId) -> bool {
-        let Some(project) = self.active_project_mut() else {
+        let mut view = self.default_view();
+        self.focus_pane_in(&mut view, pane)
+    }
+
+    pub fn focus_pane_in(&mut self, view: &mut View, pane: PaneId) -> bool {
+        let resolved = self.resolve(view);
+        let Some(project) = self.view_project(&resolved) else {
             return false;
         };
         if !project.panes.contains_key(&pane) && !project.selectors.contains_key(&pane) {
             return false;
         }
-        let changed = project.focus != Some(pane);
-        project.focus = Some(pane);
+        let project_id = project.id;
+        let changed = resolved.focus != Some(pane);
+        if let Some(project) = self.project_mut(project_id) {
+            project.focus = Some(pane);
+        }
+        *view = View::of(project_id, Some(pane));
         changed
     }
 
     pub fn focused_selector(&self) -> Option<PaneId> {
-        let project = self.active_project()?;
-        project
-            .focus
-            .filter(|pane| project.selectors.contains_key(pane))
+        self.view_focused_selector(&self.default_view())
     }
 
     pub fn selector_selected(&self, pane: PaneId) -> Option<usize> {
-        self.active_project()?
-            .selector(pane)
-            .map(|selector| selector.selected)
+        self.view_selector_selected(&self.default_view(), pane)
     }
 
     /// Moves the selector highlight within the integration list, clamped.
     pub fn move_selector(&mut self, pane: PaneId, delta: isize) -> bool {
+        let view = self.default_view();
+        self.move_selector_in(&view, pane, delta)
+    }
+
+    pub fn move_selector_in(&mut self, view: &View, pane: PaneId, delta: isize) -> bool {
         let count = PaneIntegration::ALL.len() as isize;
+        let resolved = self.resolve(view);
         let Some(selector) = self
-            .active_project_mut()
+            .view_project_mut(&resolved)
             .and_then(|project| project.selectors.get_mut(&pane))
         else {
             return false;
@@ -629,10 +814,21 @@ impl Session {
 
     /// Replaces a selector pane with a real pane for `integration`.
     pub fn choose_integration(&mut self, pane: PaneId, integration: PaneIntegration) -> bool {
+        let mut view = self.default_view();
+        self.choose_integration_in(&mut view, pane, integration)
+    }
+
+    pub fn choose_integration_in(
+        &mut self,
+        view: &mut View,
+        pane: PaneId,
+        integration: PaneIntegration,
+    ) -> bool {
         if integration.is_selector() {
             return false;
         }
-        let Some(project) = self.active_project() else {
+        let resolved = self.resolve(view);
+        let Some(project) = self.view_project(&resolved) else {
             return false;
         };
         if !project.selectors.contains_key(&pane) {
@@ -643,20 +839,39 @@ impl Session {
         let cwd = project.cwd.clone();
         let config = integration.create();
         let spec = self.pane_spec(project_id, &name, &cwd, pane, &config);
-        let pane_handle = Pane::spawn(pane, spec, self.config.default_size, self.events.clone());
-        let Some(project) = self.active_project_mut() else {
+        let size = self
+            .project_view_size(project_id)
+            .unwrap_or(self.config.default_size);
+        let pane_handle = Pane::spawn(pane, spec, size, self.events.clone());
+        let Some(project) = self.project_mut(project_id) else {
             pane_handle.kill();
             return false;
         };
         project.selectors.remove(&pane);
         project.panes.insert(pane, pane_handle);
         project.focus = Some(pane);
+        *view = View::of(project_id, Some(pane));
         true
     }
 
-    /// Applies the pane area to every pane in the active project.
+    /// Applies `area` to every pane in the active project.
     pub fn resize_active(&mut self, area: Rect) -> bool {
-        let Some(project) = self.active_project_mut() else {
+        let Some(project) = self.active else {
+            return false;
+        };
+        self.resize_project_to(project, area)
+    }
+
+    /// Applies the project's recorded size to every pane in it.
+    pub fn resize_project(&mut self, id: ProjectId) -> bool {
+        let Some(area) = self.project_content_area(id) else {
+            return false;
+        };
+        self.resize_project_to(id, area)
+    }
+
+    fn resize_project_to(&mut self, id: ProjectId, area: Rect) -> bool {
+        let Some(project) = self.project_mut(id) else {
             return false;
         };
         let mut changed = false;
@@ -795,11 +1010,19 @@ impl Session {
         }
     }
 
-    /// Whether a pane belongs to the visible project. Background output does
-    /// not need a repaint.
-    pub fn pane_is_active(&self, pane: PaneId) -> bool {
-        self.active_project()
+    /// Whether a pane belongs to the project this view is showing.
+    pub fn pane_visible_in(&self, pane: PaneId, view: &View) -> bool {
+        self.view_project(&self.resolve(view))
             .is_some_and(|project| project.panes.contains_key(&pane))
+    }
+}
+
+/// Content area for a full terminal size: everything above the status bar.
+pub fn content_rect(rows: u16, cols: u16) -> Rect {
+    if rows >= 2 {
+        Rect::new(0, 0, cols, rows - 1)
+    } else {
+        Rect::new(0, 0, cols, rows)
     }
 }
 
@@ -1240,6 +1463,91 @@ mod tests {
         assert_eq!(restored.name, "api");
         assert!(session.archived_projects().is_empty());
         assert_eq!(session.projects().len(), 1);
+        session.shutdown();
+    }
+
+    #[test]
+    fn two_views_work_in_different_projects_at_once() {
+        let root = tempfile::TempDir::new().unwrap();
+        let alpha_dir = root.path().join("alpha");
+        let beta_dir = root.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+        let mut session = session();
+        let alpha = session
+            .create_project(alpha_dir, Some("alpha".into()), PaneIntegration::Bash)
+            .unwrap();
+        let beta = session
+            .create_project(beta_dir, Some("beta".into()), PaneIntegration::Bash)
+            .unwrap();
+
+        // Two clients, two projects.
+        let mut one = View::of(alpha.id, session.project(alpha.id).unwrap().focus);
+        let two = View::of(beta.id, session.project(beta.id).unwrap().focus);
+        assert_ne!(one.project, two.project);
+
+        // Splitting in one view only changes that view's project.
+        assert!(
+            session
+                .split_focused_in(&mut one, Direction::Down, PaneIntegration::Bash)
+                .is_some()
+        );
+        assert_eq!(session.project(alpha.id).unwrap().panes.len(), 2);
+        assert_eq!(session.project(beta.id).unwrap().panes.len(), 1);
+
+        // Two clients may also focus different panes of the same project.
+        let one_focus = session.resolve(&one).focus;
+        let first_leaf = session
+            .project(alpha.id)
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .leaves()[0];
+        assert_ne!(Some(first_leaf), one_focus);
+        let mut other = View::of(alpha.id, one_focus);
+        assert!(session.focus_pane_in(&mut other, first_leaf));
+        assert_eq!(session.resolve(&one).focus, one_focus);
+        assert_eq!(session.resolve(&other).focus, Some(first_leaf));
+        session.shutdown();
+    }
+
+    #[test]
+    fn a_project_keeps_the_most_recent_client_size() {
+        let root = tempfile::TempDir::new().unwrap();
+        let alpha_dir = root.path().join("alpha");
+        let beta_dir = root.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+        let mut session = session();
+        let alpha = session
+            .create_project(alpha_dir, Some("alpha".into()), PaneIntegration::Bash)
+            .unwrap();
+        let beta = session
+            .create_project(beta_dir, Some("beta".into()), PaneIntegration::Bash)
+            .unwrap();
+        let alpha_pane = session
+            .project(alpha.id)
+            .unwrap()
+            .panes
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+
+        // Each project keeps the size of the client that resized it last.
+        assert!(session.set_project_view_size(alpha.id, (20, 60)));
+        assert!(session.resize_project(alpha.id));
+        assert!(session.set_project_view_size(beta.id, (30, 90)));
+        assert!(session.resize_project(beta.id));
+        assert_eq!(alpha_pane.size(), (19, 60));
+        assert_eq!(session.project_view_size(beta.id), Some((30, 90)));
+
+        // A later resize of the same project wins over the earlier one.
+        assert!(session.set_project_view_size(alpha.id, (40, 100)));
+        assert!(session.resize_project(alpha.id));
+        assert_eq!(alpha_pane.size(), (39, 100));
+        assert!(!session.set_project_view_size(alpha.id, (40, 100)));
         session.shutdown();
     }
 }
