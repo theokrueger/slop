@@ -48,11 +48,13 @@ systemctl --user enable --now mmux
 loginctl enable-linger "$USER"   # keep it running across logout
 ```
 
-The service starts the daemon under an interactive login bash (`bash -lic`), so
-panes inherit the same environment as a terminal shell: `/etc/profile`, your
-`~/.bash_profile` and `~/.bashrc` (where `EDITOR`, locale, Wayland and `PATH`
-settings usually live). The unit itself only adds `TERM`/`COLORTERM` and
-`~/.pi/agent/bin`, which no shell rc file can supply for a daemon.
+The service sources `~/.environment` (the file your `~/.bashrc` also reads), so
+panes inherit the same `EDITOR`, locale, Wayland and `PATH` settings as a
+terminal shell without the cost of an interactive shell: no prompt setup, no
+startup art, no job-control warnings in the journal. `~/.bashrc` itself is
+not sourced because it is written for interactive use. The unit only adds
+`TERM`/`COLORTERM` and `~/.pi/agent/bin`, which no shell file can supply for a
+daemon.
 
 The service and the CLI share one socket:
 `$XDG_RUNTIME_DIR/mmux.sock` (or a per-user file under the temp directory).

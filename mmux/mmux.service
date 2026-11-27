@@ -7,24 +7,24 @@ Type=simple
 # By default mmux configuration lives in %h/.config/mmux.toml; the daemon's
 # --config flag or MMUX_CONFIG can point it elsewhere.
 #
-# The daemon is wrapped in an interactive login bash so panes inherit the same
-# environment as a terminal shell: /etc/profile and %h/.bash_profile (from -l)
-# plus %h/.bashrc (from -i), where most users export EDITOR, locale, Wayland
-# and PATH settings. A non-interactive shell is not "the same as bash": rc
-# files commonly return early unless $- contains "i", so the old `bash -lc`
-# silently skipped them and PATH had to be hard-coded here.
+# Panes inherit the daemon's environment, and systemd starts it with almost
+# nothing (HOME, PATH, XDG_*). The wrapper therefore sources %h/.environment,
+# the same file %h/.bashrc reads, to pick up EDITOR, locale, Wayland and PATH
+# settings. %h/.bashrc itself is not sourced: it is written for interactive
+# use, and its prompt setup, startup art and job-control chatter would end up
+# in the journal.
 #
-# The wrapper only adds what a shell rc file cannot know about mmux:
+# The wrapper only adds what no shell file can know about mmux:
 # - TERM/COLORTERM: panes have no terminal of their own to inherit these from,
 #   and full-screen programs such as `emacs -nw` and `pi` exit immediately
 #   without a TERM.
 # - %h/.pi/agent/bin: mmux looks up `pi` on the daemon's PATH (and checks it
-#   for the memory MCP integration), which shell rc files do not provide.
+#   for the memory MCP integration), which shell files do not provide.
 # `$$` is an escaped dollar: systemd would otherwise expand `$PATH` from its
-# own (un-sourced) environment before bash runs, discarding the rc files' PATH.
+# own (un-sourced) environment before bash runs, discarding the sourced PATH.
 Environment=TERM=xterm-256color
 Environment=COLORTERM=truecolor
-ExecStart=/bin/bash -lic 'export PATH="$$HOME/.pi/agent/bin:$$PATH"; exec %h/.cargo/bin/mmux daemon'
+ExecStart=/bin/bash -c 'if [ -f "$$HOME/.environment" ]; then . "$$HOME/.environment"; fi; export PATH="$$HOME/.pi/agent/bin:$$PATH"; exec %h/.cargo/bin/mmux daemon'
 Restart=on-failure
 RestartSec=2
 KillMode=control-group

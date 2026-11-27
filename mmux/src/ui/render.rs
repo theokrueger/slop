@@ -11,7 +11,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Wid
 use crate::integrations::PaneIntegration;
 use crate::memory::DocKind;
 use crate::session::{Project, Session};
-use crate::theme::{ACCENT, FOCUS_BORDER};
+use crate::theme::ACCENT;
 use crate::ui::{Mode, Rendered, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
@@ -152,8 +152,34 @@ fn render_project(
     draw_pane_borders(&rects, project.focus, area, buffer);
 }
 
+/// How a straight run of the focused pane's border points back at it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusArrow {
+    /// Top edge: points down into the pane.
+    Down,
+    /// Bottom edge: points up into the pane.
+    Up,
+    /// Left edge: points right into the pane.
+    Right,
+    /// Right edge: points left into the pane.
+    Left,
+}
+
+impl FocusArrow {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Down => "v",
+            Self::Up => "^",
+            Self::Right => ">",
+            Self::Left => "<",
+        }
+    }
+}
+
 /// Borders occupy only the gaps between panes, never the screen edge. The
-/// focused pane's border wins on shared edges.
+/// focused pane's border wins on shared edges, and its straight runs become
+/// arrows that point at the focused pane. Corners and junctions keep their
+/// plain glyphs so the grid still reads as a grid.
 fn draw_pane_borders(
     rects: &[(crate::session::PaneId, Rect)],
     focus: Option<crate::session::PaneId>,
@@ -163,7 +189,7 @@ fn draw_pane_borders(
     let content: Vec<Rect> = rects.iter().map(|(_, rect)| *rect).collect();
     let area_right = area.x.saturating_add(area.width);
     let area_bottom = area.y.saturating_add(area.height);
-    let mut borders: HashMap<(u16, u16), Color> = HashMap::new();
+    let mut borders: HashMap<(u16, u16), (Color, Option<FocusArrow>)> = HashMap::new();
     let inside_content = |x: u16, y: u16| {
         content.iter().any(|rect| {
             x >= rect.x
@@ -172,63 +198,65 @@ fn draw_pane_borders(
                 && y < rect.y.saturating_add(rect.height)
         })
     };
-    let mut add = |x: u16, y: u16, color: Color| {
+    let mut add = |x: u16, y: u16, color: Color, arrow: Option<FocusArrow>| {
         if x < area_right && y < area_bottom && !inside_content(x, y) {
-            let entry = borders.entry((x, y)).or_insert(color);
-            if color == FOCUS_BORDER {
-                *entry = FOCUS_BORDER;
+            let entry = borders.entry((x, y)).or_insert((color, arrow));
+            if color == ACCENT {
+                *entry = (ACCENT, arrow);
             }
         }
     };
 
     for (pane_id, rect) in rects {
-        let color = if Some(*pane_id) == focus {
-            FOCUS_BORDER
-        } else {
-            INACTIVE_BORDER
-        };
+        let focused = Some(*pane_id) == focus;
+        let color = if focused { ACCENT } else { INACTIVE_BORDER };
+        let arrow = |side: FocusArrow| focused.then_some(side);
         let bottom = rect.y.saturating_add(rect.height);
         let right = rect.x.saturating_add(rect.width);
         if rect.y > area.y {
             for x in rect.x..right {
-                add(x, rect.y - 1, color);
+                add(x, rect.y - 1, color, arrow(FocusArrow::Down));
             }
         }
         if bottom < area_bottom {
             for x in rect.x..right {
-                add(x, bottom, color);
+                add(x, bottom, color, arrow(FocusArrow::Up));
             }
         }
         if rect.x > area.x {
             for y in rect.y..bottom {
-                add(rect.x - 1, y, color);
+                add(rect.x - 1, y, color, arrow(FocusArrow::Right));
             }
         }
         if right < area_right {
             for y in rect.y..bottom {
-                add(right, y, color);
+                add(right, y, color, arrow(FocusArrow::Left));
             }
         }
         // Outer corners are not covered by the edge loops; claim them when
         // both adjacent gaps exist so separator crossings and the focused
         // pane's corners get the right color.
         if rect.x > area.x && rect.y > area.y {
-            add(rect.x - 1, rect.y - 1, color);
+            add(rect.x - 1, rect.y - 1, color, None);
         }
         if right < area_right && rect.y > area.y {
-            add(right, rect.y - 1, color);
+            add(right, rect.y - 1, color, None);
         }
         if rect.x > area.x && bottom < area_bottom {
-            add(rect.x - 1, bottom, color);
+            add(rect.x - 1, bottom, color, None);
         }
         if right < area_right && bottom < area_bottom {
-            add(right, bottom, color);
+            add(right, bottom, color, None);
         }
     }
 
     let cells: HashSet<(u16, u16)> = borders.keys().copied().collect();
-    for ((x, y), color) in borders {
-        let symbol = border_symbol((x, y), &cells);
+    for ((x, y), (color, arrow)) in borders {
+        let base = border_symbol((x, y), &cells);
+        let symbol = match (base, arrow) {
+            ("-" | "|", Some(arrow)) => arrow.symbol(),
+            _ => base,
+        };
         if let Some(cell) = buffer.cell_mut((x, y)) {
             cell.set_symbol(symbol);
             cell.set_style(Style::default().fg(color));
@@ -1042,17 +1070,57 @@ mod tests {
         // Left and right columns meet at x=39. The upper pair is inactive;
         // the lower pair shares the focused pane's border.
         assert_eq!(buffer[(39, 0)].fg, INACTIVE_BORDER);
-        assert_eq!(buffer[(39, 20)].fg, FOCUS_BORDER);
-        // The horizontal border on the focused side is red, while the
-        // border between the two inactive right panes stays muted.
-        assert_eq!(buffer[(10, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 20)].fg, ACCENT);
+        // Straight runs around the focused pane point at it: the top edge
+        // points down, the right edge points left.
+        assert_eq!(buffer[(10, 11)].fg, ACCENT);
+        assert_eq!(buffer[(10, 11)].symbol(), "v");
+        assert_eq!(buffer[(38, 11)].symbol(), "v");
+        assert_eq!(buffer[(39, 20)].symbol(), "<");
+        // The border between the two inactive right panes stays muted and
+        // keeps the plain characters.
         assert_eq!(buffer[(60, 11)].fg, INACTIVE_BORDER);
-        // The separator crossing is a real junction, not a hole.
-        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(60, 11)].symbol(), "-");
+        assert_eq!(buffer[(39, 0)].symbol(), "|");
+        // The separator crossing is a real junction, not a hole, and keeps
+        // its junction glyph rather than an arrow.
+        assert_eq!(buffer[(39, 11)].fg, ACCENT);
         assert_ne!(buffer[(39, 11)].symbol(), " ");
+        assert_ne!(buffer[(39, 11)].symbol(), "<");
         // The screen edge is not a border.
-        assert_ne!(buffer[(0, 0)].fg, FOCUS_BORDER);
+        assert_ne!(buffer[(0, 0)].fg, ACCENT);
         assert_ne!(buffer[(0, 0)].fg, INACTIVE_BORDER);
+
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn focused_border_arrows_point_into_the_pane() {
+        use crate::session::layout::Direction;
+
+        let (dir, mut session) = session();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
+        session
+            .split_focused(Direction::Down, PaneIntegration::Bash)
+            .unwrap();
+        session.focus_direction(Direction::Up, Rect::new(0, 0, 80, 23));
+
+        let ui = UiState::new(dir.path().to_path_buf());
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let buffer = &rendered.buffer;
+
+        // The focused upper-right pane: the shared vertical divider points
+        // right into it, the divider below it points up.
+        assert_eq!(buffer[(39, 5)].fg, ACCENT);
+        assert_eq!(buffer[(39, 5)].symbol(), ">");
+        assert_eq!(buffer[(60, 11)].fg, ACCENT);
+        assert_eq!(buffer[(60, 11)].symbol(), "^");
+        // A divider between two inactive panes keeps plain characters.
+        assert_eq!(buffer[(39, 20)].fg, INACTIVE_BORDER);
+        assert_eq!(buffer[(39, 20)].symbol(), "|");
 
         session.shutdown();
         drop(dir);
@@ -1077,10 +1145,12 @@ mod tests {
 
         // The focused bottom-left pane's top-right corner sits at the crossing
         // with the divider; it must not be left blank or muted.
-        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
-        assert_ne!(buffer[(39, 11)].symbol(), " ");
-        assert_eq!(buffer[(38, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_eq!(buffer[(39, 11)].symbol(), "+");
+        assert_eq!(buffer[(38, 11)].fg, ACCENT);
+        assert_eq!(buffer[(38, 11)].symbol(), "v");
         assert_eq!(buffer[(39, 10)].fg, INACTIVE_BORDER);
+        assert_eq!(buffer[(39, 10)].symbol(), "|");
 
         session.shutdown();
         drop(dir);
