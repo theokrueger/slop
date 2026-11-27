@@ -1,6 +1,7 @@
 //! Drawing the shared UI into a ratatui buffer.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -15,11 +16,50 @@ use crate::ui::{Mode, Rendered, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
 const STATUS_FG: Color = Color::Rgb(0xff, 0xff, 0xff);
-/// Brand prefix of the left status segment; its width is the badge offset.
-const BRAND: &str = "mmux  ";
 /// Selection style shared by every selectable list.
 const HIGHLIGHT: Style = Style::new().fg(STATUS_FG).bg(ACCENT);
 const HIGHLIGHT_SYMBOL: &str = "> ";
+
+/// Left status segment, in the spirit of a PS1 prompt: `user@host`. Its width
+/// sets the offset of the project badge, so it is resolved once per process.
+fn brand() -> &'static str {
+    static BRAND: OnceLock<String> = OnceLock::new();
+    BRAND.get_or_init(|| format!("{}@{}  ", account(), short_hostname()))
+}
+
+/// The invoking user's name, from the environment the daemon inherited, then
+/// from the passwd database.
+fn account() -> String {
+    let from_environment = ["USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_owned())
+        .find(|value| !value.is_empty());
+    from_environment
+        .or_else(|| {
+            nix::unistd::User::from_uid(nix::unistd::getuid())
+                .ok()
+                .flatten()
+                .map(|user| user.name)
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The host name up to its first dot, like PS1's `\h`.
+fn short_hostname() -> String {
+    let hostname = nix::unistd::gethostname()
+        .ok()
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    let hostname = hostname.trim();
+    let short = hostname.split('.').next().unwrap_or_default();
+    if short.is_empty() {
+        "localhost".to_owned()
+    } else {
+        short.to_owned()
+    }
+}
 
 pub fn render(
     session: &Session,
@@ -324,12 +364,12 @@ fn render_status(
         .unwrap_or("projects");
     let active = active_label(ui, session);
     let noun = if memories == 1 { "memory" } else { "memories" };
-    let left = format!("{BRAND}{project}  [{active}]  {memories} {noun}");
+    let left = format!("{}{project}  [{active}]  {memories} {noun}", brand());
     let left = truncate(&left, area.width as usize);
     buffer.set_stringn(area.x, area.y, &left, area.width as usize, style);
 
     let badge = Style::default().fg(ACCENT).bg(STATUS_FG);
-    let project_offset = BRAND.chars().count() as u16;
+    let project_offset = brand().chars().count() as u16;
     if project_offset < area.width {
         let badge_width = (project.chars().count() as u16)
             .min(area.width.saturating_sub(project_offset)) as usize;
@@ -902,13 +942,14 @@ mod tests {
         let ui = UiState::new(dir.path().to_path_buf());
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let text = text(&rendered.buffer);
-        assert!(text.contains("mmux"), "{text}");
+        assert!(text.contains(brand()), "{text}");
         assert!(text.contains("api"), "{text}");
         assert!(text.contains("[pane 0]"), "{text}");
-        let brand = &rendered.buffer[(0, 23)];
-        assert_eq!(brand.fg, STATUS_FG);
-        assert_eq!(brand.bg, ACCENT);
-        let badge = &rendered.buffer[(6, 23)];
+        let brand_cell = &rendered.buffer[(0, 23)];
+        assert_eq!(brand_cell.fg, STATUS_FG);
+        assert_eq!(brand_cell.bg, ACCENT);
+        let badge_x = brand().chars().count() as u16;
+        let badge = &rendered.buffer[(badge_x, 23)];
         assert_eq!(badge.fg, ACCENT);
         assert_eq!(badge.bg, STATUS_FG);
         drop(dir);
@@ -1066,7 +1107,7 @@ mod tests {
         assert!(text.contains("[pane 0]"), "{text}");
         assert!(!text.contains("[open pane]"), "{text}");
         // The selector is pane content; the status bar still spans the screen.
-        assert!(text.lines().last().unwrap_or_default().contains("mmux"));
+        assert!(text.lines().last().unwrap_or_default().contains(brand()));
         session.shutdown();
         drop(dir);
     }

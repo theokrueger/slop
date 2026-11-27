@@ -1,13 +1,10 @@
-//! Daemon lifecycle: socket binding, state directory, auto-start, and wiring
-//! configuration into a live session.
+//! Daemon lifecycle: socket binding, state directory, and wiring configuration
+//! into a live session.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,108 +198,6 @@ async fn bind_socket(socket: &Path) -> anyhow::Result<UnixListener> {
             .with_context(|| format!("setting permissions on {}", socket.display()))?;
     }
     Ok(listener)
-}
-
-/// Starts a detached daemon if the socket does not answer.
-pub async fn ensure_server(
-    socket: &Path,
-    state_dir: Option<&Path>,
-    config_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    if probe(socket).await {
-        return Ok(());
-    }
-
-    // If an old daemon is still shutting down, wait for it to release the
-    // socket instead of racing it. A stale file with no listener is handled
-    // immediately by the daemon's bind path.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if probe(socket).await {
-            return Ok(());
-        }
-        if !socket.exists() {
-            break;
-        }
-        if UnixStream::connect(socket).await.is_err() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    spawn_daemon(socket, state_dir, config_path)?;
-    for _ in 0..400 {
-        if probe(socket).await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    bail!(
-        "mmux daemon did not start on {}; see {}",
-        socket.display(),
-        state_dir
-            .map(|dir| dir.join("mmux.log").display().to_string())
-            .unwrap_or_else(|| "the service log".into())
-    )
-}
-
-fn spawn_daemon(
-    socket: &Path,
-    state_dir: Option<&Path>,
-    config_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    let executable = std::env::current_exe().context("could not find the mmux executable")?;
-    let log_path = match state_dir {
-        Some(dir) => {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            Some(dir.join("mmux.log"))
-        }
-        None => None,
-    };
-
-    let mut command = Command::new(executable);
-    command
-        .arg("daemon")
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null());
-    if let Some(dir) = state_dir {
-        command.arg("--state-dir").arg(dir);
-    }
-    if let Some(path) = config_path {
-        command.arg("--config").arg(path);
-    }
-    match log_path {
-        Some(path) => {
-            let open = || {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map(Stdio::from)
-                    .with_context(|| format!("opening {}", path.display()))
-            };
-            command.stdout(open()?);
-            command.stderr(open()?);
-        }
-        None => {
-            command.stdout(Stdio::null());
-            command.stderr(Stdio::null());
-        }
-    }
-
-    // Detach from the invoking terminal so closing the shell does not send
-    // SIGHUP to the daemon.
-    unsafe {
-        command.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(|err| io::Error::from_raw_os_error(err as i32))
-        });
-    }
-    let child = command.spawn().context("could not start the mmux daemon")?;
-    tracing::debug!(pid = child.id(), "started daemon");
-    Ok(())
 }
 
 #[cfg(test)]

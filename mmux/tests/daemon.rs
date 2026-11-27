@@ -422,7 +422,7 @@ async fn end_to_end_session_lifecycle() {
             .last()
             .unwrap_or_default()
             .to_owned();
-        if last.contains("mmux") {
+        if last.contains('@') {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -430,7 +430,7 @@ async fn end_to_end_session_lifecycle() {
             .read_draw(remaining.min(Duration::from_millis(500)))
             .await;
     }
-    assert!(last.contains("mmux"), "status bar missing: {last:?}");
+    assert!(last.contains('@'), "status bar missing identity: {last:?}");
     assert!(
         last.contains("project"),
         "status bar missing project: {last:?}"

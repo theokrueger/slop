@@ -43,7 +43,7 @@ struct Cli {
 enum Command {
     /// Run the multiplexer daemon in the foreground.
     Daemon,
-    /// Connect to a running daemon without starting one.
+    /// Attach to the running daemon (the default command).
     Attach,
     /// Run the memory MCP server on stdin/stdout (used by pi).
     Mcp,
@@ -69,24 +69,18 @@ async fn run() -> anyhow::Result<()> {
     let state_dir = daemon::resolve_state_dir(cli.state_dir.clone());
     let socket = daemon::resolve_socket(cli.socket.clone());
 
-    let is_client = matches!(cli.command, None | Some(Command::Attach));
-    if !is_client {
+    let command = cli.command.unwrap_or(Command::Attach);
+    if !matches!(command, Command::Attach) {
         init_tracing();
     }
 
-    match cli.command {
-        Some(Command::Mem(args)) => memcli::run(&config, args, state_dir.as_deref()),
-        Some(Command::Mcp) => memcli::run_mcp(&config, state_dir.as_deref()),
-        Some(Command::Daemon) => daemon::run(config, state_dir, socket, cli.config.clone()).await,
-        Some(Command::Attach) => client::run(&socket)
+    match command {
+        Command::Mem(args) => memcli::run(&config, args, state_dir.as_deref()),
+        Command::Mcp => memcli::run_mcp(&config, state_dir.as_deref()),
+        Command::Daemon => daemon::run(config, state_dir, socket, cli.config.clone()).await,
+        Command::Attach => client::run(&socket)
             .await
             .context("could not attach to the mmux daemon"),
-        None => {
-            daemon::ensure_server(&socket, state_dir.as_deref(), cli.config.as_deref()).await?;
-            client::run(&socket)
-                .await
-                .context("could not attach to the mmux daemon")
-        }
     }
 }
 

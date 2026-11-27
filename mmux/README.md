@@ -6,8 +6,8 @@ mmux keeps PTYs, terminal state, and projects in a long-lived user daemon.
 Closing the TUI never interrupts the agents, shells, or editors running inside
 it, and several terminals can attach to the same session at once.
 
-- One shared mmux session, like a tmux server. Running `mmux` connects to it and
-  starts the daemon if it is not already running.
+- One shared mmux session, like a tmux server. Running `mmux` attaches to the
+  daemon started by the service; it never starts one itself.
 - Multiple projects, each with its own working directory, pane layout, and
   project memory.
 - A simple, minimal TUI rendered with ratatui. The daemon owns the screen and
@@ -57,8 +57,8 @@ them at another one.
 ### CLI
 
 ```sh
-mmux                 # attach, starting the daemon if necessary
-mmux attach          # attach, but do not start a daemon
+mmux                 # attach to the running daemon (same as mmux attach)
+mmux attach          # same, spelled out
 mmux daemon          # run the daemon in the foreground (used by the service)
 mmux mem ...         # memory vault commands
 mmux mcp             # memory MCP server on stdin/stdout
@@ -254,9 +254,8 @@ agent_dir = "~/.pi/agent" # read only; mmux never edits pi's config
 ```
 
 State and memory live under `$XDG_STATE_HOME/mmux`; `--state-dir` /
-`MMUX_STATE_DIR` override it. The daemon log for auto-started instances is
-`$XDG_STATE_HOME/mmux/mmux.log`; under systemd use the journal. Logging is
-controlled by `RUST_LOG` (default `mmux=info`).
+`MMUX_STATE_DIR` override it. The daemon logs to stderr, so under systemd use
+the journal. Logging is controlled by `RUST_LOG` (default `mmux=info`).
 
 ## Terminal colors
 
@@ -311,7 +310,7 @@ is active.
 
 ```text
 src/
-  daemon.rs        socket, state directory, auto-start, service wiring
+  daemon.rs        socket, state directory, service wiring
   client.rs        thin terminal renderer and key forwarder
   protocol.rs      length-prefixed messages and key encoding
   server/          client event loop, per-client screen redraws, UI actions
