@@ -5,14 +5,26 @@ After=network-online.target
 [Service]
 Type=simple
 # By default mmux configuration lives in %h/.config/mmux.toml; the daemon's
-# --config flag or MMUX_CONFIG can point it elsewhere. The login shell makes
-# the interactive PATH available to panes, but non-interactive login shells are
-# not guaranteed to source shell rc files, so prepend pi's launcher directory.
-# Panes inherit this environment; without TERM, full-screen programs such as
-# `emacs -nw` and `pi` exit immediately.
+# --config flag or MMUX_CONFIG can point it elsewhere.
+#
+# The daemon is wrapped in an interactive login bash so panes inherit the same
+# environment as a terminal shell: /etc/profile and %h/.bash_profile (from -l)
+# plus %h/.bashrc (from -i), where most users export EDITOR, locale, Wayland
+# and PATH settings. A non-interactive shell is not "the same as bash": rc
+# files commonly return early unless $- contains "i", so the old `bash -lc`
+# silently skipped them and PATH had to be hard-coded here.
+#
+# The wrapper only adds what a shell rc file cannot know about mmux:
+# - TERM/COLORTERM: panes have no terminal of their own to inherit these from,
+#   and full-screen programs such as `emacs -nw` and `pi` exit immediately
+#   without a TERM.
+# - %h/.pi/agent/bin: mmux looks up `pi` on the daemon's PATH (and checks it
+#   for the memory MCP integration), which shell rc files do not provide.
+# `$$` is an escaped dollar: systemd would otherwise expand `$PATH` from its
+# own (un-sourced) environment before bash runs, discarding the rc files' PATH.
 Environment=TERM=xterm-256color
 Environment=COLORTERM=truecolor
-ExecStart=/bin/bash -lc 'export PATH="$HOME/.pi/agent/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; exec %h/.cargo/bin/mmux daemon'
+ExecStart=/bin/bash -lic 'export PATH="$$HOME/.pi/agent/bin:$$PATH"; exec %h/.cargo/bin/mmux daemon'
 Restart=on-failure
 RestartSec=2
 KillMode=control-group

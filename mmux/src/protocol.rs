@@ -141,17 +141,18 @@ impl KeyEventMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         match &self.code {
             KeyCodeMsg::Char(c) => char_bytes(*c, &self.modifiers),
-            KeyCodeMsg::Enter => vec![b'\r'],
+            KeyCodeMsg::Enter => with_alt(vec![b'\r'], &self.modifiers),
             KeyCodeMsg::Tab => {
-                if self.modifiers.shift {
+                let bytes = if self.modifiers.shift {
                     b"\x1b[Z".to_vec()
                 } else {
                     vec![b'\t']
-                }
+                };
+                with_alt(bytes, &self.modifiers)
             }
             KeyCodeMsg::BackTab => b"\x1b[Z".to_vec(),
-            KeyCodeMsg::Backspace => vec![0x7f],
-            KeyCodeMsg::Esc => vec![0x1b],
+            KeyCodeMsg::Backspace => with_alt(vec![0x7f], &self.modifiers),
+            KeyCodeMsg::Esc => with_alt(vec![0x1b], &self.modifiers),
             KeyCodeMsg::Null => vec![0],
             KeyCodeMsg::Left => cursor_key(b'D', &self.modifiers),
             KeyCodeMsg::Right => cursor_key(b'C', &self.modifiers),
@@ -171,6 +172,15 @@ impl KeyEventMsg {
 
 fn modifiers_param(modifiers: &KeyModifiers) -> u8 {
     1 + u8::from(modifiers.shift) + u8::from(modifiers.alt) * 2 + u8::from(modifiers.control) * 4
+}
+
+/// Terminals signal Alt by prefixing a key's bytes with ESC, so `Alt+Backspace`
+/// is `\x1b\x7f` (`M-DEL`, readline's `backward-kill-word`) rather than `\x7f`.
+fn with_alt(mut bytes: Vec<u8>, modifiers: &KeyModifiers) -> Vec<u8> {
+    if modifiers.alt {
+        bytes.insert(0, 0x1b);
+    }
+    bytes
 }
 
 fn char_bytes(c: char, modifiers: &KeyModifiers) -> Vec<u8> {
@@ -383,6 +393,40 @@ mod tests {
             },
         );
         assert_eq!(key.to_bytes(), b"\x1b[1;5A".to_vec());
+    }
+
+    #[test]
+    fn encodes_alt_prefixed_named_keys() {
+        let alt = KeyModifiers {
+            control: false,
+            alt: true,
+            shift: false,
+        };
+        assert_eq!(
+            KeyEventMsg::new(KeyCodeMsg::Backspace, alt).to_bytes(),
+            b"\x1b\x7f".to_vec()
+        );
+        assert_eq!(
+            KeyEventMsg::new(KeyCodeMsg::Enter, alt).to_bytes(),
+            b"\x1b\r".to_vec()
+        );
+        assert_eq!(
+            KeyEventMsg::new(KeyCodeMsg::Tab, alt).to_bytes(),
+            b"\x1b\t".to_vec()
+        );
+        assert_eq!(
+            KeyEventMsg::new(KeyCodeMsg::Esc, alt).to_bytes(),
+            b"\x1b\x1b".to_vec()
+        );
+        let alt_shift = KeyModifiers {
+            control: false,
+            alt: true,
+            shift: true,
+        };
+        assert_eq!(
+            KeyEventMsg::new(KeyCodeMsg::Tab, alt_shift).to_bytes(),
+            b"\x1b\x1b[Z".to_vec()
+        );
     }
 
     #[test]

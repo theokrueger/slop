@@ -11,7 +11,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Wid
 use crate::integrations::PaneIntegration;
 use crate::memory::DocKind;
 use crate::session::{Project, Session};
-use crate::theme::ACCENT;
+use crate::theme::{ACCENT, FOCUS_BORDER};
 use crate::ui::{Mode, Rendered, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
@@ -175,15 +175,15 @@ fn draw_pane_borders(
     let mut add = |x: u16, y: u16, color: Color| {
         if x < area_right && y < area_bottom && !inside_content(x, y) {
             let entry = borders.entry((x, y)).or_insert(color);
-            if color == ACCENT {
-                *entry = ACCENT;
+            if color == FOCUS_BORDER {
+                *entry = FOCUS_BORDER;
             }
         }
     };
 
     for (pane_id, rect) in rects {
         let color = if Some(*pane_id) == focus {
-            ACCENT
+            FOCUS_BORDER
         } else {
             INACTIVE_BORDER
         };
@@ -1042,16 +1042,16 @@ mod tests {
         // Left and right columns meet at x=39. The upper pair is inactive;
         // the lower pair shares the focused pane's border.
         assert_eq!(buffer[(39, 0)].fg, INACTIVE_BORDER);
-        assert_eq!(buffer[(39, 20)].fg, ACCENT);
-        // The horizontal border on the focused side is pink, while the
+        assert_eq!(buffer[(39, 20)].fg, FOCUS_BORDER);
+        // The horizontal border on the focused side is red, while the
         // border between the two inactive right panes stays muted.
-        assert_eq!(buffer[(10, 11)].fg, ACCENT);
+        assert_eq!(buffer[(10, 11)].fg, FOCUS_BORDER);
         assert_eq!(buffer[(60, 11)].fg, INACTIVE_BORDER);
         // The separator crossing is a real junction, not a hole.
-        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
         assert_ne!(buffer[(39, 11)].symbol(), " ");
         // The screen edge is not a border.
-        assert_ne!(buffer[(0, 0)].fg, ACCENT);
+        assert_ne!(buffer[(0, 0)].fg, FOCUS_BORDER);
         assert_ne!(buffer[(0, 0)].fg, INACTIVE_BORDER);
 
         session.shutdown();
@@ -1077,9 +1077,9 @@ mod tests {
 
         // The focused bottom-left pane's top-right corner sits at the crossing
         // with the divider; it must not be left blank or muted.
-        assert_eq!(buffer[(39, 11)].fg, ACCENT);
+        assert_eq!(buffer[(39, 11)].fg, FOCUS_BORDER);
         assert_ne!(buffer[(39, 11)].symbol(), " ");
-        assert_eq!(buffer[(38, 11)].fg, ACCENT);
+        assert_eq!(buffer[(38, 11)].fg, FOCUS_BORDER);
         assert_eq!(buffer[(39, 10)].fg, INACTIVE_BORDER);
 
         session.shutdown();

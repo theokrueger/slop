@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 /// The global mmux accent color (status bar, focus border, menu selection).
 pub const ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0xaa, 0x75, 0x9f);
 
+/// The focused pane's outline. Deliberately red (Solarized's base red) so the
+/// active pane reads at a glance instead of blending into the accent color.
+pub const FOCUS_BORDER: ratatui::style::Color = ratatui::style::Color::Rgb(0xdc, 0x32, 0x2f);
+
 /// Appearance. Fixed for the whole session because panes may start before a
 /// client connects and applications query terminal colors at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
