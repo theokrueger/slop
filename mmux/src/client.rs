@@ -61,7 +61,10 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
             anyhow::bail!("daemon speaks protocol {version}, client expects {PROTOCOL_VERSION}");
         }
         Some(ServerMessage::Close { reason }) => anyhow::bail!("{reason}"),
-        Some(ServerMessage::Draw { .. }) | Some(ServerMessage::Pong) | None => {
+        Some(ServerMessage::Draw { .. })
+        | Some(ServerMessage::Clipboard { .. })
+        | Some(ServerMessage::Pong)
+        | None => {
             anyhow::bail!("unexpected handshake response")
         }
     }
@@ -102,10 +105,11 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
                 let Some(event) = event else { break };
                 match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        let key = convert_key(key);
-                        write_message(&mut writer, &ClientMessage::Key { key })
-                            .await
-                            .context("could not send input")?;
+                        if let Some(key) = convert_key(key) {
+                            write_message(&mut writer, &ClientMessage::Key { key })
+                                .await
+                                .context("could not send input")?;
+                        }
                     }
                     Event::Paste(text) => {
                         write_message(&mut writer, &ClientMessage::Paste { text })
@@ -130,6 +134,11 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
             }
             message = server_rx.recv() => {
                 match message {
+                    Some(ServerMessage::Clipboard { text }) => {
+                        let mut stdout = io::stdout().lock();
+                        write!(stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+                        stdout.flush()?;
+                    }
                     Some(ServerMessage::Draw { data }) => {
                         let mut stdout = io::stdout().lock();
                         stdout.write_all(data.as_bytes())?;
@@ -376,7 +385,34 @@ fn parse_gpm(bytes: &[u8; 28]) -> Option<MouseEventMsg> {
     })
 }
 
-fn convert_key(key: KeyEvent) -> KeyEventMsg {
+/// Translate one terminal event into a protocol key, or `None` for keys a
+/// character terminal has no bytes for: media, modifier, lock, print and keypad
+/// keys have neither an encoding to forward nor a binding of their own.
+/// Base64 for OSC 52 clipboard payloads; the standard alphabet with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = u32::from(chunk[0]);
+        let b = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let c = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let bits = (a << 16) | (b << 8) | c;
+        for shift in [18, 12] {
+            encoded.push(ALPHABET[(bits >> shift) as usize & 63] as char);
+        }
+        let tail = [(bits >> 6) as usize & 63, bits as usize & 63];
+        for (index, symbol) in tail.into_iter().enumerate() {
+            encoded.push(if index < chunk.len() - 1 {
+                ALPHABET[symbol] as char
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
+}
+
+fn convert_key(key: KeyEvent) -> Option<KeyEventMsg> {
     let code = match key.code {
         KeyCode::Char(c) => KeyCodeMsg::Char(c),
         KeyCode::Backspace => KeyCodeMsg::Backspace,
@@ -396,9 +432,17 @@ fn convert_key(key: KeyEvent) -> KeyEventMsg {
         KeyCode::F(number) => KeyCodeMsg::F(number),
         KeyCode::Esc => KeyCodeMsg::Esc,
         KeyCode::Null => KeyCodeMsg::Null,
-        _ => KeyCodeMsg::Other,
+        KeyCode::CapsLock
+        | KeyCode::ScrollLock
+        | KeyCode::NumLock
+        | KeyCode::PrintScreen
+        | KeyCode::Pause
+        | KeyCode::Menu
+        | KeyCode::KeypadBegin
+        | KeyCode::Media(_)
+        | KeyCode::Modifier(_) => return None,
     };
-    KeyEventMsg::new(code, convert_modifiers(key.modifiers))
+    Some(KeyEventMsg::new(code, convert_modifiers(key.modifiers)))
 }
 
 #[cfg(test)]
@@ -465,6 +509,15 @@ mod tests {
     }
 
     #[test]
+    fn base64_pads_and_encodes_for_osc_52() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"a"), "YQ==");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"hello\nworld"), "aGVsbG8Kd29ybGQ=");
+    }
+
+    #[test]
     fn converts_terminal_dimensions_from_columns_rows() {
         assert_eq!(dimensions((120, 40)), (40, 120));
         assert_eq!(dimensions((80, 24)), (24, 80));
@@ -472,10 +525,51 @@ mod tests {
 
     #[test]
     fn converts_crossterm_keys() {
-        let converted = convert_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
-        assert_eq!(converted.code, KeyCodeMsg::Char('x'));
-        assert!(converted.modifiers.control);
-        let converted = convert_key(key(KeyCode::F(5), KeyModifiers::NONE));
-        assert_eq!(converted.code, KeyCodeMsg::F(5));
+        assert_eq!(
+            convert_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL))
+                .map(|key| (key.code, key.modifiers.control)),
+            Some((KeyCodeMsg::Char('x'), true))
+        );
+        assert_eq!(
+            convert_key(key(KeyCode::F(5), KeyModifiers::NONE)).map(|key| key.code),
+            Some(KeyCodeMsg::F(5))
+        );
+    }
+
+    #[test]
+    fn drops_keys_a_terminal_cannot_encode() {
+        for code in [
+            KeyCode::CapsLock,
+            KeyCode::ScrollLock,
+            KeyCode::NumLock,
+            KeyCode::PrintScreen,
+            KeyCode::Pause,
+            KeyCode::Menu,
+            KeyCode::KeypadBegin,
+            KeyCode::Media(crossterm::event::MediaKeyCode::Play),
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+        ] {
+            assert!(
+                convert_key(key(code, KeyModifiers::NONE)).is_none(),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_keys_reach_the_pane_as_control_bytes() {
+        // A terminal sends `C-/` as 0x1f, which crossterm decodes as Ctrl+7.
+        // Clients decode and the daemon re-encodes, so the round trip has to
+        // land back on 0x1f or emacs never sees the key.
+        for (code, byte) in [
+            (KeyCode::Char('7'), 0x1f),
+            (KeyCode::Char('6'), 0x1e),
+            (KeyCode::Char('/'), 0x1f),
+            (KeyCode::Char('_'), 0x1f),
+            (KeyCode::Char('a'), 0x01),
+        ] {
+            let bytes = convert_key(key(code, KeyModifiers::CONTROL)).map(|key| key.to_bytes());
+            assert_eq!(bytes, Some(vec![byte]), "{code:?}");
+        }
     }
 }

@@ -19,17 +19,21 @@ use crate::protocol::{
     write_message,
 };
 use crate::session::layout::Direction;
+use crate::session::pane::{LinePos, Pane, WheelRoute};
 use crate::session::{PaneId, ProjectId, Session, SessionEvent, View, default_project_name};
 mod tty;
 
 use crate::ui::{
-    self, Action, ArchivedProjectItem, Mode, PathPicker, Prompt, PromptKind, PromptTarget, UiState,
-    input::handle_key,
+    self, Action, ArchivedProjectItem, Mode, PathPicker, Prompt, PromptKind, PromptTarget,
+    Selection, UiState, input::handle_key,
 };
 use tty::Tty;
 
 type ClientId = u64;
 type Outbound = mpsc::UnboundedSender<ServerMessage>;
+
+/// Lines one wheel notch moves, the usual terminal default.
+const WHEEL_LINES: u8 = 3;
 
 /// Events from client connection tasks.
 #[derive(Debug)]
@@ -87,6 +91,9 @@ pub struct Server {
     /// Memory document count per project, for the status bar of whichever
     /// project a client is looking at.
     memory_counts: HashMap<ProjectId, usize>,
+    /// Text of the last selection, shared by every client so a copy in one
+    /// client can be pasted from another.
+    kill: String,
     dirty: bool,
 }
 
@@ -115,6 +122,7 @@ impl Server {
             workspace_root,
             integration_warning,
             memory_counts: HashMap::new(),
+            kill: String::new(),
             dirty: true,
         };
         server.refresh_memory_counts();
@@ -222,15 +230,7 @@ impl Server {
                     Mode::Normal => {
                         let view = self.view(id);
                         if let Some(pane) = self.session.view_pane(&view) {
-                            let bracketed = pane.with_screen(|screen| screen.bracketed_paste());
-                            let payload = if bracketed {
-                                format!("\x1b[200~{text}\x1b[201~")
-                            } else {
-                                text
-                            };
-                            if let Err(err) = pane.write_input(payload.as_bytes()) {
-                                tracing::debug!(error = %err, "could not paste into pane");
-                            }
+                            self.paste(&pane, &text);
                         }
                     }
                     Mode::Prompt => {
@@ -277,6 +277,11 @@ impl Server {
 
     fn set_view(&mut self, id: ClientId, view: View) {
         if let Some(client) = self.clients.get_mut(&id) {
+            if client.ui.view != view {
+                // The selection belongs to the pane it was made in, and
+                // switching projects or focus leaves it behind.
+                client.ui.selection = None;
+            }
             client.ui.view = view;
         }
     }
@@ -319,32 +324,146 @@ impl Server {
     }
 
     fn handle_mouse(&mut self, id: ClientId, mouse: MouseEventMsg) {
-        let Some(mode) = self.clients.get(&id).map(|client| client.ui.mode) else {
+        let Some((project_id, rects)) = self.mouse_geometry(id) else {
             return;
         };
-        if mode != Mode::Normal {
+        let target = pane_at(&rects, mouse.column, mouse.row);
+        if matches!(mouse.kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
+            let Some((pane_id, rect)) = target else {
+                return;
+            };
+            let Some(pane) = self.pane_arc(project_id, pane_id) else {
+                return;
+            };
+            self.wheel(&pane, rect, &mouse);
             return;
         }
-        let view = self.view(id);
-        let Some(project_id) = view.project else {
+        let Some((pane_id, rect)) = self.click_target(id, &mouse, &rects, target) else {
             return;
         };
-        let Some(content) = self.session.project_content_area(project_id) else {
+        let Some(pane) = self.pane_arc(project_id, pane_id) else {
             return;
         };
+        // A program that tracks the mouse owns the gesture; in a shell or any
+        // other line-oriented program the same drag selects text instead.
+        if pane.reports_sgr_mouse() {
+            self.report_mouse(&pane, rect, &mouse);
+        } else {
+            self.select_text(id, &pane, rect, &mouse);
+        }
+    }
+
+    /// Left-button selection in a pane whose program does not track the mouse.
+    ///
+    /// A press anchors the selection, motion moves the free end - scrolling a
+    /// line at a time when the pointer leaves the pane, so a selection can
+    /// reach the history - and the release copies it.
+    fn select_text(&mut self, id: ClientId, pane: &Arc<Pane>, rect: Rect, mouse: &MouseEventMsg) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        match mouse.kind {
+            MouseKind::Down if mouse.button == MouseButton::Left => {
+                let (column, row) = pane_local(rect, mouse.column, mouse.row);
+                let anchor = LinePos::new(pane.line_at(row - 1), column - 1);
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.ui.selection = Some(Selection {
+                        pane: pane.id(),
+                        anchor,
+                        focus: anchor,
+                    });
+                }
+                self.dirty = true;
+            }
+            MouseKind::Drag => {
+                let top = rect.y;
+                let bottom = rect.y.saturating_add(rect.height).saturating_sub(1);
+                let scrolled = if mouse.row < top {
+                    pane.scroll_history(1)
+                } else if mouse.row > bottom {
+                    pane.scroll_history(-1)
+                } else {
+                    false
+                };
+                let (column, row) = pane_local(rect, mouse.column, mouse.row);
+                let focus = LinePos::new(pane.line_at(row - 1), column - 1);
+                let Some(client) = self.clients.get_mut(&id) else {
+                    return;
+                };
+                let Some(selection) = client.ui.selection.as_mut() else {
+                    return;
+                };
+                if selection.pane != pane.id() {
+                    return;
+                }
+                if selection.focus != focus || scrolled {
+                    selection.focus = focus;
+                    self.dirty = true;
+                }
+            }
+            MouseKind::Up if mouse.button == MouseButton::Left => self.copy_selection(id),
+            _ => {}
+        }
+    }
+
+    /// Puts the selection on this client's clipboard (as OSC 52) and in the
+    /// kill buffer, then clears it.
+    fn copy_selection(&mut self, id: ClientId) {
+        let selection = self
+            .clients
+            .get_mut(&id)
+            .and_then(|client| client.ui.selection.take());
+        self.dirty = true;
+        let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
+            return;
+        };
+        let Some(pane) = self.session.find_pane(selection.pane) else {
+            return;
+        };
+        let (start, end) = selection.bounds();
+        let Some(text) = pane.selection_text(start, end) else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        self.kill = text.clone();
+        if let Some(client) = self.clients.get(&id) {
+            let _ = client.tx.send(ServerMessage::Clipboard { text });
+        }
+    }
+
+    /// This client's project and pane rectangles, or `None` when the client is
+    /// not looking at panes.
+    fn mouse_geometry(&self, id: ClientId) -> Option<(ProjectId, Vec<(PaneId, Rect)>)> {
+        let client = self.clients.get(&id)?;
+        if client.ui.mode != Mode::Normal {
+            return None;
+        }
+        let project_id = self.view(id).project?;
+        let content = self.session.project_content_area(project_id)?;
         let rects = self
             .session
             .project(project_id)
-            .map(|project| project.visible_geometry(content))
-            .unwrap_or_default();
-        let target = pane_at(&rects, mouse.column, mouse.row);
+            .map(|project| project.visible_geometry(content))?;
+        Some((project_id, rects))
+    }
+
+    /// The pane a button event belongs to, applying the click, drag and release
+    /// side effects on the way: a press focuses its pane and starts a drag, a
+    /// drag follows the pane it started on, a release ends it.
+    fn click_target(
+        &mut self,
+        id: ClientId,
+        mouse: &MouseEventMsg,
+        rects: &[(PaneId, Rect)],
+        target: Option<(PaneId, Rect)>,
+    ) -> Option<(PaneId, Rect)> {
         let drag = self.clients.get(&id).and_then(|client| client.drag_pane);
-        let (pane_id, rect) = match mouse.kind {
+        match mouse.kind {
             MouseKind::Down => {
-                let Some(hit) = target else {
-                    return;
-                };
-                let mut view = view;
+                let hit = target?;
+                let mut view = self.view(id);
                 if self.session.focus_pane_in(&mut view, hit.0) {
                     self.set_view(id, view);
                     self.dirty = true;
@@ -354,59 +473,83 @@ impl Server {
                 {
                     client.drag_pane = Some(hit.0);
                 }
-                hit
+                Some(hit)
             }
             MouseKind::Drag => {
-                let Some(pane_id) = drag else {
-                    return;
-                };
-                let Some(rect) = pane_rect(&rects, pane_id) else {
-                    return;
-                };
-                (pane_id, rect)
+                drag.and_then(|pane_id| pane_rect(rects, pane_id).map(|rect| (pane_id, rect)))
             }
             MouseKind::Up => {
                 let hit = drag
-                    .and_then(|pane_id| pane_rect(&rects, pane_id).map(|rect| (pane_id, rect)))
+                    .and_then(|pane_id| pane_rect(rects, pane_id).map(|rect| (pane_id, rect)))
                     .or(target);
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.drag_pane = None;
                 }
-                let Some(hit) = hit else {
-                    return;
-                };
                 hit
             }
-            MouseKind::ScrollUp | MouseKind::ScrollDown => {
-                let Some(hit) = target else {
-                    return;
-                };
-                hit
+            MouseKind::ScrollUp | MouseKind::ScrollDown => None,
+        }
+    }
+
+    /// A wheel notch: the program's own mouse report when it tracks the mouse,
+    /// arrow keys for a full-screen program, the pane's history otherwise.
+    fn wheel(&mut self, pane: &Arc<Pane>, rect: Rect, mouse: &MouseEventMsg) {
+        let up = mouse.kind == MouseKind::ScrollUp;
+        match pane.wheel_route() {
+            WheelRoute::SgrMouse => self.report_mouse(pane, rect, mouse),
+            WheelRoute::CursorKeys => {
+                let arrow: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
+                for _ in 0..WHEEL_LINES {
+                    if let Err(err) = pane.write_input(arrow) {
+                        tracing::debug!(error = %err, "could not write to pane");
+                        break;
+                    }
+                }
+                self.dirty = true;
             }
+            WheelRoute::History => {
+                let lines = if up {
+                    isize::from(WHEEL_LINES)
+                } else {
+                    -isize::from(WHEEL_LINES)
+                };
+                if pane.scroll_history(lines) {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Writes text into a pane the way a terminal pastes it: wrapped in
+    /// bracketed-paste markers when the program asked for them.
+    fn paste(&self, pane: &Arc<Pane>, text: &str) {
+        let payload = if pane.with_screen(|screen| screen.bracketed_paste()) {
+            format!("\x1b[200~{text}\x1b[201~")
+        } else {
+            text.to_owned()
         };
-        if rect.width == 0 || rect.height == 0 {
+        if let Err(err) = pane.write_input(payload.as_bytes()) {
+            tracing::debug!(error = %err, "could not paste into pane");
+        }
+    }
+
+    /// Forwards a mouse event to a program that asked for SGR reports, in the
+    /// pane's own coordinates.
+    fn report_mouse(&self, pane: &Arc<Pane>, rect: Rect, mouse: &MouseEventMsg) {
+        if !pane.reports_sgr_mouse() {
             return;
         }
-        let Some(pane) = self
-            .session
+        let (column, row) = pane_local(rect, mouse.column, mouse.row);
+        if let Err(err) = pane.write_input(mouse.sgr(column, row).as_bytes()) {
+            tracing::debug!(error = %err, "could not write mouse event to pane");
+        }
+    }
+
+    fn pane_arc(&self, project_id: ProjectId, pane_id: PaneId) -> Option<Arc<Pane>> {
+        self.session
             .project(project_id)
             .and_then(|project| project.panes.get(&pane_id))
             .cloned()
-        else {
-            return;
-        };
-        let mouse_enabled = pane_mouse_enabled(&pane);
-        if !mouse_enabled {
-            return;
-        }
-        let right = rect.x.saturating_add(rect.width).saturating_sub(1);
-        let bottom = rect.y.saturating_add(rect.height).saturating_sub(1);
-        let column = mouse.column.clamp(rect.x, right) - rect.x + 1;
-        let row = mouse.row.clamp(rect.y, bottom) - rect.y + 1;
-        let report = mouse.sgr(column, row);
-        if let Err(err) = pane.write_input(report.as_bytes()) {
-            tracing::debug!(error = %err, "could not write mouse event to pane");
-        }
     }
 
     fn apply_action(&mut self, client: ClientId, action: Action) {
@@ -438,6 +581,23 @@ impl Server {
             Action::MoveSelector { pane, delta } => {
                 if self.session.move_selector_in(&view, pane, delta) {
                     self.dirty = true;
+                }
+            }
+            Action::PasteKillBuffer => {
+                if !self.kill.is_empty()
+                    && let Some(pane) = self.session.view_pane(&view)
+                {
+                    let text = self.kill.clone();
+                    self.paste(&pane, &text);
+                }
+            }
+            Action::ScrollPane(pages) => {
+                if let Some(pane) = self.session.view_pane(&view) {
+                    let (rows, _) = pane.size();
+                    let page = isize::from(rows.saturating_sub(2).max(1) as u8);
+                    if pane.scroll_history(page * isize::from(pages)) {
+                        self.dirty = true;
+                    }
                 }
             }
             Action::CommitSelector { pane, integration } => {
@@ -1262,11 +1422,15 @@ impl Server {
     }
 }
 
-fn pane_mouse_enabled(pane: &crate::session::pane::Pane) -> bool {
-    pane.with_screen(|screen| {
-        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
-            && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
-    })
+/// A screen position expressed in the pane's own 1-based coordinates, clamped
+/// to the pane so a click on its edge reports the nearest cell inside.
+fn pane_local(rect: Rect, column: u16, row: u16) -> (u16, u16) {
+    let right = rect.x.saturating_add(rect.width).saturating_sub(1);
+    let bottom = rect.y.saturating_add(rect.height).saturating_sub(1);
+    (
+        column.clamp(rect.x, right) - rect.x + 1,
+        row.clamp(rect.y, bottom) - rect.y + 1,
+    )
 }
 
 fn pane_at(rects: &[(PaneId, Rect)], column: u16, row: u16) -> Option<(PaneId, Rect)> {
@@ -1490,6 +1654,18 @@ mod tests {
             Some(PaneId::new(2))
         );
         assert!(pane_at(&rects, 0, 5).is_none());
+    }
+
+    #[test]
+    fn pane_local_reports_pane_relative_cells() {
+        let rect = Rect::new(10, 2, 20, 5);
+        // A click inside becomes 1-based within the pane.
+        assert_eq!(pane_local(rect, 10, 2), (1, 1));
+        assert_eq!(pane_local(rect, 15, 4), (6, 3));
+        assert_eq!(pane_local(rect, 29, 6), (20, 5));
+        // A click on the border or beyond clamps to the nearest cell.
+        assert_eq!(pane_local(rect, 0, 0), (1, 1));
+        assert_eq!(pane_local(rect, 200, 200), (20, 5));
     }
 
     #[test]

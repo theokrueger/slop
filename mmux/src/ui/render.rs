@@ -12,7 +12,7 @@ use crate::integrations::PaneIntegration;
 use crate::memory::DocKind;
 use crate::session::{PaneId, Project, Session};
 use crate::theme::{ACCENT, FOCUS_BORDER};
-use crate::ui::{Mode, Rendered, UiState, help};
+use crate::ui::{Mode, Rendered, Selection, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
 const STATUS_FG: Color = Color::Rgb(0xff, 0xff, 0xff);
@@ -131,18 +131,20 @@ pub fn render(
                 &mut panes,
                 &mut cursor,
                 ui.mode,
+                ui.selection,
             );
-            copy_cells(&mut buffer, &panes);
+            // Cells and the cursor both cross from the project's layout to this
+            // client's terminal through one mapping, so neither can land on a
+            // row or column the other considers invisible.
+            let projection = Projection::new(geometry, screen_content);
+            projection.copy(&mut buffer, &panes);
+            cursor = cursor.and_then(|point| projection.point(point));
         } else {
             render_message(&mut buffer, screen_content, "No panes. C-v 2 to open one.");
         }
     }
 
     if ui.prefix {
-        cursor = None;
-    }
-    // Keep the cursor on this client's terminal, not the project's layout.
-    if cursor.is_some_and(|(x, y)| x >= screen.width || y >= screen.height) {
         cursor = None;
     }
     if let Some(status) = screen_status {
@@ -163,19 +165,63 @@ fn split_status(area: Rect) -> (Rect, Option<Rect>) {
     }
 }
 
-/// Copies the overlapping top-left region of `src` onto `dst`.
-fn copy_cells(dst: &mut Buffer, src: &Buffer) {
-    let width = dst.area.width.min(src.area.width);
-    let height = dst.area.height.min(src.area.height);
-    for y in 0..height {
-        for x in 0..width {
-            if let Some(target) = dst.cell_mut((x, y)) {
-                *target = src[(x, y)].clone();
+/// The bridge between a project's layout and this client's terminal.
+///
+/// A project records its own size, so two clients viewing it agree on the pane
+/// geometry. A client smaller than that size sees the top-left of the layout
+/// and clips the rest; a larger one gets blank space around it. Cells and the
+/// cursor both cross that boundary, so both go through this mapping rather than
+/// assuming the two coordinate systems line up.
+#[derive(Debug, Clone, Copy)]
+struct Projection {
+    layout: Rect,
+    screen: Rect,
+}
+
+impl Projection {
+    fn new(layout: Rect, screen: Rect) -> Self {
+        Self { layout, screen }
+    }
+
+    /// The part of the layout this client can actually show. It never extends
+    /// past the client's content area, so the status bar is out of reach.
+    fn visible(&self) -> Rect {
+        Rect::new(
+            self.screen.x,
+            self.screen.y,
+            self.layout.width.min(self.screen.width),
+            self.layout.height.min(self.screen.height),
+        )
+    }
+
+    /// Copies the visible part of a rendered layout onto this client's buffer.
+    fn copy(&self, dst: &mut Buffer, src: &Buffer) {
+        let visible = self.visible();
+        for y in 0..visible.height {
+            for x in 0..visible.width {
+                let from = (self.layout.x + x, self.layout.y + y);
+                let to = (visible.x + x, visible.y + y);
+                if let (Some(source), Some(target)) = (src.cell(from), dst.cell_mut(to)) {
+                    *target = source.clone();
+                }
             }
         }
     }
+
+    /// Maps a layout coordinate onto this client's terminal, or `None` when the
+    /// point is clipped away.
+    fn point(&self, (x, y): (u16, u16)) -> Option<(u16, u16)> {
+        let visible = self.visible();
+        let x = x.checked_sub(self.layout.x)?;
+        let y = y.checked_sub(self.layout.y)?;
+        if x >= visible.width || y >= visible.height {
+            return None;
+        }
+        Some((visible.x + x, visible.y + y))
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_project(
     project: &Project,
     session: &Session,
@@ -184,11 +230,13 @@ fn render_project(
     buffer: &mut Buffer,
     cursor: &mut Option<(u16, u16)>,
     mode: Mode,
+    selection: Option<Selection>,
 ) {
     let rects = project.visible_geometry(area);
     for (pane_id, rect) in &rects {
         if let Some(pane) = project.panes.get(pane_id) {
-            render_pane(pane, *rect, buffer);
+            let highlight = selection.filter(|selection| selection.pane == *pane_id);
+            render_pane(pane, *rect, buffer, highlight);
             if mode == Mode::Normal && focus == Some(*pane_id) {
                 *cursor = pane_cursor(pane, *rect);
             }
@@ -202,7 +250,9 @@ fn render_project(
 
 /// Borders occupy only the gaps between panes, never the screen edge. The
 /// focused pane's border wins on shared edges and is drawn as a solid band,
-/// which is the focus cue; every border keeps its plain glyph.
+/// which is the focus cue; every border keeps its plain glyph. The band alone
+/// is ambiguous on even splits that look alike, so the midpoint of each of the
+/// focused pane's borders carries a short run of arrows pointing into it.
 fn draw_pane_borders(
     rects: &[(crate::session::PaneId, Rect)],
     focus: Option<crate::session::PaneId>,
@@ -275,23 +325,79 @@ fn draw_pane_borders(
         }
     }
 
+    let arrows = focus
+        .and_then(|focus| rects.iter().find(|(pane_id, _)| *pane_id == focus))
+        .map(|(_, rect)| focus_arrows(*rect, area))
+        .unwrap_or_default();
+
     let cells: HashSet<(u16, u16)> = borders.keys().copied().collect();
     for ((x, y), color) in borders {
-        let symbol = border_symbol((x, y), &cells);
+        // Arrows only ever land on the focused band, so a stray entry in the
+        // map cannot leak onto an inactive separator.
+        let arrow = if color == FOCUS_BORDER {
+            arrows.get(&(x, y)).copied()
+        } else {
+            None
+        };
+        let symbol = arrow.unwrap_or_else(|| border_symbol((x, y), &cells));
         if let Some(cell) = buffer.cell_mut((x, y)) {
             cell.set_symbol(symbol);
-            // The focused separator is a solid band with white glyphs;
-            // inactive separators stay muted lines.
             // The focused separator is a solid band: the glyphs are painted
             // in the background color so the line disappears into the fill.
-            let style = if color == FOCUS_BORDER {
-                Style::default().fg(FOCUS_BORDER).bg(FOCUS_BORDER)
-            } else {
-                Style::default().fg(color)
+            // Its arrows are the exception, painted bright so they read.
+            let style = match (color == FOCUS_BORDER, arrow.is_some()) {
+                (false, _) => Style::default().fg(color),
+                (true, true) => Style::default().fg(STATUS_FG).bg(FOCUS_BORDER),
+                (true, false) => Style::default().fg(FOCUS_BORDER).bg(FOCUS_BORDER),
             };
             cell.set_style(style);
         }
     }
+}
+
+/// Arrows marking the midpoint of every border the focused pane has, keyed by
+/// the cell to paint. Each run points into the pane: `v` and `^` on the
+/// horizontal borders, `>` and `<` on the vertical ones.
+fn focus_arrows(rect: Rect, area: Rect) -> HashMap<(u16, u16), &'static str> {
+    let content_right = rect.x.saturating_add(rect.width);
+    let content_bottom = rect.y.saturating_add(rect.height);
+    let area_right = area.x.saturating_add(area.width);
+    let area_bottom = area.y.saturating_add(area.height);
+    let mut arrows = HashMap::new();
+    let mut mark = |x: u16, y: u16, glyph: &'static str| {
+        arrows.insert((x, y), glyph);
+    };
+    if rect.y > area.y {
+        for x in midpoint_cells(rect.x, content_right) {
+            mark(x, rect.y - 1, "v");
+        }
+    }
+    if content_bottom < area_bottom {
+        for x in midpoint_cells(rect.x, content_right) {
+            mark(x, content_bottom, "^");
+        }
+    }
+    if rect.x > area.x {
+        for y in midpoint_cells(rect.y, content_bottom) {
+            mark(rect.x - 1, y, ">");
+        }
+    }
+    if content_right < area_right {
+        for y in midpoint_cells(rect.y, content_bottom) {
+            mark(content_right, y, "<");
+        }
+    }
+    arrows
+}
+
+/// The cells at the exact midpoint of a run, three of them where the run is
+/// long enough and fewer on short ones. `start..end` is the run, `end`
+/// exclusive.
+fn midpoint_cells(start: u16, end: u16) -> std::ops::RangeInclusive<u16> {
+    let len = end.saturating_sub(start).max(1);
+    let count = len.min(3);
+    let first = start + len / 2 + 1 - count.div_ceil(2);
+    first..=first + count - 1
 }
 
 fn border_symbol((x, y): (u16, u16), cells: &HashSet<(u16, u16)>) -> &'static str {
@@ -308,15 +414,30 @@ fn border_symbol((x, y): (u16, u16), cells: &HashSet<(u16, u16)>) -> &'static st
     }
 }
 
-fn render_pane(pane: &crate::session::pane::Pane, area: Rect, buffer: &mut Buffer) {
+fn render_pane(
+    pane: &crate::session::pane::Pane,
+    area: Rect,
+    buffer: &mut Buffer,
+    selection: Option<Selection>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let (screen_rows, screen_cols) = pane.size();
     let rows = screen_rows.min(area.height);
     let cols = screen_cols.min(area.width);
+    // Line ids let a highlight survive output and scrolling; only the pane's
+    // own rows are ever painted, so a selection cannot reach a border or a
+    // neighbouring pane.
+    let (bounds, first_line) = match selection {
+        Some(selection) => (Some(selection.bounds()), pane.first_visible_line()),
+        None => (None, 0),
+    };
     pane.with_screen(|screen| {
         for row in 0..rows {
+            let line = first_line + u64::from(row);
+            let highlighted =
+                bounds.and_then(|(start, end)| selection_columns(start, end, line, cols));
             for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
@@ -325,8 +446,14 @@ fn render_pane(pane: &crate::session::pane::Pane, area: Rect, buffer: &mut Buffe
                     continue;
                 }
                 let symbol = cell.contents();
-                let style = cell_style(cell);
-                if symbol.is_empty() && cell.bgcolor() == vt100::Color::Default {
+                let mut style = cell_style(cell);
+                if highlighted.is_some_and(|(from, to)| col >= from && col < to) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                if symbol.is_empty()
+                    && cell.bgcolor() == vt100::Color::Default
+                    && highlighted.is_none_or(|(from, to)| col < from || col >= to)
+                {
                     continue;
                 }
                 let x = area.x + col;
@@ -340,9 +467,27 @@ fn render_pane(pane: &crate::session::pane::Pane, area: Rect, buffer: &mut Buffe
     });
 }
 
+/// The half-open column range a selection covers on `line`, or `None` when the
+/// line is outside it. The first and last lines are partial, the rest full.
+fn selection_columns(
+    start: crate::session::pane::LinePos,
+    end: crate::session::pane::LinePos,
+    line: u64,
+    cols: u16,
+) -> Option<(u16, u16)> {
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let from = if line == start.line { start.column } else { 0 };
+    let to = if line == end.line { end.column } else { cols };
+    Some((from, to))
+}
+
 fn pane_cursor(pane: &crate::session::pane::Pane, area: Rect) -> Option<(u16, u16)> {
     pane.with_screen(|screen| {
-        if screen.hide_cursor() {
+        // The cursor belongs to the live screen; while the view is scrolled
+        // back its position would point at the wrong line.
+        if screen.hide_cursor() || screen.scrollback() > 0 {
             return None;
         }
         let (row, col) = screen.cursor_position();
@@ -438,6 +583,16 @@ fn render_status(
     let left_len = left.chars().count() as u16;
     let available = area.width.saturating_sub(left_len + 1) as usize;
     let mut right = ui.status.clone().unwrap_or_default();
+    if let Some(offset) = session
+        .view_pane(&view)
+        .map(|pane| pane.history_offset())
+        .filter(|offset| *offset > 0)
+    {
+        if !right.is_empty() {
+            right.push_str("  ");
+        }
+        right.push_str(&format!("[history -{offset}]"));
+    }
     if session
         .view_project(&view)
         .is_some_and(|project| project.monocle)
@@ -1152,17 +1307,65 @@ mod tests {
         let buffer = &rendered.buffer;
 
         // The focused upper-right pane's separators are solid bands: glyph and
-        // background share one color, so the line itself is not visible.
-        assert_eq!(buffer[(39, 5)].bg, FOCUS_BORDER);
-        assert_eq!(buffer[(39, 5)].fg, FOCUS_BORDER);
-        assert_eq!(buffer[(39, 5)].symbol(), "|");
-        assert_eq!(buffer[(60, 11)].bg, FOCUS_BORDER);
-        assert_eq!(buffer[(60, 11)].fg, FOCUS_BORDER);
-        assert_eq!(buffer[(60, 11)].symbol(), "-");
+        // background share one color, so the line itself is not visible. Its
+        // midpoint carries arrows pointing into the pane instead.
+        assert_eq!(buffer[(39, 2)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 2)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 2)].symbol(), "|");
+        for y in 4..=6 {
+            assert_eq!(buffer[(39, y)].symbol(), ">");
+            assert_eq!(buffer[(39, y)].fg, STATUS_FG);
+            assert_eq!(buffer[(39, y)].bg, FOCUS_BORDER);
+        }
+        assert_eq!(buffer[(50, 11)].bg, FOCUS_BORDER);
+        assert_eq!(buffer[(50, 11)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(50, 11)].symbol(), "-");
+        // The midpoint of the bottom border points up into the pane.
+        for x in 59..=61 {
+            assert_eq!(buffer[(x, 11)].symbol(), "^");
+            assert_eq!(buffer[(x, 11)].fg, STATUS_FG);
+            assert_eq!(buffer[(x, 11)].bg, FOCUS_BORDER);
+        }
         // A divider between two inactive panes keeps the muted style.
         assert_eq!(buffer[(39, 20)].fg, INACTIVE_BORDER);
         assert_eq!(buffer[(39, 20)].bg, Color::Reset);
         assert_eq!(buffer[(39, 20)].symbol(), "|");
+
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn focused_border_midpoints_point_into_the_pane() {
+        use crate::session::layout::Direction;
+
+        let (dir, mut session) = session();
+        session
+            .split_focused(Direction::Right, PaneIntegration::Bash)
+            .unwrap();
+        session.focus_direction(Direction::Left, Rect::new(0, 0, 80, 23));
+
+        let ui = UiState::new(dir.path().to_path_buf());
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let buffer = &rendered.buffer;
+
+        // An even split looks the same on both sides, so the focused left
+        // pane's dividers carry arrows at their midpoint. The divider at x=39
+        // is its right border, so the arrows point left, into the pane.
+        for y in 10..=12 {
+            assert_eq!(buffer[(39, y)].symbol(), "<", "y={y}");
+            assert_eq!(buffer[(39, y)].fg, STATUS_FG);
+            assert_eq!(buffer[(39, y)].bg, FOCUS_BORDER);
+        }
+        // The band between the arrow runs keeps its invisible glyph.
+        assert_eq!(buffer[(39, 5)].symbol(), "|");
+        assert_eq!(buffer[(39, 5)].fg, FOCUS_BORDER);
+        assert_eq!(buffer[(39, 17)].symbol(), "|");
+        // Neither pane has a border on the screen edge, so no arrows there.
+        for y in 0..23 {
+            assert_ne!(buffer[(0, y)].symbol(), ">");
+            assert_ne!(buffer[(79, y)].symbol(), "<");
+        }
 
         session.shutdown();
         drop(dir);
@@ -1374,6 +1577,159 @@ mod tests {
         let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
         let text = text(&rendered.buffer);
         assert!(text.contains("PANE_MARKER"), "{text}");
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn selection_columns_split_the_first_and_last_lines() {
+        use crate::session::pane::LinePos;
+        // A selection from line 10 column 3 to line 12 column 7.
+        let start = LinePos::new(10, 3);
+        let end = LinePos::new(12, 7);
+        assert_eq!(selection_columns(start, end, 9, 80), None);
+        assert_eq!(selection_columns(start, end, 10, 80), Some((3, 80)));
+        assert_eq!(selection_columns(start, end, 11, 80), Some((0, 80)));
+        assert_eq!(selection_columns(start, end, 12, 80), Some((0, 7)));
+        assert_eq!(selection_columns(start, end, 13, 80), None);
+        // Within one line both ends apply.
+        let single = (LinePos::new(4, 2), LinePos::new(4, 6));
+        assert_eq!(selection_columns(single.0, single.1, 4, 80), Some((2, 6)));
+    }
+
+    #[test]
+    fn a_selection_reverses_its_cells_and_nothing_else() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new(SessionConfig::new((24, 80), None), events);
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
+            .unwrap();
+        let project = session.active_project().map(|project| project.id).unwrap();
+        session.set_project_view_size(project, (24, 80));
+        assert!(session.resize_project(project));
+        let pane = session.active_pane().unwrap();
+        pane.write_input(b"printf 'SELECTME\\n'\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline && !pane.contents().contains("SELECTME") {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let mut ui = UiState::new(dir.path().to_path_buf());
+        let line = pane.line_at(0);
+        let selected = crate::session::pane::LinePos::new;
+        ui.selection = Some(Selection {
+            pane: pane.id(),
+            anchor: selected(line, 1),
+            focus: selected(line, 5),
+        });
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let reversed = |x: u16, y: u16| {
+            rendered.buffer[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        };
+        // Columns 1..5 of the pane's top row are highlighted, the rest is not.
+        assert!(!reversed(0, 0));
+        for x in 1..5 {
+            assert!(reversed(x, 0), "column {x} should be selected");
+        }
+        assert!(!reversed(5, 0));
+        // The row below is a different line and stays unselected.
+        assert!(!reversed(1, 1));
+        let text = text(&rendered.buffer);
+        assert!(text.contains("SELECTME"), "{text}");
+
+        // Without a selection nothing is reversed.
+        ui.selection = None;
+        let plain = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        assert!(!plain.buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn the_projection_clips_the_layout_to_the_client() {
+        // A project recorded at 29 rows shown on a client with 23 content rows:
+        // the extra rows are clipped, so neither cells nor the cursor can reach
+        // the status bar.
+        let layout = Rect::new(0, 0, 80, 29);
+        let screen = Rect::new(0, 0, 80, 23);
+        let projection = Projection::new(layout, screen);
+        assert_eq!(projection.visible(), Rect::new(0, 0, 80, 23));
+
+        // The client's buffer includes the status bar row, which the layout must
+        // never reach.
+        let mut dst = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let mut src = Buffer::empty(layout);
+        for y in 0..layout.height {
+            src.set_string(0, y, format!("row {y}"), Style::default());
+        }
+        projection.copy(&mut dst, &src);
+        assert_eq!(dst[(0, 22)].symbol(), "r");
+        assert_eq!(dst[(0, 23)].symbol(), " ");
+
+        // The cursor follows the same clipping.
+        assert_eq!(projection.point((5, 22)), Some((5, 22)));
+        assert_eq!(projection.point((5, 23)), None);
+        assert_eq!(projection.point((5, 28)), None);
+        assert_eq!(projection.point((80, 0)), None);
+
+        // A client larger than the layout sees the layout, not extra rows.
+        let big = Projection::new(layout, Rect::new(0, 0, 100, 40));
+        assert_eq!(big.visible(), Rect::new(0, 0, 80, 29));
+        assert_eq!(big.point((79, 28)), Some((79, 28)));
+        assert_eq!(big.point((80, 28)), None);
+    }
+
+    #[test]
+    fn a_scrolled_pane_shows_history_and_hides_the_cursor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new(SessionConfig::new((24, 80), None), events);
+        session
+            .create_project(
+                dir.path().to_path_buf(),
+                Some("api".into()),
+                PaneIntegration::Bash,
+            )
+            .unwrap();
+        // Lay the panes out the size a client would report, status bar included.
+        let project = session.active_project().map(|project| project.id).unwrap();
+        session.set_project_view_size(project, (24, 80));
+        assert!(session.resize_project(project));
+        let pane = session.active_pane().unwrap();
+        pane.write_input(b"seq 1 200\n").unwrap();
+
+        // Enough output has scrolled for the pane to have a history; the echoed
+        // command line alone creates none, so this cannot pass early.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline
+            && pane.with_screen(|screen| screen.scrollback_len()) < 5
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            pane.with_screen(|screen| screen.scrollback_len()) >= 5,
+            "the pane kept its history"
+        );
+
+        let ui = UiState::new(dir.path().to_path_buf());
+        let live = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        assert!(live.cursor.is_some(), "the live screen owns the cursor");
+
+        assert!(pane.scroll_history(5));
+        let scrolled = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        // The cursor belongs to the live screen, which is out of view.
+        assert_eq!(scrolled.cursor, None);
+        let text = text(&scrolled.buffer);
+        assert!(text.contains("[history -5]"), "{text}");
+
         session.shutdown();
         drop(dir);
     }

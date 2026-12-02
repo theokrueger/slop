@@ -22,6 +22,11 @@ pub enum Action {
     None,
     /// Write these bytes to the focused pane.
     Forward(Vec<u8>),
+    /// Walk the focused pane's history by this many pages: positive for older
+    /// lines, negative back towards the live screen.
+    ScrollPane(i8),
+    /// Write the kill buffer (the last copied selection) into the focused pane.
+    PasteKillBuffer,
     CloseClient,
     ClosePane,
     ToggleMonocle,
@@ -114,6 +119,15 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
 }
 
 fn handle_normal(key: &KeyEventMsg) -> Action {
+    // Shift+PgUp/PgDn walks the pane's own history, the way a terminal does;
+    // the unmodified keys belong to the program in the pane.
+    if key.modifiers.shift {
+        match key.code {
+            KeyCodeMsg::PageUp => return Action::ScrollPane(1),
+            KeyCodeMsg::PageDown => return Action::ScrollPane(-1),
+            _ => {}
+        }
+    }
     let bytes = key.to_bytes();
     if bytes.is_empty() {
         Action::None
@@ -169,6 +183,9 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
     }
     if is_control(key, '3') || is_plain_char(key, '3') {
         return Action::SplitPane(Direction::Right);
+    }
+    if is_control(key, 'p') || is_plain_char(key, 'p') {
+        return Action::PasteKillBuffer;
     }
     let focus = match key.code {
         KeyCodeMsg::Up => Some(Direction::Up),
@@ -804,6 +821,17 @@ mod tests {
         (dir, session, ui)
     }
 
+    fn shifted(code: KeyCodeMsg) -> KeyEventMsg {
+        KeyEventMsg::new(
+            code,
+            crate::protocol::KeyModifiers {
+                control: false,
+                alt: false,
+                shift: true,
+            },
+        )
+    }
+
     fn ctrl(ch: char) -> KeyEventMsg {
         KeyEventMsg::new(
             KeyCodeMsg::Char(ch),
@@ -921,6 +949,41 @@ mod tests {
         assert_eq!(ui.mode, Mode::Memory);
         ui.memory.archived = true;
         assert_eq!(handle_key(&mut ui, &session, &ctrl('r')), Action::None);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_prefix_pastes_the_kill_buffer() {
+        let (dir, mut session, mut ui) = session();
+        // C-v is the prefix; C-p then asks for the copied text.
+        assert_eq!(handle_key(&mut ui, &session, &ctrl('v')), Action::None);
+        assert!(ui.prefix);
+        assert_eq!(
+            handle_key(&mut ui, &session, &ctrl('p')),
+            Action::PasteKillBuffer
+        );
+        assert!(!ui.prefix);
+        session.shutdown();
+        drop(dir);
+    }
+
+    #[test]
+    fn shift_paging_walks_the_pane_history() {
+        let (dir, mut session, mut ui) = session();
+        assert_eq!(
+            handle_key(&mut ui, &session, &shifted(KeyCodeMsg::PageUp)),
+            Action::ScrollPane(1)
+        );
+        assert_eq!(
+            handle_key(&mut ui, &session, &shifted(KeyCodeMsg::PageDown)),
+            Action::ScrollPane(-1)
+        );
+        // Unshifted paging belongs to the program in the pane.
+        assert_eq!(
+            handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp)),
+            Action::Forward(b"\x1b[5~".to_vec())
+        );
+        session.shutdown();
         drop(dir);
     }
 

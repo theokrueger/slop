@@ -35,6 +35,38 @@ pub struct PaneSpec {
     pub cwd: PathBuf,
     pub appearance: Appearance,
     pub shell: String,
+    /// Lines of history the pane keeps above its screen; `0` disables it.
+    pub history: u32,
+}
+
+/// What a wheel notch should do with a pane, decided by what the program
+/// inside it asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelRoute {
+    /// The program tracks the mouse in SGR mode, so the wheel is its input.
+    SgrMouse,
+    /// A full-screen program without mouse support (`less`, `vim -`): a wheel
+    /// notch is the same thing as pressing the arrow keys, like xterm's
+    /// `alternateScroll`.
+    CursorKeys,
+    /// A shell or other line-oriented program: the wheel walks the pane's own
+    /// history instead.
+    History,
+}
+
+/// A point in a pane's history: a line id from [`Pane::line_at`] and a column.
+/// Line ids count every line that has left the screen, so they keep pointing at
+/// the same text while output arrives and the view scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinePos {
+    pub line: u64,
+    pub column: u16,
+}
+
+impl LinePos {
+    pub fn new(line: u64, column: u16) -> Self {
+        Self { line, column }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +98,33 @@ pub struct Pane {
 struct PaneState {
     parser: Parser<PaneCallbacks>,
     status: PaneStatus,
+    /// Lines that have left the top of the screen since the pane started. Line
+    /// ids are built on it, so it must only ever grow.
+    scrolled: u64,
+}
+
+impl PaneState {
+    /// Accounts for one chunk of output: counts the lines that left the screen
+    /// and keeps a scrolled-back view on the same content.
+    ///
+    /// The parser counts its scroll position from the live screen, so lines
+    /// scrolling off the top would otherwise slide the view forward under the
+    /// reader. Adding the lines that just left the screen pins the view to what
+    /// the user is reading, the way a terminal does. The live view (`0`) is
+    /// unaffected, so a pane nobody scrolled stays at the bottom.
+    fn settle_output(&mut self, scrollback_before: usize) {
+        let screen = self.parser.screen_mut();
+        let left_the_screen = screen.scrollback_len().saturating_sub(scrollback_before);
+        if left_the_screen == 0 {
+            return;
+        }
+        self.scrolled = self.scrolled.saturating_add(left_the_screen as u64);
+        let offset = screen.scrollback();
+        if offset > 0 {
+            let target = (offset + left_the_screen).min(screen.scrollback_len());
+            screen.set_scrollback(target);
+        }
+    }
 }
 
 /// Answers the handful of terminal queries that interactive programs use to
@@ -205,7 +264,12 @@ impl Pane {
                 resolve_command(&[], &spec.shell).unwrap_or_else(|_| vec!["/bin/sh".into()]);
         }
         let (rows, cols) = sanitize_size(size.0, size.1);
-        let parser = Parser::new_with_callbacks(rows, cols, 0, PaneCallbacks::new(spec.appearance));
+        let parser = Parser::new_with_callbacks(
+            rows,
+            cols,
+            spec.history as usize,
+            PaneCallbacks::new(spec.appearance),
+        );
         let started = Self::start_process(&spec, rows.get(), cols.get());
         let pane = Arc::new(Self {
             id,
@@ -213,6 +277,7 @@ impl Pane {
             state: Mutex::new(PaneState {
                 parser,
                 status: PaneStatus::Running,
+                scrolled: 0,
             }),
             process: Mutex::new(None),
             next_generation: AtomicU64::new(0),
@@ -284,6 +349,132 @@ impl Pane {
         self.with_screen(|screen| screen.contents())
     }
 
+    /// Lines of history above the live screen, i.e. the pane's scroll position.
+    /// `0` means the live screen is in view.
+    pub fn history_offset(&self) -> usize {
+        self.with_screen(vt100::Screen::scrollback)
+    }
+
+    /// The line id at `row` of the current view. Rows past the screen clamp to
+    /// the last line.
+    pub fn line_at(&self, row: u16) -> u64 {
+        let state = self.state.lock();
+        let screen = state.parser.screen();
+        let offset = screen.scrollback() as u64;
+        let last = u64::from(screen.size().0.get()).saturating_sub(1);
+        let row = u64::from(row).min(last);
+        state.scrolled.saturating_sub(offset).saturating_add(row)
+    }
+
+    /// The line id of the top visible row, so a renderer can map every row of a
+    /// frame without taking the lock per row.
+    pub fn first_visible_line(&self) -> u64 {
+        let state = self.state.lock();
+        let offset = state.parser.screen().scrollback() as u64;
+        state.scrolled.saturating_sub(offset)
+    }
+
+    /// The text between two points of the pane's history, or `None` when the
+    /// range covers nothing.
+    ///
+    /// The screen exposes its rows through the scroll offset, so the range is
+    /// read a screenful at a time: a selection that reaches past the visible
+    /// area - dragged with the wheel or the edge - still comes back whole.
+    /// Soft-wrapped lines lose their newline because the rows carry that
+    /// information, and the offset is restored before returning.
+    pub fn selection_text(&self, a: LinePos, b: LinePos) -> Option<String> {
+        let (start, end) = if (a.line, a.column) <= (b.line, b.column) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if start == end {
+            return None;
+        }
+        let mut state = self.state.lock();
+        let scrolled = state.scrolled;
+        let (rows, cols) = {
+            let (rows, cols) = state.parser.screen().size();
+            (u64::from(rows.get()), cols.get())
+        };
+        let saved = state.parser.screen().scrollback();
+        // Lines the history no longer holds cannot be read back.
+        let oldest = scrolled.saturating_sub(state.parser.screen().scrollback_len() as u64);
+        let mut line = start.line.max(oldest);
+        if end.line < line {
+            return None;
+        }
+        let mut text = String::new();
+        while line <= end.line {
+            let offset = usize::try_from(scrolled.saturating_sub(line)).unwrap_or(usize::MAX);
+            state.parser.screen_mut().set_scrollback(offset);
+            let last = end.line.min(line.saturating_add(rows).saturating_sub(1));
+            let last_row = u16::try_from(last - line).unwrap_or(u16::MAX);
+            let start_col = if line == start.line { start.column } else { 0 };
+            let end_col = if last == end.line { end.column } else { cols };
+            let screen = state.parser.screen();
+            text.push_str(&screen.contents_between(0, start_col, last_row, end_col));
+            // Rows carry their own soft-wrap flag, and a chunk that stops
+            // mid-selection has to end like any other row: with a newline
+            // unless the long line continues into the next chunk.
+            if last < end.line && !screen.row_wrapped(last_row) {
+                text.push('\n');
+            }
+            line = last + 1;
+        }
+        state.parser.screen_mut().set_scrollback(saved);
+        Some(text)
+    }
+
+    /// Moves the pane's view through its history: positive looks further back,
+    /// negative returns towards the live screen. Returns whether it moved.
+    pub fn scroll_history(&self, lines: isize) -> bool {
+        let mut state = self.state.lock();
+        let screen = state.parser.screen_mut();
+        let current = screen.scrollback();
+        let target = current
+            .saturating_add_signed(lines)
+            .min(screen.scrollback_len());
+        if target == current {
+            return false;
+        }
+        screen.set_scrollback(target);
+        true
+    }
+
+    /// Puts the live screen back in view, as typing and new output do.
+    pub fn scroll_to_live(&self) -> bool {
+        let mut state = self.state.lock();
+        let screen = state.parser.screen_mut();
+        if screen.scrollback() == 0 {
+            return false;
+        }
+        screen.set_scrollback(0);
+        true
+    }
+
+    /// Whether the program in the pane asked for SGR mouse reports, which is
+    /// the only encoding mmux forwards.
+    pub fn reports_sgr_mouse(&self) -> bool {
+        self.with_screen(|screen| {
+            screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+        })
+    }
+
+    /// Where a wheel notch belongs: the program inside the pane, or the pane's
+    /// own history when the program has no use for it.
+    pub fn wheel_route(&self) -> WheelRoute {
+        if self.reports_sgr_mouse() {
+            return WheelRoute::SgrMouse;
+        }
+        if self.with_screen(vt100::Screen::alternate_screen) {
+            WheelRoute::CursorKeys
+        } else {
+            WheelRoute::History
+        }
+    }
+
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
         self.write_input_inner(None, bytes)
     }
@@ -300,6 +491,8 @@ impl Pane {
         if generation.is_some_and(|expected| process.generation != expected) {
             return Ok(());
         }
+        // Typing puts the live screen back in view, the way a terminal does.
+        self.scroll_to_live();
         process.writer.write_all(bytes)?;
         process.writer.flush()
     }
@@ -495,7 +688,9 @@ impl Pane {
                     Ok(count) => {
                         let responses = {
                             let mut state = pane.state.lock();
+                            let scrollback_before = state.parser.screen().scrollback_len();
                             state.parser.process(&buffer[..count]);
+                            state.settle_output(scrollback_before);
                             state.parser.callbacks_mut().take_responses()
                         };
                         let _ = pane.events.send(SessionEvent::PaneOutput { pane: pane.id });
@@ -639,6 +834,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             appearance: Appearance::Dark,
             shell: crate::config::DEFAULT_SHELL.into(),
+            history: crate::config::DEFAULT_HISTORY,
         }
     }
 
@@ -666,6 +862,7 @@ mod tests {
                 cwd: dir.to_path_buf(),
                 appearance: Appearance::Dark,
                 shell: crate::config::DEFAULT_SHELL.into(),
+                history: crate::config::DEFAULT_HISTORY,
             },
             (24, 80),
             events,
@@ -691,6 +888,168 @@ mod tests {
 
     fn cwd() -> tempfile::TempDir {
         tempfile::TempDir::new().unwrap()
+    }
+
+    #[test]
+    fn history_scrolls_above_the_live_screen() {
+        let dir = cwd();
+        let pane = test_pane(
+            vec!["sh", "-c", "seq 1 200 | sed 's/^/LINE-/'; sleep 30"],
+            dir.path(),
+        );
+        assert!(
+            wait_for(
+                || pane.contents().contains("LINE-200"),
+                Duration::from_secs(10)
+            ),
+            "contents: {:?}",
+            pane.contents()
+        );
+        let live = pane.contents();
+        assert!(!live.contains("LINE-1\n"), "{live}");
+        assert_eq!(pane.history_offset(), 0);
+
+        // Wheel/trackpad scrollback: the view moves into the history.
+        assert!(pane.scroll_history(10));
+        assert_eq!(pane.history_offset(), 10);
+        assert_ne!(pane.contents(), live);
+        assert!(pane.scroll_history(10_000), "clamped at the oldest line");
+        assert_eq!(
+            pane.history_offset(),
+            pane.with_screen(vt100::Screen::scrollback_len)
+        );
+        assert!(
+            pane.contents().starts_with("LINE-1\n"),
+            "{}",
+            pane.contents()
+        );
+
+        // Scrolling down stops at the live screen.
+        assert!(pane.scroll_history(-10_000));
+        assert_eq!(pane.history_offset(), 0);
+        assert!(!pane.scroll_history(-1));
+
+        // Typing puts the live screen back in view.
+        assert!(pane.scroll_history(5));
+        pane.write_input(b"\n").unwrap();
+        assert_eq!(pane.history_offset(), 0);
+        pane.kill();
+    }
+
+    #[test]
+    fn a_scrolled_view_keeps_its_place_while_output_arrives() {
+        let dir = cwd();
+        let pane = test_pane(
+            vec![
+                "sh",
+                "-c",
+                "seq 1 60 | sed 's/^/FIRST-/'; sleep 5; seq 61 120 | sed 's/^/SECOND-/'; sleep 20",
+            ],
+            dir.path(),
+        );
+        assert!(
+            wait_for(
+                || pane.contents().contains("FIRST-60"),
+                Duration::from_secs(20)
+            ),
+            "contents: {:?}",
+            pane.contents()
+        );
+        // Scroll to the oldest line and remember what the user is reading.
+        assert!(pane.scroll_history(10_000));
+        let anchored = pane.contents();
+        let before = pane.with_screen(vt100::Screen::scrollback_len);
+
+        // More output arrives: the view must not slide forward under the reader.
+        assert!(
+            wait_for(
+                || pane.with_screen(vt100::Screen::scrollback_len) > before + 5,
+                Duration::from_secs(20)
+            ),
+            "no further output arrived"
+        );
+        assert_eq!(pane.contents(), anchored);
+
+        // The live screen is still one scroll away.
+        assert!(pane.scroll_history(-10_000));
+        assert!(
+            pane.contents().contains("SECOND-120"),
+            "{}",
+            pane.contents()
+        );
+        pane.kill();
+    }
+
+    #[test]
+    fn selection_text_reads_past_one_screenful() {
+        let dir = cwd();
+        let pane = test_pane(vec!["sh", "-c", "seq 1 100; sleep 30"], dir.path());
+        assert!(
+            wait_for(|| pane.contents().contains("100"), Duration::from_secs(10)),
+            "contents: {:?}",
+            pane.contents()
+        );
+        // The oldest line first, then a range that reaches far past the screen.
+        assert!(pane.scroll_history(10_000));
+        assert_eq!(pane.line_at(0), 0);
+        let text = pane
+            .selection_text(LinePos::new(0, 0), LinePos::new(40, 80))
+            .expect("a selection over 41 lines");
+        let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.first().copied(), Some("1"), "{text:?}");
+        assert_eq!(lines.len(), 41, "{text:?}");
+        assert_eq!(lines.last().copied(), Some("41"), "{text:?}");
+
+        // A single line, and a slice of one, still work.
+        let one = pane
+            .selection_text(LinePos::new(5, 0), LinePos::new(5, 80))
+            .expect("one line");
+        assert_eq!(one.trim_end(), "6");
+        let slice = pane
+            .selection_text(LinePos::new(5, 0), LinePos::new(5, 1))
+            .expect("one column");
+        assert_eq!(slice, "6");
+        // An empty range selects nothing.
+        assert!(
+            pane.selection_text(LinePos::new(5, 3), LinePos::new(5, 3))
+                .is_none()
+        );
+        pane.kill();
+    }
+
+    #[test]
+    fn wheel_route_follows_the_program_in_the_pane() {
+        let dir = cwd();
+        // No mouse tracking, no alternate screen: the wheel walks the history.
+        let shell = test_pane(vec!["bash"], dir.path());
+        assert_eq!(shell.wheel_route(), WheelRoute::History);
+        assert!(!shell.reports_sgr_mouse());
+
+        // A pager on the alternate screen scrolls on arrow keys instead.
+        let pager = test_pane(
+            vec!["sh", "-c", "printf '\\033[?1049h'; sleep 30"],
+            dir.path(),
+        );
+        assert!(wait_for(
+            || pager.with_screen(vt100::Screen::alternate_screen),
+            Duration::from_secs(10)
+        ));
+        assert_eq!(pager.wheel_route(), WheelRoute::CursorKeys);
+
+        // A program that asks for SGR mouse reports gets the wheel itself.
+        let mouse = test_pane(
+            vec!["sh", "-c", "printf '\\033[?1000h\\033[?1006h'; sleep 30"],
+            dir.path(),
+        );
+        assert!(wait_for(
+            || mouse.reports_sgr_mouse(),
+            Duration::from_secs(10)
+        ));
+        assert_eq!(mouse.wheel_route(), WheelRoute::SgrMouse);
+
+        shell.kill();
+        pager.kill();
+        mouse.kill();
     }
 
     #[test]

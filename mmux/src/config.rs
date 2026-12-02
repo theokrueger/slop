@@ -13,6 +13,9 @@ pub const DEFAULT_ROWS: u16 = 30;
 pub const DEFAULT_COLS: u16 = 100;
 pub const DEFAULT_SHELL: &str = "bash";
 
+/// Scrollback lines each pane keeps. `0` turns the history off.
+pub const DEFAULT_HISTORY: u32 = 2000;
+
 /// Top-level mmux configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -63,6 +66,9 @@ impl Config {
         if !(10..=1000).contains(&self.terminal.cols) {
             return Err("terminal.cols must be between 10 and 1000".into());
         }
+        if self.terminal.history > 200_000 {
+            return Err("terminal.history must be at most 200000".into());
+        }
         if self.workspace.root.as_os_str().is_empty() {
             return Err("workspace.root must not be empty".into());
         }
@@ -112,6 +118,8 @@ pub struct TerminalConfig {
     pub cols: u16,
     /// Fixed palette reported to child programs that query terminal colors.
     pub appearance: Appearance,
+    /// Lines of scrollback kept per pane; `0` disables the history.
+    pub history: u32,
 }
 
 impl Default for TerminalConfig {
@@ -120,6 +128,7 @@ impl Default for TerminalConfig {
             rows: DEFAULT_ROWS,
             cols: DEFAULT_COLS,
             appearance: Appearance::Dark,
+            history: DEFAULT_HISTORY,
         }
     }
 }
@@ -257,6 +266,19 @@ mod tests {
     fn rejects_out_of_range_sizes() {
         let err = Config::from_toml("[terminal]\nrows = 2\n").unwrap_err();
         assert!(format!("{err:#}").contains("terminal.rows"));
+    }
+
+    #[test]
+    fn history_accepts_any_reasonable_depth() {
+        let off = Config::from_toml("[terminal]\nhistory = 0\n").ok();
+        assert_eq!(off.map(|config| config.terminal.history), Some(0));
+        let deep = Config::from_toml("[terminal]\nhistory = 50000\n").ok();
+        assert_eq!(deep.map(|config| config.terminal.history), Some(50_000));
+        let err = format!(
+            "{:#}",
+            Config::from_toml("[terminal]\nhistory = 400000\n").unwrap_err()
+        );
+        assert!(err.contains("terminal.history"), "{err}");
     }
 
     #[test]

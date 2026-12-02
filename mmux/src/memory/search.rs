@@ -3,8 +3,8 @@
 
 use crate::memory::doc::Doc;
 
-/// A parsed query: `"quoted phrase"` matches verbatim, bare terms are ANDed,
-/// and a leading `-` excludes.
+/// A parsed query: `"quoted phrase"` matches verbatim, bare terms must all
+/// appear, and a leading `-` excludes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     pub phrases: Vec<String>,
@@ -84,14 +84,14 @@ pub fn score(doc: &Doc, query: &Query) -> Option<(i64, String)> {
         }
     }
 
-    let mut score = doc.kind.weight();
+    let mut total = doc.kind.weight();
     let mut first_hit: Option<usize> = None;
 
     for phrase in &query.phrases {
         if !combined.contains(phrase.as_str()) {
             return None;
         }
-        score += 4;
+        total += 4;
         if first_hit.is_none() {
             first_hit = body
                 .find(phrase.as_str())
@@ -103,12 +103,12 @@ pub fn score(doc: &Doc, query: &Query) -> Option<(i64, String)> {
         if !combined.contains(term.as_str()) {
             return None;
         }
-        score += 1;
+        total += 1;
         if title.contains(term.as_str()) {
-            score += 10;
+            total += 10;
         }
         if tags.contains(term.as_str()) {
-            score += 6;
+            total += 6;
         }
         if first_hit.is_none() {
             first_hit = body
@@ -117,13 +117,13 @@ pub fn score(doc: &Doc, query: &Query) -> Option<(i64, String)> {
         }
     }
 
-    score += recency_bonus(&doc.updated);
+    total += recency_bonus(&doc.updated);
 
     let snippet = match first_hit {
         Some(index) => excerpt(&doc.body, index),
         None => excerpt(&doc.body, 0),
     };
-    Some((score, snippet))
+    Some((total, snippet))
 }
 
 fn recency_bonus(updated: &str) -> i64 {

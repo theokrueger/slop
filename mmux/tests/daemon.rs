@@ -179,7 +179,10 @@ impl TestClient {
                     return Some(());
                 }
                 ServerMessage::Close { .. } => return None,
-                ServerMessage::Welcome { .. } | ServerMessage::Pong => {}
+                // Clipboard writes are not part of what these tests assert.
+                ServerMessage::Welcome { .. }
+                | ServerMessage::Pong
+                | ServerMessage::Clipboard { .. } => {}
             }
         }
     }
@@ -493,7 +496,9 @@ async fn end_to_end_session_lifecycle() {
         match message {
             Some(ServerMessage::Close { .. }) => closed = true,
             Some(ServerMessage::Draw { data }) => client.screen.apply(&data),
-            Some(ServerMessage::Welcome { .. }) | Some(ServerMessage::Pong) => {}
+            Some(ServerMessage::Welcome { .. })
+            | Some(ServerMessage::Pong)
+            | Some(ServerMessage::Clipboard { .. }) => {}
             None => break,
         }
     }

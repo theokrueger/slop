@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::memory::DocSummary;
 use crate::memory::ops::ArchivedSummary;
-use crate::session::{ProjectId, ProjectSummary, View};
+use crate::session::pane::LinePos;
+use crate::session::{PaneId, ProjectId, ProjectSummary, View};
 
 pub use input::Action;
 pub use input::handle_key;
@@ -374,6 +375,38 @@ impl Prompt {
     }
 }
 
+/// A drag selection inside one pane.
+///
+/// Selection is per client, unlike a pane's scroll position, which is shared:
+/// two clients looking at the same pane select independently. Both ends are
+/// line ids, so output and scrolling cannot move the highlight onto other text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub pane: PaneId,
+    pub anchor: LinePos,
+    pub focus: LinePos,
+}
+
+impl Selection {
+    fn ordered(&self, a: LinePos, b: LinePos) -> (LinePos, LinePos) {
+        if (a.line, a.column) <= (b.line, b.column) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Both ends in reading order.
+    pub fn bounds(&self) -> (LinePos, LinePos) {
+        self.ordered(self.anchor, self.focus)
+    }
+
+    /// Whether the press has not moved yet, which selects nothing.
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub mode: Mode,
@@ -390,6 +423,8 @@ pub struct UiState {
     pub default_project_dir: PathBuf,
     pub status: Option<String>,
     pub status_sticky: bool,
+    /// This client's text selection, cleared when a copy completes.
+    pub selection: Option<Selection>,
 }
 
 impl UiState {
@@ -407,6 +442,7 @@ impl UiState {
             default_project_dir,
             status: None,
             status_sticky: false,
+            selection: None,
         }
     }
 

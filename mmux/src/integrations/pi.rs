@@ -274,9 +274,12 @@ fn executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// An entry that validates on any machine: the command is this test binary,
+    /// which always resolves, so the checks that follow resolution are reachable
+    /// without mmux being installed.
     fn entry(exposure: Option<&str>) -> serde_json::Value {
         let mut value = serde_json::json!({
-            "command": "mmux",
+            "command": std::env::current_exe().unwrap(),
             "args": ["mcp"],
         });
         if let Some(exposure) = exposure {
@@ -302,6 +305,18 @@ mod tests {
         let mut no_args = entry(Some("deferred"));
         no_args["args"] = serde_json::json!(["serve"]);
         assert!(validate_entry(&no_args).is_err());
+    }
+
+    #[test]
+    fn rejects_a_command_that_does_not_resolve() {
+        // A name off `$PATH` and an absolute path that is not there both fail
+        // before any argument or exposure check runs.
+        for command in ["mmux-does-not-exist", "/nonexistent/bin/mmux"] {
+            let mut missing = entry(Some("deferred"));
+            missing["command"] = serde_json::json!(command);
+            let error = validate_entry(&missing).unwrap_err();
+            assert!(error.contains("does not resolve"), "{command}: {error}");
+        }
     }
 
     #[test]

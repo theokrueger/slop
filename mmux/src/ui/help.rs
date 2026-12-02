@@ -4,6 +4,9 @@ pub const TEXT: &str = r#"C-v is the prefix for all mmux commands
     h/C-h        display help
     C-d          detach this client
     <arrows>     select pane
+    S-PgUp/S-PgDn  scroll the pane's history
+    drag         select text in a pane; releasing copies it
+    C-v p        paste the last copied selection
     C-{0,1,2,3}  {close,toggle monocle,open below,open right} current pane
     m/C-m        open memory panel
     t/C-t        open project switcher

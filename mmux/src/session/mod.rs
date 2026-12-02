@@ -15,7 +15,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{DEFAULT_SHELL, PaneConfig, validate_label};
+use crate::config::{DEFAULT_HISTORY, DEFAULT_SHELL, PaneConfig, validate_label};
 use crate::integrations::PaneIntegration;
 use crate::persistence::{self, LayoutConfig, ProjectRecord, SessionRecord};
 use crate::session::layout::{Axis, Direction, Layout, neighbor};
@@ -96,6 +96,7 @@ pub struct SessionConfig {
     pub shell: String,
     pub identity_env: BTreeMap<String, String>,
     pub state_dir: Option<PathBuf>,
+    pub history: u32,
 }
 
 impl SessionConfig {
@@ -106,6 +107,7 @@ impl SessionConfig {
             shell: DEFAULT_SHELL.into(),
             identity_env: BTreeMap::new(),
             state_dir,
+            history: DEFAULT_HISTORY,
         }
     }
 }
@@ -414,6 +416,7 @@ impl Session {
             cwd: cwd.to_path_buf(),
             appearance: self.config.appearance,
             shell: self.config.shell.clone(),
+            history: self.config.history,
         }
     }
 
@@ -1011,6 +1014,13 @@ impl Session {
     }
 
     /// Whether a pane belongs to the project this view is showing.
+    /// Any pane in the session by id, whichever project owns it.
+    pub fn find_pane(&self, pane: PaneId) -> Option<Arc<Pane>> {
+        self.projects
+            .iter()
+            .find_map(|project| project.panes.get(&pane).cloned())
+    }
+
     pub fn pane_visible_in(&self, pane: PaneId, view: &View) -> bool {
         self.view_project(&self.resolve(view))
             .is_some_and(|project| project.panes.contains_key(&pane))

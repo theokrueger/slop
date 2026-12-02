@@ -9,6 +9,8 @@ rows = 30
 cols = 100
 # Palette reported to child programs that query terminal colors: "dark" or "light".
 appearance = "dark"
+# Scrollback lines kept per pane; 0 disables the history.
+history = 2000
 
 [workspace]
 # Base for relative paths; fallback when no project is active.

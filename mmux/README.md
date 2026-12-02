@@ -111,16 +111,27 @@ mmux captures the mouse while attached, so clicking a pane focuses it. On a bare
 Linux console it talks to GPM directly through `/dev/gpmctl` when `TERM=linux`
 and the gpm service is running; otherwise it uses normal terminal mouse reports.
 
-Clicks, drags, and wheel scrolling are forwarded to the pane under the cursor in
-pane-local coordinates, but only when that pane's application has enabled SGR
-mouse reporting. An app-enabled left-button drag stays in the pane where it
-started and is clamped to that pane, so the application's own text selection
-cannot span panes.
+Clicks and drags go to the pane under the cursor in pane-local coordinates when
+that pane's application has enabled SGR mouse reporting. An app-enabled
+left-button drag stays in the pane where it started and is clamped to that pane,
+so the application's own drag never crosses a border.
 
-To select text, hold Shift while dragging. On a normal terminal this uses the
-terminal's native selection; on the Linux console the gpm connection reserves
-Shift+mouse for gpm's built-in selection. Middle-click paste follows the same
-path, and console selection can span pane boundaries.
+The wheel follows what the program asked for. A program that tracks the mouse
+gets the wheel report; a full-screen program without mouse support (`less`,
+`vim`) gets arrow keys, like xterm's `alternateScroll`; anything else - a shell,
+a build log - scrolls the pane's own history, three lines per notch.
+`S-PgUp`/`S-PgDn` scroll a page at a time, and typing returns to the live screen.
+`[terminal] history` sets how many lines each pane keeps.
+
+Dragging in a pane whose application does not track the mouse selects text.
+Both ends are anchored to the pane's history, so the highlight stays on the same
+text while output arrives, and dragging past the pane's edge scrolls the history
+into the selection. Releasing copies it: the text goes to a kill buffer shared by
+clients and to the terminal's clipboard as OSC 52. `C-v p` pastes the kill buffer
+into the focused pane, wrapped in bracketed-paste markers when the program asks
+for them. A selection never leaves its pane - borders, the status bar, and
+neighbouring panes are not part of it - and Shift+drag still reaches the
+terminal's or gpm's own selection if you want one that spans the screen.
 
 In a normal terminal pane, every key that is not a mmux binding, including
 arrows and function keys, is forwarded to the focused pane. A selector pane is
@@ -249,6 +260,7 @@ parts:
 rows = 30
 cols = 100
 appearance = "dark"       # palette reported to programs that query colors
+history = 2000            # scrollback lines kept per pane (0 disables)
 
 [workspace]
 root = "~"                # base for relative paths; fallback when no project is active

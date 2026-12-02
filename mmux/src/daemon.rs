@@ -86,6 +86,7 @@ pub async fn run(
             .into_owned(),
         identity_env,
         state_dir: state_dir.clone(),
+        history: config.terminal.history,
     };
     let (session_tx, session_rx) = mpsc::unbounded_channel();
     let mut session = Session::new(session_config, session_tx);

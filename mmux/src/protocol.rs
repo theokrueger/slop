@@ -114,7 +114,6 @@ pub enum KeyCodeMsg {
     Char(char),
     Null,
     Esc,
-    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +164,6 @@ impl KeyEventMsg {
             KeyCodeMsg::PageUp => modified_tilde(5, &self.modifiers),
             KeyCodeMsg::PageDown => modified_tilde(6, &self.modifiers),
             KeyCodeMsg::F(n) => function_key(*n, &self.modifiers),
-            KeyCodeMsg::Other => Vec::new(),
         }
     }
 }
@@ -196,6 +194,15 @@ fn char_bytes(c: char, modifiers: &KeyModifiers) -> Vec<u8> {
             '@' | ' ' => Some(0),
             '?' => Some(0x7f),
             '['..='_' => Some(code as u8 & 0x1f),
+            // Terminals have no control byte for most digits, so crossterm
+            // decodes the bytes 0x1c..=0x1f as Ctrl+4..=Ctrl+7. Undoing that is
+            // what makes `C-/` reach the pane as the `C-_` byte: most terminals
+            // send both as 0x1f, and emacs and readline bind that byte.
+            '4'..='7' => Some(code as u8 - b'4' + 0x1c),
+            // A terminal speaking the CSI u protocol reports the codepoint
+            // instead, so `C-/` arrives as a plain slash and needs the same
+            // treatment as `C-_`.
+            '/' => Some(0x1f),
             _ => None,
         };
         if let Some(control) = control {
@@ -250,6 +257,16 @@ fn function_key(number: u8, modifiers: &KeyModifiers) -> Vec<u8> {
         10 => b"\x1b[21~",
         11 => b"\x1b[23~",
         12 => b"\x1b[24~",
+        // xterm's extended keys; crossterm decodes `CSI 25~` and friends as
+        // F13-F17, so dropping them would lose keys a terminal can send.
+        13 => b"\x1b[25~",
+        14 => b"\x1b[26~",
+        15 => b"\x1b[28~",
+        16 => b"\x1b[29~",
+        17 => b"\x1b[31~",
+        18 => b"\x1b[32~",
+        19 => b"\x1b[33~",
+        20 => b"\x1b[34~",
         _ => return Vec::new(),
     };
     if modifier == 1 {
@@ -304,6 +321,10 @@ pub enum ServerMessage {
     },
     Close {
         reason: String,
+    },
+    /// Text this client should put on the system clipboard, as OSC 52.
+    Clipboard {
+        text: String,
     },
 }
 
@@ -380,6 +401,33 @@ mod tests {
         assert_eq!(key(KeyCodeMsg::Delete).to_bytes(), b"\x1b[3~".to_vec());
         assert_eq!(key(KeyCodeMsg::F(1)).to_bytes(), b"\x1bOP".to_vec());
         assert_eq!(key(KeyCodeMsg::F(5)).to_bytes(), b"\x1b[15~".to_vec());
+    }
+
+    #[test]
+    fn encodes_extended_function_keys() {
+        assert_eq!(key(KeyCodeMsg::F(13)).to_bytes(), b"\x1b[25~".to_vec());
+        assert_eq!(key(KeyCodeMsg::F(17)).to_bytes(), b"\x1b[31~".to_vec());
+        assert_eq!(key(KeyCodeMsg::F(20)).to_bytes(), b"\x1b[34~".to_vec());
+        // F21 and up only exist in the kitty protocol, where they carry no
+        // legacy encoding, so there are no bytes to forward.
+        assert_eq!(key(KeyCodeMsg::F(21)).to_bytes(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn encodes_control_punctuation() {
+        // Ctrl+4..=Ctrl+7 is how crossterm reports the bytes 0x1c..=0x1f, so
+        // `C-/` (0x1f on the wire) has to come back out as that byte.
+        for (digit, byte) in [('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
+            assert_eq!(ctrl(digit).to_bytes(), vec![byte], "C-{digit}");
+        }
+        // The same byte, spelled the way terminals without CSI u report it.
+        assert_eq!(ctrl('_').to_bytes(), vec![0x1f]);
+        assert_eq!(ctrl('/').to_bytes(), vec![0x1f]);
+        assert_eq!(ctrl('\\').to_bytes(), vec![0x1c]);
+        assert_eq!(ctrl(']').to_bytes(), vec![0x1d]);
+        assert_eq!(ctrl('^').to_bytes(), vec![0x1e]);
+        assert_eq!(ctrl('@').to_bytes(), vec![0]);
+        assert_eq!(ctrl('?').to_bytes(), vec![0x7f]);
     }
 
     #[test]
