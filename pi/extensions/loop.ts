@@ -25,9 +25,8 @@ const STATUS_KEY = "20loop";
 const QUESTION_TOOL = "ask_user";
 const GOAL_TYPE = "loop-goal";
 const ACTIONS = ["on", "off", "goal"];
-const VERDICT_LABEL = { met: "met", not_yet: "not-yet", impossible: "blocked" } as const;
 
-const CAP = 25; // attempts before the loop gives up
+const MAX_ATTEMPTS = 10; // attempts before the loop gives up
 const GOAL_LIMIT = 4000; // a condition, not an essay
 const JUDGE_MESSAGES = 40; // recent messages carry the evidence
 const JUDGE_MAX_TOKENS = 500;
@@ -185,6 +184,7 @@ export default function (pi: ExtensionAPI) {
   let current: string | undefined;
   let iterations = 0;
   let idleTurns = 0;
+  let phase: "run" | "eval" = "run";
   let lastJudgment: Judgment | undefined;
   let evalAbort: AbortController | undefined; // stops an in-flight judge on off/restart
   let generation = 0; // invalidates an evaluation racing with stop/start
@@ -192,8 +192,8 @@ export default function (pi: ExtensionAPI) {
 
   const progress = () => {
     if (!current) return "";
-    const verdict = lastJudgment ? VERDICT_LABEL[lastJudgment.verdict] : "start";
-    return `loop ${iterations}/${CAP} · ${verdict}`;
+    // Attempts are zero-based; `iterations` counts completed evaluations.
+    return phase === "eval" ? `loop ${iterations} (eval)` : `loop ${iterations}`;
   };
 
   const renderStatus = (ctx: ExtensionContext) =>
@@ -222,9 +222,10 @@ export default function (pi: ExtensionAPI) {
     current = goal;
     generation += 1;
     clearCounters();
+    phase = "run";
     lastJudgment = undefined;
     renderStatus(ctx);
-    ctx.ui.notify(`Loop started (max ${CAP}, non-interactive).`, "info");
+    ctx.ui.notify(`Loop started (max ${MAX_ATTEMPTS}, non-interactive).`, "info");
     if (!ctx.isIdle()) {
       ctx.ui.notify("The current turn is still running; steering the goal into it.", "info");
       pi.sendUserMessage(
@@ -401,7 +402,8 @@ export default function (pi: ExtensionAPI) {
       return stop(ctx, "Loop stopped: the run ended with an error.");
 
     const goal = current;
-    ctx.ui.setStatus(STATUS_KEY, `loop ${iterations + 1}/${CAP} · evaluating`);
+    phase = "eval";
+    renderStatus(ctx);
 
     const { transcript, corpus } = judgeInput(event.context.llmMessages);
     const judgment = await judge(ctx, transcript, corpus);
@@ -418,7 +420,6 @@ export default function (pi: ExtensionAPI) {
 
     lastJudgment = judgment;
     iterations += 1;
-    renderStatus(ctx);
 
     const conclude = (text: string, notice: string) => {
       stop(ctx, notice);
@@ -440,11 +441,14 @@ export default function (pi: ExtensionAPI) {
         `Goal cannot be met: ${oneLine(judgment.reason, 160)}`,
       );
 
-    if (iterations >= CAP)
+    if (iterations >= MAX_ATTEMPTS)
       return conclude(
-        `**Loop stopped at the ${CAP}-attempt cap.** Last: ${judgment.reason}`,
-        `Loop stopped at the ${CAP}-attempt cap.`,
+        `**Loop stopped at the ${MAX_ATTEMPTS}-attempt cap.** Last: ${judgment.reason}`,
+        `Loop stopped at the ${MAX_ATTEMPTS}-attempt cap.`,
       );
+
+    phase = "run";
+    renderStatus(ctx);
 
     // A turn that only talked is a turn the loop cannot build on. Check the whole
     // iteration: a productive turn may end with a prose summary after its tools.

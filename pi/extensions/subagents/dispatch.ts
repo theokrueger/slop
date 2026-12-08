@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import type { AgentConfig } from "./agents.ts";
 
@@ -140,6 +141,10 @@ function verdict(
       };
     case "length":
       return { status: "failed", error: "Subagent output was truncated at the model's token limit" };
+    case "pending":
+      return { status: "failed", error: "Subagent stopped before completing its response" };
+    case "deferred":
+      return { status: "failed", error: "Subagent's model request was deferred" };
     default:
       break;
   }
@@ -151,7 +156,8 @@ function verdict(
 
 function failure(state: State): string | undefined {
   if (state.errorMessage) return state.errorMessage;
-  const line = state.stderr.split("\n").find((line) => line.trim());
+  // Only the tail of stderr is kept, so the last non-empty line is the useful one.
+  const line = state.stderr.split("\n").findLast((line) => line.trim());
   return line?.trim();
 }
 
@@ -182,6 +188,9 @@ function invocation(options: RunOptions): { command: string; args: string[] } {
     "builtin:tool-search",
     "--tools",
     toolsArg(options.agent.tools),
+    // Keep the child on the parent's config/auth even when --agent-dir was used.
+    "--agent-dir",
+    getAgentDir(),
   ];
   if (options.model) args.push("--model", options.model);
   if (options.thinking) args.push("--thinking", options.thinking);
@@ -373,6 +382,11 @@ function clamp(text: string, maxOutput: number): string {
 
 /** The child inherits credentials and config; only the session identity is dropped. */
 function childEnv(): NodeJS.ProcessEnv {
-  const { PI_SESSION_ID: _id, PI_SESSION_PATH: _path, ...env } = process.env;
+  const {
+    PI_SESSION_ID: _id,
+    PI_SESSION_FILE: _file,
+    PI_SESSION_PATH: _path,
+    ...env
+  } = process.env;
   return env;
 }

@@ -69,7 +69,7 @@ export default function (pi: ExtensionAPI) {
       {
         systemPrompt: ctx.getSystemPrompt(),
         messages: [
-          ...convertToLlm(ctx.sessionManager.buildSessionContext().messages),
+          ...convertToLlm(ctx.sessionManager.buildSessionProjection().messages),
           {
             role: "user" as const,
             content: [{ type: "text" as const, text: ASK(question) }],
@@ -78,7 +78,11 @@ export default function (pi: ExtensionAPI) {
         ],
       },
       {
-        reasoning: model.reasoning ? ctx.thinkingLevel : undefined,
+        // streamSimple uses an omitted reasoning level for "off".
+        reasoning:
+          model.reasoning && ctx.thinkingLevel !== "off"
+            ? ctx.thinkingLevel
+            : undefined,
         sessionId: ctx.sessionManager.getSessionId(), // shares the main thread's prompt cache
         signal,
       },

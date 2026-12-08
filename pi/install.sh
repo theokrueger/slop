@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Install this pi config into ~/.pi/agent (override with PI_AGENT_DIR).
+# Install this pi config into ~/.pi/agent.
+# Override with PI_AGENT_DIR or PI_CODING_AGENT_DIR.
 set -euo pipefail
 
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-dst=${PI_AGENT_DIR:-$HOME/.pi/agent}
-files=(APPEND_SYSTEM.md SYSTEM.md settings.json mcp.json keybindings.json)
+dst=${PI_AGENT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}
+files=(APPEND_SYSTEM.md SYSTEM.md settings.json mcp.json keybindings.json subagent-tiers.json)
 
 mkdir -p -- "$dst"
 

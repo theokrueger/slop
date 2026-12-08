@@ -10,10 +10,8 @@
  * previous attempt — no nudge, no duplicate entries, just a plain retry.
  */
 
-import type {
-  AgentMessage,
-  ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CUSTOM_TYPE = "retry-continue";
 

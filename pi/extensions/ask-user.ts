@@ -2,13 +2,15 @@
  * ask_user — ask the user one question, with optional short choices.
  *
  * The whole surface is `question` plus an optional list of option strings. The
- * dialog always has a freeform line and always allows multi-select (space), so
- * there is nothing to configure and no way to construct a dead end: the user can
- * ignore the options and type anything. Escape cancels the call.
+ * TUI dialog always has a freeform line and always allows multi-select (space),
+ * so there is nothing to configure and no way to construct a dead end: the user
+ * can ignore the options and type anything. RPC has no custom components, so it
+ * uses a single-select dialog with a freeform row. Escape cancels the call.
  */
 
 import type {
   ExtensionAPI,
+  ExtensionContext,
   ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -23,6 +25,8 @@ import {
 import { Type } from "typebox";
 
 const FREEFORM_LABEL = "Type your own answer...";
+/** RPC fallback row; `ui.select` only returns strings. */
+const RPC_FREEFORM_LABEL = "Other (type your own answer)";
 
 /** What the user picked. */
 type Response =
@@ -279,6 +283,7 @@ function choiceDialog(
 /** Ask one question. Returns null when the user cancels or the call aborts. */
 function askOne(
   ui: ExtensionUIContext,
+  mode: ExtensionContext["mode"],
   question: string,
   options: string[],
   signal: AbortSignal | undefined,
@@ -286,6 +291,22 @@ function askOne(
   if (signal?.aborted) return Promise.resolve(null);
 
   if (options.length > 0) {
+    // custom() is TUI-only and returns undefined in RPC mode, so use the
+    // native dialog and append a freeform row to keep the same contract.
+    if (mode !== "tui") {
+      return ui
+        .select(question, [...options, RPC_FREEFORM_LABEL], { signal })
+        .then(async (choice) => {
+          if (choice === undefined) return null;
+          if (choice !== RPC_FREEFORM_LABEL) {
+            return { kind: "selection" as const, selections: [choice] };
+          }
+          const text = (
+            await ui.input(question, "Type your answer...", { signal })
+          )?.trim();
+          return text ? { kind: "text" as const, text } : null;
+        });
+    }
     return choiceDialog(ui, question, options, signal);
   }
 
@@ -350,7 +371,7 @@ export default function askUser(pi: ExtensionAPI) {
         details: { cancelled: false } satisfies AskDetails,
       });
 
-      const response = await askOne(ctx.ui, question, options, signal);
+      const response = await askOne(ctx.ui, ctx.mode, question, options, signal);
       if (!response) {
         return {
           content: [{ type: "text", text: "User cancelled the question" }],

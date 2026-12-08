@@ -12,7 +12,7 @@
  */
 
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { getAgentDir, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Usage } from "@earendil-works/pi-ai";
@@ -78,9 +78,8 @@ function recordOf(entry: SessionEntry, at: number): UsageRecord | undefined {
   }
 }
 
-async function collect(): Promise<UsageRecord[]> {
+async function collect(dir: string): Promise<UsageRecord[]> {
   const since = Date.now() - 30 * DAY;
-  const dir = join(getAgentDir(), "sessions");
   const byKey = new Map<string, UsageRecord>();
 
   for (const name of await readdir(dir, { recursive: true }).catch(() => [])) {
@@ -211,7 +210,17 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("usage", {
     description: "Show token and cost totals for the last 24h, 7d, and 30d",
     handler: async (_args, ctx) => {
-      const records = await collect();
+      // Default sessions live under the agent directory; --session-dir and
+      // PI_CODING_AGENT_SESSION_DIR replace that tree with one directory.
+      const defaultRoot = join(getAgentDir(), "sessions");
+      const sessionDir = ctx.sessionManager.getSessionDir();
+      const root =
+        !sessionDir ||
+        sessionDir === defaultRoot ||
+        sessionDir.startsWith(`${defaultRoot}${sep}`)
+          ? defaultRoot
+          : sessionDir;
+      const records = await collect(root);
       if (!records.length) {
         ctx.ui.notify("No model usage recorded in the last 30 days.", "info");
         return;

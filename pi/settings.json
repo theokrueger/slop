@@ -19,7 +19,6 @@
   "outputPad": 0,
   "autocompleteMaxVisible": 7,
   "collapseChangelog": true,
-  "enableInstallTelemetry": false,
   "doubleEscapeAction": "tree",
   "fullscreenExitOutput": "resume-hint",
   "fullscreenCopyOnSelect": true,
