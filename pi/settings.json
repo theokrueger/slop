@@ -1,0 +1,40 @@
+{
+  "defaultTools": [
+    "-read",
+    "-write",
+    "-edit",
+    "-grep",
+    "-find",
+    "-ls",
+    "-powershell"
+  ],
+  "hideThinkingBlock": true,
+  "terminal": {
+    "showTerminalProgress": false
+  },
+  "followUpMode": "one-at-a-time",
+  "enableSkillCommands": true,
+  "quietStartup": true,
+  "editorPaddingX": 0,
+  "outputPad": 0,
+  "autocompleteMaxVisible": 7,
+  "collapseChangelog": true,
+  "enableInstallTelemetry": false,
+  "doubleEscapeAction": "tree",
+  "fullscreenExitOutput": "resume-hint",
+  "fullscreenCopyOnSelect": true,
+  "theme": "system",
+  "treeFilterMode": "no-tools",
+  "markdown": {
+    "mermaid": "final"
+  },
+  "compaction": {
+    "enabled": false
+  },
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  }
+}

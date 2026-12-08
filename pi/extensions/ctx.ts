@@ -1,0 +1,495 @@
+/**
+ * Editable context: the conversation as an editable JSON file, plus a meter.
+ *
+ * The mirror lives beside the session and is rebuilt from the newest `ctx`
+ * state on the branch, so pruning survives resume and branch switches. Accepted
+ * edits are appended as custom state entries, not compaction summaries. A meter
+ * lives only in the mirror, so it stays out of the session tree while the model
+ * still sees (and can prune) the budget line.
+ */
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Usage } from "@earendil-works/pi-ai";
+
+const SUFFIX = ".ctx.json";
+const METER_TYPE = "meter";
+const REJECT_TYPE = "ctx-reject";
+const STATE_TYPE = "ctx";
+const STATE_VERSION = 1;
+const SECTION = "ctx";
+
+/** Path and edit instructions; everything else stays in SYSTEM.md. */
+const guide = (path: string) =>
+  `Your editable context is the JSON message array at ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware when you perform edits, and only perform them at turn boundaries.`
+
+/** Beside the session file; ephemeral sessions use a temp path. */
+function transcriptPath(ctx: ExtensionContext): string {
+  const { sessionManager } = ctx;
+  const file = sessionManager.getSessionFile();
+  if (file) return `${file.replace(/\.jsonl$/, "")}${SUFFIX}`;
+  return join(tmpdir(), "pi-ctx", `${sessionManager.getSessionId()}${SUFFIX}`);
+}
+
+type Loose = Record<string, unknown>;
+
+const isRecord = (value: unknown): value is Loose =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isText = (block: Loose) => block.type === "text" && typeof block.text === "string";
+const isImage = (block: Loose) =>
+  block.type === "image" &&
+  typeof block.data === "string" &&
+  typeof block.mimeType === "string";
+const isThinking = (block: Loose) =>
+  block.type === "thinking" && typeof block.thinking === "string";
+const isToolCall = (block: Loose) =>
+  block.type === "toolCall" &&
+  typeof block.id === "string" &&
+  typeof block.name === "string" &&
+  isRecord(block.arguments);
+const isBlock = (block: Loose) => isText(block) || isImage(block);
+
+const timestamp = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : Date.now();
+
+const ZERO_USAGE: Usage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const zeroUsage = (): Usage => ({ ...ZERO_USAGE, cost: { ...ZERO_USAGE.cost } });
+
+const USAGE_NUMBERS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const;
+const USAGE_COSTS = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
+
+function isUsage(value: unknown): value is Usage {
+  if (!isRecord(value)) return false;
+  const cost = value.cost;
+  if (!isRecord(cost)) return false;
+  return (
+    USAGE_NUMBERS.every((key) => typeof value[key] === "number") &&
+    USAGE_COSTS.every((key) => typeof cost[key] === "number")
+  );
+}
+
+/** User/toolResult/custom content: a string, or text/image blocks. */
+function plainContent(value: unknown): unknown {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value) || !value.every((block) => isRecord(block) && isBlock(block)))
+    return undefined;
+  return value;
+}
+
+/** Assistant content must be blocks; a string becomes one text block. */
+function assistantContent(value: unknown): unknown[] | undefined {
+  if (value == null) return [];
+  if (typeof value === "string") return [{ type: "text", text: value }];
+  if (!Array.isArray(value)) return undefined;
+  const blocks: unknown[] = [];
+  for (const block of value) {
+    if (!isRecord(block)) return undefined;
+    if (!isText(block) && !isThinking(block) && !isToolCall(block)) return undefined;
+    blocks.push(block);
+  }
+  return blocks;
+}
+
+const STOP_REASONS = new Set([
+  "pending",
+  "stop",
+  "length",
+  "toolUse",
+  "error",
+  "aborted",
+  "deferred",
+]);
+
+type Normalized = { message: AgentMessage } | { error: string };
+
+/** Rebuild one message, rejecting shapes pi's converters cannot handle. */
+function normalizeMessage(value: unknown): Normalized {
+  if (!isRecord(value)) return { error: "entry is not an object" };
+  if (typeof value.role !== "string") return { error: "`role` must be a string" };
+  const ts = timestamp(value.timestamp);
+
+  switch (value.role) {
+    case "user": {
+      const content = plainContent(value.content);
+      if (content === undefined)
+        return { error: "`content` must be a string or an array of text/image blocks" };
+      return { message: { role: "user", content, timestamp: ts } as AgentMessage };
+    }
+    case "assistant": {
+      const content = assistantContent(value.content);
+      if (!content)
+        return {
+          error: "`content` must be an array of text, thinking or toolCall blocks",
+        };
+      const stopReason =
+        typeof value.stopReason === "string" && STOP_REASONS.has(value.stopReason)
+          ? value.stopReason
+          : "stop";
+      return {
+        message: {
+          role: "assistant",
+          content,
+          api: typeof value.api === "string" ? value.api : "ctx",
+          provider: typeof value.provider === "string" ? value.provider : "ctx",
+          model: typeof value.model === "string" ? value.model : "ctx",
+          usage: isUsage(value.usage) ? value.usage : zeroUsage(),
+          stopReason,
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    }
+    case "toolResult": {
+      const content = plainContent(value.content);
+      if (content === undefined)
+        return { error: "`content` must be a string or an array of text/image blocks" };
+      if (typeof value.toolCallId !== "string" || typeof value.toolName !== "string")
+        return { error: "`toolCallId` and `toolName` must be strings" };
+      return {
+        message: {
+          role: "toolResult",
+          toolCallId: value.toolCallId,
+          toolName: value.toolName,
+          content: typeof content === "string" ? [{ type: "text", text: content }] : content,
+          isError: value.isError === true,
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    }
+    case "custom": {
+      const content = plainContent(value.content);
+      if (content === undefined)
+        return { error: "`content` must be a string or an array of text/image blocks" };
+      if (typeof value.customType !== "string")
+        return { error: "`customType` must be a string" };
+      return {
+        message: {
+          role: "custom",
+          customType: value.customType,
+          content,
+          display: value.display === true,
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    }
+    case "branchSummary":
+      if (typeof value.summary !== "string") return { error: "`summary` must be a string" };
+      return {
+        message: {
+          role: "branchSummary",
+          summary: value.summary,
+          fromId: typeof value.fromId === "string" ? value.fromId : null,
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    case "compactionSummary":
+      if (typeof value.summary !== "string") return { error: "`summary` must be a string" };
+      return {
+        message: {
+          role: "compactionSummary",
+          summary: value.summary,
+          tokensBefore: typeof value.tokensBefore === "number" ? value.tokensBefore : 0,
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    case "bashExecution":
+      if (typeof value.command !== "string" || typeof value.output !== "string")
+        return { error: "`command` and `output` must be strings" };
+      return {
+        message: {
+          role: "bashExecution",
+          command: value.command,
+          output: value.output,
+          exitCode: typeof value.exitCode === "number" ? value.exitCode : undefined,
+          cancelled: value.cancelled === true,
+          truncated: value.truncated === true,
+          ...(typeof value.fullOutputPath === "string"
+            ? { fullOutputPath: value.fullOutputPath }
+            : {}),
+          ...(typeof value.fullOutputError === "string"
+            ? { fullOutputError: value.fullOutputError }
+            : {}),
+          ...(value.excludeFromContext === true ? { excludeFromContext: true } : {}),
+          timestamp: ts,
+        } as AgentMessage,
+      };
+    default:
+      return { error: `unknown role \`${value.role}\`` };
+  }
+}
+
+type Parsed = { messages: AgentMessage[] } | { error: string };
+
+/** Parse the model's edit, or identify the entry that stopped it. */
+function parseTranscript(json: string): Parsed {
+  let edited: unknown;
+  try {
+    edited = JSON.parse(json);
+  } catch {
+    return { error: "the file is not valid JSON" };
+  }
+  if (!Array.isArray(edited)) return { error: "the top level must be an array of messages" };
+  if (edited.length === 0) return { error: "the array is empty; keep at least one message" };
+
+  const messages: AgentMessage[] = [];
+  for (const [index, entry] of edited.entries()) {
+    if (isRecord(entry) && entry.role === "system") continue;
+    const result = normalizeMessage(entry);
+    if ("error" in result) {
+      const role = isRecord(entry) && typeof entry.role === "string" ? entry.role : "?";
+      return { error: `entry ${index} (${role}): ${result.error}` };
+    }
+    messages.push(result.message);
+  }
+  if (messages.length === 0) return { error: "no messages left after dropping system entries" };
+  return { messages };
+}
+
+/** The context as the model left it. `base` and `last` locate the branch seam. */
+interface Snapshot {
+  version: typeof STATE_VERSION;
+  messages: AgentMessage[];
+  base: number;
+  last?: string;
+}
+
+const isSnapshot = (value: unknown): value is Snapshot =>
+  isRecord(value) &&
+  value.version === STATE_VERSION &&
+  Array.isArray(value.messages) &&
+  value.messages.every((message) => isRecord(message) && typeof message.role === "string") &&
+  typeof value.base === "number" &&
+  Number.isInteger(value.base) &&
+  value.base >= 0 &&
+  (value.last === undefined || typeof value.last === "string");
+
+/** The newest ctx state on the current branch, if any. */
+function snapshotOf(ctx: ExtensionContext): Snapshot | undefined {
+  let found: Snapshot | undefined;
+  for (const entry of ctx.sessionManager.getBranch()) {
+    if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
+    if (isSnapshot(entry.data)) found = entry.data;
+  }
+  return found;
+}
+
+/** Cheap identity for a session message, used to notice a rewritten branch. */
+function messageKey(message: AgentMessage): string {
+  const m = message as unknown as Loose;
+  const content = m.content;
+  const size =
+    typeof content === "string" ? content.length : Array.isArray(content) ? content.length : -1;
+  return [
+    m.role,
+    m.timestamp ?? "",
+    m.toolCallId ?? "",
+    m.customType ?? "",
+    m.toolName ?? "",
+    size,
+  ].join("\u0000");
+}
+
+/** Told to the model when its edit does not parse; the file is reverted when possible. */
+const rejected = (problem: string, reverted: boolean): AgentMessage =>
+  ({
+    role: "custom",
+    customType: REJECT_TYPE,
+    content: reverted
+      ? `[ctx] Edit rejected: ${problem}. The file was reverted to the previous working context; re-read it before retrying.`
+      : `[ctx] Edit rejected: ${problem}. Previous context applies, but the file could not be reverted; restore it before retrying.`,
+    display: true,
+    timestamp: Date.now(),
+  }) as AgentMessage;
+
+/** Turns so far on the branch; `agent_end` only carries the messages of one run. */
+function turns(ctx: ExtensionContext): number {
+  let count = 0;
+  for (const entry of ctx.sessionManager.getBranch())
+    if (entry.type === "message" && entry.message.role === "user") count += 1;
+  return count;
+}
+
+/** A mirror-only meter: in the model's context, never a session message. */
+const meterMessage = (content: string): AgentMessage =>
+  ({
+    role: "custom",
+    customType: METER_TYPE,
+    content,
+    display: false,
+    timestamp: Date.now(),
+  }) as AgentMessage;
+
+/** Turn and how much of the context window is used. */
+function meter(ctx: ExtensionContext, turn: number): string {
+  const percent = ctx.getContextUsage()?.percent;
+  return `[turn ${turn} | ctx: ${percent == null ? "?" : `${Math.round(percent)}%`}]`;
+}
+
+export default function (pi: ExtensionAPI) {
+  let edited: AgentMessage[] | null = null; // null until the model edits
+  let seenKeys: string[] = []; // session messages already folded into edited
+  let stale = false; // file belongs to another branch or session
+  let sent = ""; // JSON last written, to tell a model edit from the mirror
+  let sentAt = 0; // session messages the mirror already reflects
+  let restoring = true; // first request after resume or branch switch
+  let pending: string | null = null; // meter waiting to be filed into the mirror
+
+  const reset = () => {
+    edited = null;
+    seenKeys = [];
+    sent = "";
+    sentAt = 0;
+    restoring = true;
+    stale = true;
+    pending = null;
+  };
+
+  /** Adopt the newest state on this branch, if the seam it recorded still exists. */
+  const restore = (ctx: ExtensionContext, keys: string[]) => {
+    const snapshot = snapshotOf(ctx);
+    if (!snapshot || snapshot.messages.length === 0) return;
+    let at = snapshot.base;
+    if (snapshot.last !== undefined) {
+      const index = keys.lastIndexOf(snapshot.last);
+      if (index < 0) return;
+      at = index + 1;
+    }
+    if (at > keys.length) return;
+    edited = snapshot.messages;
+    seenKeys = keys.slice(0, at);
+  };
+
+  /** Record the state the model just wrote, as the next node on the branch. */
+  const save = (ctx: ExtensionContext, keys: string[]) => {
+    if (!edited) return;
+    const previous = snapshotOf(ctx);
+    if (previous && JSON.stringify(previous.messages) === JSON.stringify(edited)) return;
+    const snapshot: Snapshot = {
+      version: STATE_VERSION,
+      messages: edited,
+      base: keys.length,
+      last: keys[keys.length - 1],
+    };
+    try {
+      pi.appendEntry(STATE_TYPE, snapshot);
+    } catch {
+      // A state we cannot persist still applies to this run.
+    }
+  };
+
+  pi.on("before_agent_start", (event, ctx) => {
+    event.systemPromptOptions.sections[SECTION] = guide(transcriptPath(ctx));
+  });
+
+  pi.on("context", async (event, ctx) => {
+    const session = event.messages;
+
+    // Fold in new messages. Compaction and branch switches can rewrite the
+    // prefix without changing its length, so compare the messages themselves.
+    const keys = session.map(messageKey);
+    if (restoring) {
+      restoring = false;
+      restore(ctx, keys);
+    }
+    const continues =
+      seenKeys.length <= keys.length &&
+      seenKeys.every((key, index) => key === keys[index]);
+    if (!continues) edited = null;
+    else if (edited) edited = [...edited, ...session.slice(seenKeys.length)];
+    seenKeys = keys;
+
+    const file = transcriptPath(ctx);
+    const disk = await readFile(file, "utf8").catch(() => null);
+
+    // A file we did not write is the model's edit. A rejected edit is discarded:
+    // the working context is written back below, so a retry starts from clean state.
+    let problem: string | undefined;
+    if (disk !== null && !stale && disk !== sent) {
+      const parsed = parseTranscript(disk);
+      if ("error" in parsed) problem = parsed.error;
+      else {
+        // The file predates this turn's messages, so add back the ones it lacks.
+        const from = Math.min(sentAt, session.length);
+        const known = new Set(parsed.messages.map(messageKey));
+        edited = [
+          ...parsed.messages,
+          ...session.slice(from).filter((message) => !known.has(messageKey(message))),
+        ];
+        save(ctx, keys);
+      }
+    }
+    stale = false;
+
+    const history = edited ?? session;
+
+    // Add the meter to the mirror rather than sending it as a message, so the
+    // model still sees (and can prune) the line without a session entry. It belongs
+    // at the end of the assistant's turn, before anything the user has said since,
+    // so a queued prompt does not end up above the budget line.
+    if (pending !== null) {
+      let at = history.length;
+      while (at > 0 && history[at - 1].role === "user") at -= 1;
+      edited = [...history.slice(0, at), meterMessage(pending), ...history.slice(at)];
+      pending = null;
+    }
+    const messages = edited ?? history;
+    const json = JSON.stringify(messages, null, 2);
+
+    if (problem) {
+      // Discard the rejected edit rather than leaving invalid JSON on disk.
+      // `sent` is only advanced once the revert is durable, so a failed write
+      // retries on the next request instead of being mistaken for a model edit.
+      let reverted = false;
+      try {
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, json, "utf8");
+        sent = json;
+        sentAt = session.length;
+        reverted = true;
+      } catch {
+        // Keep the previous `sent`; the next context pass will try again.
+      }
+      return { messages: [...messages, rejected(problem, reverted)] };
+    }
+
+    if (json !== disk) {
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, json, "utf8");
+    }
+    sent = json;
+    sentAt = session.length;
+    return edited ? { messages } : undefined;
+  });
+
+  // Hand the meter to the next request, where it becomes a mirror message. Never
+  // sendMessage here: `agent_end` still counts as streaming, so an unguarded send
+  // is steered into the agent, which replies, ends, meters again, and loops
+  // forever.
+  pi.on("agent_end", (_event, ctx) => {
+    pending = meter(ctx, turns(ctx));
+  });
+
+  pi.on("session_start", () => reset());
+
+  pi.on("session_tree", () => reset());
+
+  pi.on("session_compact", () => {
+    stale = true;
+    sentAt = 0;
+  });
+}
