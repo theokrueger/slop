@@ -1,3 +1,3 @@
 - style: clean, clear, concise, direct.
-- code: use static analysis, linting, and formatters. inform user if those tools are missing.
+- code: use static analysis, linting, and formatters.
 - git: read-only operations are solely permitted.

@@ -1,33 +1,45 @@
 /**
- * Editable context: the conversation as an editable JSON file, plus a meter.
+ * Editable context: the conversation as an editable JSON file, plus a budget tick.
  *
  * The mirror lives beside the session and is rebuilt from the newest `ctx`
  * state on the branch, so pruning survives resume and branch switches. Accepted
- * edits are appended as custom state entries, not compaction summaries. A meter
- * lives only in the mirror, so it stays out of the session tree while the model
- * still sees (and can prune) the budget line.
+ * edits are appended as custom state entries, not compaction summaries. The tick
+ * is measured on the mirror, primed in the system prompt, and appended to a real
+ * tool result, so it arrives where the model is working and reads as tool output
+ * it can prune like any other message.
  */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Usage } from "@earendil-works/pi-ai";
+import type { TextContent, Usage } from "@earendil-works/pi-ai";
 
 const SUFFIX = ".ctx.json";
-const METER_TYPE = "meter";
 const REJECT_TYPE = "ctx-reject";
 const STATE_TYPE = "ctx";
 const STATE_VERSION = 1;
 const SECTION = "ctx";
+const TICK_FRACTION = 0.2; // context growth between ticks, as a share of the window
+const TICK_FLOOR = 15_000; // ...but never fewer tokens than this
+const WARN_FRACTION = 0.95; // past this the line stops reporting and asks for a prune
+
+/** Openings of the prompt text. A mirror copy of either would reach the model twice. */
+const GUIDE_OPENER = "Your editable context is the JSON message array at";
+const PRIME_OPENER = "Some tool results end with a `[context use]` line";
 
 /** Path and edit instructions; everything else stays in SYSTEM.md. */
 const guide = (path: string) =>
-  `Your editable context is the JSON message array at ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware when you perform edits, and only perform them at turn boundaries.`
+  `${GUIDE_OPENER} ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware when you perform edits, and only perform them at turn boundaries.`
+
+/** Names the tick before it appears, so the line reads as a budget signal, not output. */
+const prime = (path: string) =>
+  `${PRIME_OPENER} reporting the share of the context window in use. Prune ${path} when it climbs; a line only arrives after another step of growth, so a prune buys quiet. Past ${Math.round(WARN_FRACTION * 100)}% the line asks for a prune outright.`
 
 /** Beside the session file; ephemeral sessions use a temp path. */
 function transcriptPath(ctx: ExtensionContext): string {
@@ -55,6 +67,22 @@ const isToolCall = (block: Loose) =>
   typeof block.name === "string" &&
   isRecord(block.arguments);
 const isBlock = (block: Loose) => isText(block) || isImage(block);
+
+/** Text of a string or block-array content; image and other blocks contribute nothing. */
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  const parts: string[] = [];
+  for (const block of value)
+    if (isRecord(block) && typeof block.text === "string") parts.push(block.text);
+  return parts.join("\n");
+}
+
+/** A copy of the prompt, which the system message already carries; keeping it sends it twice. */
+const echoesPrompt = (entry: Loose): boolean => {
+  const text = textOf(entry.content).trimStart();
+  return text.startsWith(GUIDE_OPENER) || text.startsWith(PRIME_OPENER);
+};
 
 const timestamp = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : Date.now();
@@ -248,7 +276,8 @@ function parseTranscript(json: string): Parsed {
 
   const messages: AgentMessage[] = [];
   for (const [index, entry] of edited.entries()) {
-    if (isRecord(entry) && entry.role === "system") continue;
+    // The prompt arrives as the leading system message; a copy in the mirror would repeat it.
+    if (isRecord(entry) && (entry.role === "system" || echoesPrompt(entry))) continue;
     const result = normalizeMessage(entry);
     if ("error" in result) {
       const role = isRecord(entry) && typeof entry.role === "string" ? entry.role : "?";
@@ -256,7 +285,8 @@ function parseTranscript(json: string): Parsed {
     }
     messages.push(result.message);
   }
-  if (messages.length === 0) return { error: "no messages left after dropping system entries" };
+  if (messages.length === 0)
+    return { error: "no messages left after dropping system entries and prompt copies" };
   return { messages };
 }
 
@@ -316,29 +346,22 @@ const rejected = (problem: string, reverted: boolean): AgentMessage =>
     timestamp: Date.now(),
   }) as AgentMessage;
 
-/** Turns so far on the branch; `agent_end` only carries the messages of one run. */
-function turns(ctx: ExtensionContext): number {
-  let count = 0;
-  for (const entry of ctx.sessionManager.getBranch())
-    if (entry.type === "message" && entry.message.role === "user") count += 1;
-  return count;
-}
+/** Tokens of growth between ticks: a tenth of the window, but never fewer than the floor. */
+const tickStep = (window: number) =>
+  Math.max(Math.round(window * TICK_FRACTION), TICK_FLOOR);
 
-/** A mirror-only meter: in the model's context, never a session message. */
-const meterMessage = (content: string): AgentMessage =>
-  ({
-    role: "custom",
-    customType: METER_TYPE,
-    content,
-    display: false,
-    timestamp: Date.now(),
-  }) as AgentMessage;
+const short = (count: number) =>
+  count >= 1_000_000
+    ? `${Math.round(count / 1_000_000)}M`
+    : count >= 1000
+      ? `${Math.floor(count / 1000)}k`
+      : `${count}`;
 
-/** Turn and how much of the context window is used. */
-function meter(ctx: ExtensionContext, turn: number): string {
-  const percent = ctx.getContextUsage()?.percent;
-  return `[turn ${turn} | ctx: ${percent == null ? "?" : `${Math.round(percent)}%`}]`;
-}
+/** The line appended to a tool result; `prime` has already said what it means. */
+const tickText = (used: number, window: number, path: string, warn: boolean): TextContent => ({
+  type: "text",
+  text: `\n\n[context use] ${Math.round((used / window) * 100)}% used (${short(used)}/${short(window)} est.)${warn ? ` — prune ${path} now` : ""}`,
+});
 
 export default function (pi: ExtensionAPI) {
   let edited: AgentMessage[] | null = null; // null until the model edits
@@ -347,7 +370,9 @@ export default function (pi: ExtensionAPI) {
   let sent = ""; // JSON last written, to tell a model edit from the mirror
   let sentAt = 0; // session messages the mirror already reflects
   let restoring = true; // first request after resume or branch switch
-  let pending: string | null = null; // meter waiting to be filed into the mirror
+  let marked: number | null = null; // estimated tokens when the last tick landed
+  let due: { used: number; window: number; path: string; warn: boolean } | null = null; // awaiting a tool result
+  let warned = false; // a warning went out since the context last sat below the line
 
   const reset = () => {
     edited = null;
@@ -356,7 +381,9 @@ export default function (pi: ExtensionAPI) {
     sentAt = 0;
     restoring = true;
     stale = true;
-    pending = null;
+    marked = null;
+    due = null;
+    warned = false;
   };
 
   /** Adopt the newest state on this branch, if the seam it recorded still exists. */
@@ -392,8 +419,11 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  // Assigned, never appended: Pi diffs these sections against the ones the model
+  // already has and patches only what changed, so the section is never re-sent.
   pi.on("before_agent_start", (event, ctx) => {
-    event.systemPromptOptions.sections[SECTION] = guide(transcriptPath(ctx));
+    const path = transcriptPath(ctx);
+    event.systemPromptOptions.sections[SECTION] = `${guide(path)}\n\n${prime(path)}`;
   });
 
   pi.on("context", async (event, ctx) => {
@@ -435,19 +465,35 @@ export default function (pi: ExtensionAPI) {
     }
     stale = false;
 
-    const history = edited ?? session;
+    const messages = edited ?? session;
 
-    // Add the meter to the mirror rather than sending it as a message, so the
-    // model still sees (and can prune) the line without a session entry. It belongs
-    // at the end of the assistant's turn, before anything the user has said since,
-    // so a queued prompt does not end up above the budget line.
-    if (pending !== null) {
-      let at = history.length;
-      while (at > 0 && history[at - 1].role === "user") at -= 1;
-      edited = [...history.slice(0, at), meterMessage(pending), ...history.slice(at)];
-      pending = null;
+    // Price what is about to be sent, not the session: the mirror is what the model
+    // actually gets, so a prune buys a full step of silence immediately. The mirror
+    // carries no system message, so the prompt is priced separately, and
+    // `estimateTokens` is the framework's chars/4 heuristic, which errs toward pruning.
+    const window = ctx.getContextUsage()?.contextWindow ?? 0;
+    const used =
+      window > 0
+        ? messages.reduce((sum, m) => sum + estimateTokens(m), 0) +
+          Math.ceil(ctx.getSystemPrompt().length / 4)
+        : 0;
+    if (window > 0) {
+      const over = used / window >= WARN_FRACTION;
+      if (!over) warned = false;
+      if (marked === null || used < marked) {
+        marked = used;
+        due = null;
+      }
+      if (over && !warned) {
+        // Past the warning line the step gate no longer applies: ask once, directly.
+        due = { used, window, path: file, warn: true };
+      } else if (used - marked >= tickStep(window)) {
+        // The mark moves when the line is delivered, so a crossing that finds no tool
+        // result to ride on is measured again here instead of arriving turns later.
+        due = { used, window, path: file, warn: false };
+      }
     }
-    const messages = edited ?? history;
+
     const json = JSON.stringify(messages, null, 2);
 
     if (problem) {
@@ -476,12 +522,27 @@ export default function (pi: ExtensionAPI) {
     return edited ? { messages } : undefined;
   });
 
-  // Hand the meter to the next request, where it becomes a mirror message. Never
-  // sendMessage here: `agent_end` still counts as streaming, so an unguarded send
-  // is steered into the agent, which replies, ends, meters again, and loops
-  // forever.
-  pi.on("agent_end", (_event, ctx) => {
-    pending = meter(ctx, turns(ctx));
+  // A tick rides on a real tool result: no message of its own, no extra session
+  // entry, and no `sendMessage` (which `agent_end` would steer back into the run).
+  // It lands at the tail, where the model is reading, and only one ticks per
+  // crossing, so a batch of parallel calls carries a single line.
+  pi.on("tool_result", (event) => {
+    // Nested calls (a tool invoking another through `executeTool`) never reach the
+    // transcript, so a line appended to one would be lost.
+    if (due === null || event.parentToolCallId !== undefined) return;
+    const { used, window, path, warn } = due;
+    due = null;
+    if (warn) warned = true;
+    // This output is spent the moment the model reads it, so price it into the line
+    // rather than reporting a figure that is already a step out of date.
+    const spent =
+      used + estimateTokens({ role: "toolResult", content: event.content } as AgentMessage);
+    marked = spent;
+    // Keep structured content: returning `content` alone would drop it.
+    return {
+      content: [...event.content, tickText(spent, window, path, warn)],
+      structuredContent: event.structuredContent,
+    };
   });
 
   pi.on("session_start", () => reset());
@@ -491,5 +552,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact", () => {
     stale = true;
     sentAt = 0;
+    marked = null;
+    due = null;
+    warned = false;
   });
 }
