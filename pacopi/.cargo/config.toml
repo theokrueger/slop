@@ -1,0 +1,28 @@
+[target."thumbv8m.main-none-eabihf"]
+# `cargo run` builds, converts the ELF to a UF2 and copies it to a mounted
+# RP2350 bootloader volume (hold BOOTSEL while plugging the board in).
+runner = "./flash.sh"
+
+# --nmagic: don't page-align sections, which keeps the image small
+# -Tlink.x: the linker script provided by cortex-m-rt (plus our memory.x)
+rustflags = [
+    "-C", "link-arg=--nmagic",
+    "-C", "link-arg=-Tlink.x",
+    "-C", "target-cpu=cortex-m33",
+]
+
+# Firmware is the default target; the simulator overrides it per invocation.
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[alias]
+# Firmware build/flash: plain `cargo build` / `cargo run` are equivalent, these
+# just make the intent explicit next to the simulator commands.
+fw = "run --bin pacopi"
+
+# Host simulator: host target, `sim` feature, no HAL — nothing to flash.
+sim = "run --no-default-features --features sim --target x86_64-unknown-linux-gnu --bin sim"
+sim-build = "build --no-default-features --features sim --target x86_64-unknown-linux-gnu --bin sim"
+
+# Tests only make sense on the host: a thumb build has no test harness.
+sim-test = "test --no-default-features --features sim --target x86_64-unknown-linux-gnu"

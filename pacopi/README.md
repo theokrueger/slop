@@ -1,0 +1,143 @@
+# pacopi SH-ONE
+
+A one-part, monophonic, SH-101-inspired synthesizer. The same Rust DSP and
+instrument logic run on an RP2350 (Raspberry Pi Pico 2) and in a browser-controlled
+host simulator.
+
+The panel PCB is generated and routed; the enclosure has not been designed.
+See [`hw/README.md`](hw/README.md) for fabrication and assembly.
+
+## Quick start
+
+```sh
+cargo sim                         # panel and audio at http://127.0.0.1:8080
+cargo sim-test                    # host unit tests
+cargo build                       # RP2350 firmware
+cargo run                         # build UF2, then flash a mounted RP2350
+```
+
+Firmware builds require the `thumbv8m.main-none-eabihf` Rust target installed
+for the same toolchain Cargo uses; a distro Rust earlier on `PATH` can shadow
+rustup. Flashing requires `picotool`; hold **BOOTSEL** while connecting the Pico 2, then run
+`cargo run` or copy the resulting UF2 to the RP2350 volume.
+
+The simulator listens on every interface by default and has no authentication.
+Use loopback on an untrusted network:
+
+```sh
+cargo sim -- 127.0.0.1:8080
+cargo sim -- --bank my.bank
+```
+
+Render audio without a browser, then inspect its levels and spectrum:
+
+```sh
+cargo sim -- --render demo.wav 4
+python3 hw/measure_audio.py demo.wav
+```
+
+The browser requires a user gesture before starting audio. Press **AUDIO ON**
+or touch a panel control. The Rust backend renders 48 kHz mono PCM; Web Audio
+schedules the stream and drives the scope. **FIT**, **1:1**, and **PCB PARTS**
+help compare the browser panel with the physical layout. The simulator can also
+download the current bank as **BANK.BIN**.
+
+## Instrument
+
+- Pulse, saw, sub-octave and noise sources; resonant four-pole low-pass and
+  non-resonant high-pass filters.
+- ADSR/VCA, LFO, portamento, pitch/filter bending, transpose and master volume.
+- Up/down/up-down/random arpeggiator with hold and a 1–4 octave range.
+- A 16-step focused-key sequencer with rests, ties, accent, editable length/gate
+  and a global 40–240 BPM control.
+- One CRC-protected patch/sequence bank. The simulator uses `pacopi.bank` by
+  default; firmware keeps an A/B pair in the top 8 KiB of flash.
+- 32 keys (F2–C5), 26 slide pots, six mode selectors, a two-axis thumbstick,
+  16 step buttons/LEDs, transport controls and an I²C OLED.
+- A top-left **1-pulse-per-step clock/reset input**; the sequencer falls back
+  to its internal BPM one second after the external clock stops.
+
+Hold **ARP**, **HOLD**, or **TRANSPOSE** for 0.6 seconds on the hardware panel
+to cycle arpeggiator mode, octave range, or key transpose respectively.
+
+## Architecture
+
+```text
+src/input/       panel inventory, input trait, hardware and simulator backends
+src/state/       patches, keys, hold, arpeggiator and sequencer logic
+src/output/      engineering-unit parameters, PIO/DMA DAC ring and backends
+src/dsp/         shared 48 kHz synthesis and 12-bit DAC quantization
+src/bank.rs      versioned, CRC-protected persistent state
+src/sim/         HTTP server and browser panel
+src/main.rs      RP2350 firmware
+hw/              netlist, PCB/schematic generators, routing and BOM
+```
+
+`State::tick` runs at 1 kHz. `OutputState::derive` converts panel state to
+engineering units; the shared `Engine` renders 48 samples per tick. PIO0 and
+DMA own the 48 kHz DAC timing; PIO1 captures external clock/reset edges. Both
+firmware and web
+output use the same 12-bit quantizer, so there is no separate browser synth.
+
+The browser panel gets control metadata from `/panel` and physical geometry
+from `/board`. Other endpoints are `/state`, `/control`, `/audio.wav`, `/bank`,
+`/bank.json`, and `/health`. For example:
+
+```text
+/control?knob.cutoff=0.4&button.play=1
+```
+
+Malformed control pairs are ignored.
+
+## PCB workflow
+
+```sh
+python3 hw/gen_pcb.py             # placement and connectivity
+python3 hw/route.py --passes 20   # autoroute, then fill GND on both layers
+python3 hw/gen_web_layout.py      # update the browser's physical layout
+python3 hw/export_fab.py          # Gerbers, BOM/CPL, turnkey assembly zip
+python3 hw/audit.py               # cross-check netlist, firmware and pinouts
+python3 hw/gen_pcb.py --check     # verify placement matches the generator
+kicad-cli pcb drc --severity-all hw/kicad/pacopi.kicad_pcb
+```
+
+The generated `.kicad_pcb` and `.kicad_sch` files are intentionally gitignored.
+Regenerating placement discards routing, so rerun `hw/route.py` afterward.
+The router also removes and refills existing GND zones. Audio/bias passives
+stay in the audio cluster, and the filled ground planes provide short return
+paths without adding parts.
+
+Schematic generation uses the Python environment described in
+`hw/requirements.txt`:
+
+```sh
+.venv/bin/python hw/gen_sch.py
+kicad-cli sch erc --severity-all hw/kicad/pacopi.kicad_sch
+```
+
+## Verification
+
+```sh
+cargo sim-test
+cargo clippy --target x86_64-unknown-linux-gnu \
+  --no-default-features --features sim --bin sim -- -D warnings
+ruff check hw
+python3 hw/audit.py
+python3 hw/gen_pcb.py --check
+kicad-cli pcb drc --severity-all hw/kicad/pacopi.kicad_pcb
+```
+
+The firmware overclocks the RP2350 to 200 MHz at the stock core voltage.
+On-hardware timing, analog noise, stackup and enclosure fit still require a
+built board; software tests and DRC do not replace those measurements.
+
+## Ordering
+
+Use [`hw/BOM.md`](hw/BOM.md) for ICs, passives, connectors and the Pico 2,
+mechanicalkeyboards.com for 55 Cherry MX2A-L1NN switches, and SparkFun
+`COM-09032` (or the bare stick from an Adafruit 512 kit) for the thumbstick.
+The BOM also pins the VCC-first OLED module, the `MTS-202-A2` PC-mount power
+switch, and 8 mm 3M `SJ-5076` feet. Run `python3 hw/export_fab.py` for the
+turnkey Gerber/BOM/CPL zip; it excludes the user-supplied MX switches and Pico 2
+and marks the loose/plug-in parts. See [`hw/assembly/README.md`](hw/assembly/README.md).
+The case, keycaps and knobs are not yet production-ready.

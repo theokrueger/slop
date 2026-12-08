@@ -1,0 +1,2 @@
+# Schematic generator (uses KiCad's system pcbnew via --system-site-packages)
+kicad-sch-api>=0.5,<0.6

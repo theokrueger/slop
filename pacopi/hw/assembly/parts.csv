@@ -1,0 +1,48 @@
+Designators,Comment,Quantity,MPN,Manufacturer,Supplier,SupplierPart,Placement,Notes
+"U1,U2",TLC59116 16-channel LED driver,,TLC59116IPWR,Texas Instruments,DigiKey,TLC59116IPWR,Placed,
+U3,74HC138 3-to-8 decoder,,SN74HC138N,Texas Instruments,DigiKey,SN74HC138N,Placed,
+U4,MCP4921 12-bit SPI DAC,,MCP4921-E/P,Microchip Technology,DigiKey,MCP4921-E/P,Placed,
+U5,MCP6002 dual op-amp,,MCP6002-I/P,Microchip Technology,DigiKey,MCP6002-I/P,Placed,
+"U6,U7,U12",CD74HC4067 16:1 analog mux,,CD74HC4067SM96,Texas Instruments,DigiKey,CD74HC4067SM96,Placed,
+"RV1-RV3,RV5-RV8,RV10-RV16,RV18-RV21,RV23,RV25-RV27,RV29-RV32",10k linear 20 mm slide potentiometer,,PTA2043-2015DPB103,Bourns,DigiKey,PTA2043-2015DPB103,Placed,
+SW66,SP3T octave switch,,OS103012MU1QP1,C&K,DigiKey,OS103012MU1QP1,Placed,
+SW67-SW72,SP3T slide selector,,OS103012MU1QP1,C&K,DigiKey,OS103012MU1QP1,Placed,
+"LED1-LED16,LED27-LED30",3 mm yellow diffused LED,,WP7113YD,Kingbright,DigiKey,WP7113YD,Placed,
+D1-D57,1N4148 switching diode,,1N4148,onsemi,DigiKey,1N4148,Placed,
+"R3,R4",4.7k 1/4W resistor,,CFR-25JB-52-4K7,YAGEO,DigiKey,CFR-25JB-52-4K7,Placed,
+"R5,R6",3.3k 1/4W resistor,,CFR-25JB-52-3K3,YAGEO,DigiKey,CFR-25JB-52-3K3,Placed,
+"R7-R11,R14",10k 1/4W resistor,,CFR-25JB-52-10K,YAGEO,DigiKey,CFR-25JB-52-10K,Placed,
+"R1,R2,R12,R13,R18-R21",10k 1/4W resistor,,CFR-25JB-52-10K,YAGEO,DigiKey,CFR-25JB-52-10K,Placed,
+"R33,R34",10k 1/4W resistor,,CFR-25JB-52-10K,YAGEO,DigiKey,CFR-25JB-52-10K,Placed,
+R15,510R 1/4W resistor,,CFR-25JB-52-510R,YAGEO,DigiKey,CFR-25JB-52-510R,Placed,
+"R35,R36",22R 1/4W resistor,,CFR-25JB-52-22R,YAGEO,DigiKey,CFR-25JB-52-22R,Placed,
+R16,10R 1/4W resistor,,CFR-25JB-52-10R,YAGEO,DigiKey,CFR-25JB-52-10R,Placed,
+R17,100k 1/4W resistor,,CFR-25JB-52-100K,YAGEO,DigiKey,CFR-25JB-52-100K,Placed,
+R37,100k 1/4W bender-push pull-up,,CFR-25JB-52-100K,YAGEO,DigiKey,CFR-25JB-52-100K,Placed,
+"C1,C25,C26",1uF ceramic capacitor,,K105K20X7RF5UH5,Vishay BC Components,DigiKey,K105K20X7RF5UH5,Placed,
+"C2,C3",1nF ceramic capacitor,,K102K15X7RF5UH5,Vishay BC Components,DigiKey,K102K15X7RF5UH5,Placed,
+"C23,C24,C29",100pF ceramic capacitor,,K101K15X7RF5UH5,Vishay BC Components,DigiKey,K101K15X7RF5UH5,Placed,
+"C4,C5,C8,C10,C32",10uF electrolytic capacitor,,UVR1E100MDD,Nichicon,DigiKey,UVR1E100MDD,Placed,
+"C7,C9",100uF electrolytic capacitor,,UVR1E101MED,Nichicon,DigiKey,UVR1E101MED,Placed,
+C30,220uF electrolytic capacitor,,UVR1E221MPD,Nichicon,DigiKey,UVR1E221MPD,Placed,
+"C11-C22,C27,C28,C31,C33,C34",100nF ceramic capacitor,,K104K15X7RF5UH5,Vishay BC Components,DigiKey,K104K15X7RF5UH5,Placed,
+J1,3.5 mm stereo jack,,SJ1-3525N,Same Sky,DigiKey,SJ1-3525N,Placed,
+U8,2x 1x20 2.54 mm female socket for Pico 2,2,PPPC201LFBN-RC,Sullins Connector Solutions,DigiKey,PPPC201LFBN-RC,Placed,"Two strips 17.78 mm apart; Pico 2 module is not supplied."
+J3,PS2-style 2-axis thumb joystick,,COM-09032,SparkFun Electronics,SparkFun,COM-09032,Placed,"Consign if the assembler cannot source SparkFun."
+U9,74LVC1G04 inverter,,SN74LVC1G04DBVR,Texas Instruments,DigiKey,SN74LVC1G04DBVR,Placed,
+U13,dual Schmitt-trigger buffer,,SN74LVC2G17DBVR,Texas Instruments,DigiKey,SN74LVC2G17DBVR,Placed,
+J4,3.5 mm stereo sync jack,,PJ-320D,SHOU HAN,LCSC,C431535,Placed,"Tip=clock, ring=reset, sleeve=GND; 1 pulse/step."
+"R38,R39",1k 0603 sync series,,RC0603FR-071KL,YAGEO,DigiKey,RC0603FR-071KL,Placed,
+"R40,R41",100k 0603 sync pull-down,,RC0603FR-07100KL,YAGEO,DigiKey,RC0603FR-07100KL,Placed,
+"C35,C36,C37",100nF 0603 sync filtering,,CC0603KRX7R9BB104,YAGEO,DigiKey,CC0603KRX7R9BB104,Placed,
+U10,MCP1700-3302 3.3 V LDO,,MCP1700-3302E/TO,Microchip Technology,DigiKey,MCP1700-3302E/TO,Placed,
+U11,LM386N-1 headphone amplifier,,LM386N-1/NOPB,Texas Instruments,DigiKey,LM386N-1/NOPB,Placed,
+Q1,AO3401A P-MOSFET,,AO3401A,Alpha & Omega Semiconductor,DigiKey,AO3401A,Placed,
+SW65,2-position ON-ON DPDT power switch,,MTS-202-A2,NINIGI,TME,TSM202A2,Placed,"PC terminals; do not fit a 3-position part."
+DS1,1x4 2.54 mm female socket for OLED,1,PPPC041LFBN-RC,Sullins Connector Solutions,DigiKey,PPPC041LFBN-RC,Placed,"OLED module is loose."
+U8-HEADERS,2x 1x20 2.54 mm male header,2,PREC020SAAN-RC,Sullins Connector Solutions,DigiKey,PREC020SAAN-RC,Loose,"Solder to the user's Pico 2."
+DS1-OLED,0.96 inch 128x64 I2C OLED module,1,D096-12864-I2C-VG-WH,HESTORE,HESTORE,D096-12864-I2C-VG-WH,Loose,"VCC-first Pinout A only; plug into DS1 socket."
+H1-H7,8.0 x 2.8 mm self-adhesive bumper foot,,3M SJ-5076,3M,Amazon,B08ZDTK9WF,Loose,"Apply after assembly; 8.0 mm fits the 10 mm ring."
+SW1-SW55,Keyboard/step/transport MX switch,55,,,,,User,"User supplies all 55; do not place."
+U8-MODULE,Raspberry Pi Pico 2,1,SC1631,Raspberry Pi,,,User,"User supplies; do not place."
+C6,10 uF electrolytic capacitor,1,,,,,DNP,"Do not populate; MCP6002 capacitive-load stability."

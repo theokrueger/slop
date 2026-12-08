@@ -1,0 +1,28 @@
+# Python virtualenv for the KiCad schematic generator
+/.venv/
+
+# Rust build artifacts
+/target
+*.uf2
+.cache/
+
+# KiCad local/user state
+*.kicad_prl
+*.kicad_prl.lck
+*.lck
+/hw/kicad/.history/
+
+# Python caches from the generator scripts
+__pycache__/
+*.pyc
+.ruff_cache
+
+# Generated turnkey assembly package
+/hw/assembly/fab/
+/hw/assembly/*.zip
+/hw/assembly/bom.csv
+/hw/assembly/cpl.csv
+/hw/assembly/excluded.csv
+
+# Generated PNG previews/screenshots
+*.png

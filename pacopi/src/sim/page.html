@@ -1,0 +1,1943 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PACOPI · SH-101-style monophonic synthesizer · PCB testbed</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #17181a;
+    --panel: #d7d7cf;
+    --panel-2: #c9c9c0;
+    --panel-3: #b9b9b0;
+    --rule: #8d8d84;
+    --ink: #1b1b1b;
+    --dim: #61615b;
+    --cream: #f1efe6;
+    --red: #c93a2b;
+    --orange: #dd8a2c;
+    --yellow: #d8b93c;
+    --green: #3f8e5d;
+    --blue: #2f6fa8;
+    --violet: #6a5a9e;
+    --led: #ff4b36;
+    --led-off: #4a2a25;
+    --screen: #101214;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    padding: 14px;
+    background:
+      radial-gradient(1200px 700px at 20% -10%, #303236 0%, transparent 60%),
+      radial-gradient(900px 500px at 110% 10%, #2a2b2e 0%, transparent 55%),
+      var(--bg);
+    color: var(--cream);
+    font: 13px/1.35 "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+    letter-spacing: .01em;
+  }
+  .app { max-width: 1900px; margin: 0 auto; }
+
+  /* ---------- top bar ---------- */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 10px 14px; margin-bottom: 10px;
+    background: linear-gradient(180deg, #2b2d31, #202124);
+    border: 1px solid #3a3c40; border-radius: 12px;
+    box-shadow: inset 0 1px 0 #46484d, 0 10px 30px #0008;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand b {
+    font-size: 22px; letter-spacing: .18em; font-weight: 800;
+    color: var(--cream); text-shadow: 0 1px 0 #000;
+  }
+  .brand span { font-size: 10px; letter-spacing: .28em; color: #b9bab5; text-transform: uppercase; }
+  .brand .model {
+    font-size: 9px; letter-spacing: .16em; text-transform: uppercase;
+    color: #8e908b; border-left: 1px solid #46484d; padding-left: 10px;
+  }
+  .view { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-left: auto; }
+  .view label { display: flex; align-items: center; gap: 5px; font-size: 9px;
+    letter-spacing: .12em; text-transform: uppercase; color: #a6a8a2; }
+  .view input[type=range] { width: 90px; accent-color: var(--red); }
+  .scale { font-size: 9px; color: #d4d5cf; font-variant-numeric: tabular-nums; min-width: 74px; }
+  .scalebar { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; }
+  .scalebar i { display: block; height: 5px; border: 1px solid #d4d5cf; border-top: 0;
+    width: 240px; }
+  .scalebar span { font-size: 8px; letter-spacing: .1em; color: #8e908b; text-transform: uppercase; }
+  .chk { font-size: 9px; letter-spacing: .1em; text-transform: uppercase; color: #a6a8a2; }
+  .chk input { accent-color: var(--red); }
+  .readout {
+    flex: 1 1 220px; min-width: 180px; max-width: 460px;
+    padding: 5px 9px; border: 1px solid #414349; border-radius: 7px;
+    background: #1a1b1d; color: #d8d9d3; font-size: 10px;
+    letter-spacing: .06em; font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .stat {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 0;
+    font-size: 9px; letter-spacing: .08em; color: #8e908b; text-transform: uppercase;
+  }
+  .stat b { color: var(--cream); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .btn {
+    appearance: none; border: 1px solid #4a4c52; border-radius: 6px;
+    background: linear-gradient(180deg, #34363b, #26282c);
+    color: #e8e8e1; font: inherit; text-transform: uppercase; letter-spacing: .1em;
+    font-size: 10px; padding: 7px 9px; cursor: pointer; user-select: none;
+    box-shadow: 0 1px 0 #0008, inset 0 1px 0 #ffffff12;
+  }
+  .btn:active { transform: translateY(1px); box-shadow: none; }
+  .btn.small { padding: 5px 7px; font-size: 9px; }
+  .btn.warn { color: #ffd8d1; }
+  .power {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 10px; border: 1px solid #414349; border-radius: 999px;
+    background: #1a1b1d; cursor: pointer; color: var(--cream); font: inherit;
+    text-transform: uppercase; letter-spacing: .12em; font-size: 10px;
+  }
+  .power .led {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--led-off);
+    box-shadow: inset 0 1px 1px #000;
+  }
+  .power.on .led { background: var(--led); box-shadow: 0 0 9px #ff4b36cc, 0 0 2px #fff inset; }
+  .power.on { border-color: #6f3b33; }
+
+  /* ---------- board stage ---------- */
+  .stage {
+    position: relative; overflow: auto;
+    padding: 8px 10px 14px;
+    border: 1px solid #303237; border-radius: 14px;
+    background: linear-gradient(180deg, #1c1d20, #151618);
+    box-shadow: inset 0 1px 0 #3a3c41, 0 18px 40px #0008;
+  }
+  .board {
+    --s: 2.4;
+    position: relative; margin: calc(5 * var(--s) * 1px) auto calc(4 * var(--s) * 1px);
+    flex: none;
+    background:
+      linear-gradient(180deg, #e0e0d8, #cfcfc6 8%, #d3d3cb 92%, #c4c4bb);
+    border: 1px solid #f0f0e8; border-bottom-color: #8f8f86;
+    box-shadow: 0 22px 50px #0009, inset 0 1px 0 #fffdf2, inset 0 -2px 0 #a7a79e;
+    overflow: visible;
+    user-select: none;
+  }
+  .board::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+    border-radius: inherit;
+    background: repeating-linear-gradient(115deg, #00000005 0 2px, transparent 2px 7px);
+    mix-blend-mode: multiply; opacity: .5;
+  }
+  .frame {
+    position: absolute; border: 1px solid var(--rule);
+    border-radius: calc(1.4 * var(--s) * 1px);
+    pointer-events: none; z-index: 1;
+  }
+  .frame-title {
+    position: absolute; transform: translate(-50%, -50%);
+    font-size: max(7px, calc(var(--s) * 1.6px));
+    font-weight: 800; letter-spacing: .14em; text-transform: uppercase;
+    color: #26261f; white-space: nowrap; pointer-events: none; z-index: 4;
+  }
+  /* A section title is anchored at its frame's top-left corner, so cap it at
+     the frame's right edge: at low zoom the 7 px legibility floor is wider
+     than the millimetre slot the PCB prints the title in. */
+  .frame-title.left { overflow: hidden; text-overflow: ellipsis; }
+  .silk {
+    position: absolute; transform: translate(-50%, -50%);
+    font-size: max(5px, calc(var(--sz, 1.1) * var(--s) * 1px));
+    letter-spacing: .12em; text-transform: uppercase; color: #2a2a24;
+    white-space: nowrap; pointer-events: none; z-index: 4;
+  }
+  /* The board's name is the one bold silk; its size comes from --sz like every
+     other silk, so a bold section title would stay 1.6 mm. */
+  .silk.bold {
+    font-size: max(8px, calc(var(--sz, 1.1) * var(--s) * 1px));
+    font-weight: 800; letter-spacing: .18em; color: #26261f;
+  }
+  .ghost {
+    position: absolute; border-radius: 1px; z-index: 1; pointer-events: none;
+    background: rgba(74, 96, 124, .07);
+    outline: 1px solid rgba(74, 96, 124, .28);
+    color: #4f5f73;
+  }
+  .ghost span {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: max(4px, calc(var(--s) * .5px)); letter-spacing: .04em; overflow: hidden;
+  }
+  .board.no-parts .ghost { display: none; }
+  .hole {
+    position: absolute; border-radius: 50%; z-index: 2;
+    background: #26262a;
+    box-shadow: inset 0 0 0 1px #c9c9c0, 0 0 0 1px #8d8d84;
+  }
+
+  /* ---------- pots ---------- */
+  .pot {
+    position: absolute; z-index: 5; touch-action: none; cursor: ns-resize;
+    border: 1px solid #8b8b82; border-radius: calc(.9 * var(--s) * 1px);
+    background: linear-gradient(90deg, #a8a89f, #cfcfc6 42%, #ababa2);
+    box-shadow: inset 0 2px 5px #0004, 0 1px 0 #ffffffe0;
+  }
+  .pot:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+  .pot-travel {
+    position: absolute; left: 0; right: 0; top: 22.2%; bottom: 22.2%;
+    overflow: visible; touch-action: none;
+  }
+  .pot-slot {
+    position: absolute; left: 46%; width: 8%; top: 0; bottom: 0;
+    background: #3b3c3c; border-radius: calc(.4 * var(--s) * 1px);
+    box-shadow: inset 0 1px 2px #000c, 0 0 0 1px #0006;
+  }
+  .pot-cap {
+    position: absolute; left: 4%; width: 92%;
+    height: calc(6 * var(--s) * 1px);
+    top: calc(-15% + (1 - var(--n, .5)) * 100%);
+    border-radius: calc(.55 * var(--s) * 1px);
+    background: linear-gradient(180deg, color-mix(in srgb, var(--cap, #555), #fff 22%), var(--cap, #555));
+    border: 1px solid #00000066;
+    box-shadow: inset 0 1px 0 #ffffff80, 0 2px 4px #0007;
+    pointer-events: none;
+  }
+  .pot-cap::after {
+    content: ""; position: absolute; left: 10%; right: 10%; top: 48%; height: 1px;
+    background: #ffffffa0;
+  }
+  .pot-tick {
+    position: absolute; left: 0; width: 12%; height: 1px;
+    background: #8d8d84; transform: translateY(-50%); pointer-events: none;
+  }
+  .pot-label {
+    position: absolute; transform: translateX(-50%);
+    width: calc(var(--s) * 14px);
+    text-align: center; line-height: 1.1; pointer-events: none; z-index: 7;
+  }
+  .pot-label b {
+    display: block; white-space: nowrap;
+    font-size: max(5.2px, calc(var(--s) * 1.05px));
+    letter-spacing: .035em; text-transform: uppercase; color: #26261f; font-weight: 700;
+  }
+  .pot-label span {
+    display: block; white-space: nowrap;
+    font-size: max(4.6px, calc(var(--s) * .88px));
+    color: #5d5d55; font-variant-numeric: tabular-nums;
+  }
+  .pot-label i {
+    display: none; white-space: nowrap;
+    font-size: max(4.2px, calc(var(--s) * .74px));
+    font-style: normal; color: #8a8a80;
+  }
+  .board.show-refs .pot-label i { display: block; }
+
+  /* ---------- three-position selectors ---------- */
+  .selector {
+    position: absolute; z-index: 6; touch-action: none;
+    display: flex; flex-direction: column; justify-content: center;
+    gap: calc(.28 * var(--s) * 1px);
+    padding: calc(.45 * var(--s) * 1px);
+    border: 1px solid #8b8b82; border-radius: calc(.9 * var(--s) * 1px);
+    background: linear-gradient(180deg, #cfcfc6, #a8a89f);
+    box-shadow: inset 0 2px 5px #0004, 0 1px 0 #ffffffe0;
+  }
+  .selector-pos {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    border: 1px solid #77776e; border-radius: calc(.35 * var(--s) * 1px);
+    background: #e4e2d7; color: #3b3b34;
+    font-size: max(4px, calc(var(--s) * .74px)); font-weight: 700;
+    letter-spacing: .02em; line-height: 1; cursor: pointer;
+    white-space: nowrap; overflow: hidden;
+  }
+  .selector-pos.on {
+    background: var(--cap, #555); color: #fff;
+    box-shadow: inset 0 1px 3px #0008;
+  }
+  .selector:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+
+  /* ---------- keys ---------- */
+  .key {
+    position: absolute; z-index: 4;
+    border-radius: 0 0 calc(1.1 * var(--s) * 1px) calc(1.1 * var(--s) * 1px);
+    background: linear-gradient(180deg, #f6f3e8, #dedbd0); color: #2a2a26;
+    border: 1px solid #8f8b7c; border-top: 0; cursor: pointer;
+    display: flex; align-items: flex-end; justify-content: center;
+    padding-bottom: calc(1.6 * var(--s) * 1px);
+    font-size: max(6px, calc(var(--s) * 1px));
+    letter-spacing: .02em; user-select: none; touch-action: none;
+    box-shadow: inset 0 -3px 0 #c9c5b9, 0 1px 0 #aaa;
+  }
+  .key:active, .key.on {
+    background: linear-gradient(180deg, #cfcabb, #bdb8a8);
+    box-shadow: inset 0 3px 7px #0004;
+  }
+  .key.black {
+    z-index: 6; background: linear-gradient(180deg, #3a3a3a, #171717);
+    color: #d8d8d0; border: 1px solid #000;
+    border-radius: 0 0 calc(.9 * var(--s) * 1px) calc(.9 * var(--s) * 1px);
+    box-shadow: inset 0 -4px 0 #0c0c0c, 0 3px 4px #0009;
+    padding-bottom: calc(1 * var(--s) * 1px);
+    font-size: max(5px, calc(var(--s) * .78px));
+  }
+  .key.black.on { background: linear-gradient(180deg, #5a5a5a, #2a2a2a); }
+
+  /* ---------- switches, steps, LEDs ---------- */
+  .step-key, .transport-key {
+    position: absolute; z-index: 5; margin: 0; padding: 0; touch-action: none;
+    appearance: none; font: inherit;
+    border: 1px solid #0e0f10; border-radius: calc(1.1 * var(--s) * 1px);
+    background: linear-gradient(180deg, #3c3d41, #1d1e21);
+    color: #cfd0ca; cursor: pointer;
+    box-shadow: inset 0 1px 0 #ffffff1c, 0 2px 4px #0008;
+  }
+  .step-key::after, .transport-key::after {
+    content: ""; position: absolute; left: 28%; right: 28%; top: 42%; bottom: 42%;
+    border-radius: 2px; background: #0c0c0d; box-shadow: inset 0 1px 2px #000;
+  }
+  .step-key:active, .transport-key:active {
+    background: linear-gradient(180deg, #25262a, #141517);
+    transform: translateY(1px);
+  }
+  .ctl-label {
+    position: absolute; transform: translate(-50%, -50%);
+    font-size: max(5px, calc(var(--s) * 1px));
+    letter-spacing: .04em; text-transform: uppercase; color: #2a2a24;
+    white-space: nowrap; pointer-events: none; z-index: 7;
+  }
+  .ctl-label.status {
+    font-size: max(4.5px, calc(var(--s) * .9px));
+    letter-spacing: .01em;
+  }
+  /* Two-line legends (the jack) and rotated ones (the spine, the octave
+     scale): the board prints them that way, so the page does too. */
+  .ctl-label.right { text-align: right; line-height: 1.35; }
+  .ctl-label.rot90 { transform: translate(-50%, -50%) rotate(-90deg); }
+  .foot {
+    position: absolute; z-index: 1; border-radius: 50%;
+    border: 1px dashed rgba(120, 92, 140, .55);
+    background: rgba(120, 92, 140, .07); pointer-events: none;
+  }
+  .marks { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+  .logo { position: absolute; pointer-events: none; z-index: 4; }
+  /* The board's checkerboard rule beside row A, drawn as the silk prints it. */
+  .checker {
+    position: absolute; pointer-events: none; z-index: 2;
+    background-image:
+      linear-gradient(45deg, #2a2a24 25%, transparent 25%, transparent 75%,
+                      #2a2a24 75%),
+      linear-gradient(45deg, #2a2a24 25%, transparent 25%, transparent 75%,
+                      #2a2a24 75%);
+    background-size: var(--c) var(--c);
+    background-position: 0 0, calc(var(--c) / 2) calc(var(--c) / 2);
+    opacity: .85;
+  }
+  .board .led {
+    position: absolute; z-index: 6; border-radius: 50%;
+    background: radial-gradient(circle at 40% 35%, #6a3a34, #3a2320);
+    box-shadow: inset 0 1px 1px #0008, 0 0 0 1px #2a1a17;
+    overflow: hidden; pointer-events: none;
+  }
+  .board .led::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%;
+    background: radial-gradient(circle at 40% 35%, #ffb0a6, #ff4b36 55%, #c0291b);
+    opacity: var(--b, 0);
+    box-shadow: 0 0 calc(var(--b, 0) * 7px) #ff4b36;
+    transition: opacity .06s linear;
+  }
+
+  /* ---------- octave / joystick / power / jack / pico ---------- */
+  .octave {
+    position: absolute; z-index: 5; touch-action: none; cursor: ew-resize;
+    border: 1px solid #7b7b73; border-radius: calc(1 * var(--s) * 1px);
+    background: linear-gradient(180deg, #3a3b3f, #1a1b1d);
+    box-shadow: inset 0 2px 5px #000a, 0 1px 0 #ffffff20;
+  }
+  .octave-lever {
+    position: absolute; top: 12%; bottom: 12%; width: 30%;
+    left: calc(4% + var(--o, .5) * 66%);
+    border-radius: calc(.6 * var(--s) * 1px);
+    background: linear-gradient(180deg, #a3a4a8, #55575b);
+    border: 1px solid #101112;
+    box-shadow: inset 0 1px 0 #ffffff66, 0 2px 3px #0008;
+    pointer-events: none;
+  }
+  .octave-labels span.on { color: var(--red); font-weight: 700; }
+  .octave-labels {
+    position: absolute; display: flex; justify-content: space-between;
+    transform: translateX(-50%); pointer-events: none; z-index: 7;
+    font-size: max(4.5px, calc(var(--s) * .95px));
+    letter-spacing: .04em; color: #2a2a24;
+  }
+
+  /* The bender is the bare PS2 thumbstick soldered under the panel: the
+     courtyard is the body, and the `bender.d` circle is the hole the stick
+     pokes through. */
+  .joystick {
+    position: absolute; z-index: 5; touch-action: none; cursor: crosshair;
+    border: 1px dashed #b0b0a7; border-radius: calc(1.6 * var(--s) * 1px);
+    background: rgba(0, 0, 0, .04);
+  }
+  .joystick .joy-well {
+    position: absolute; left: 50%; top: 44%;
+    width: calc(var(--d, 14) * var(--s) * 1px);
+    height: calc(var(--d, 14) * var(--s) * 1px);
+    transform: translate(-50%, -50%); border-radius: 50%;
+    background: radial-gradient(circle at 50% 42%, #101113 0 60%, #35373c 61%);
+    box-shadow: inset 0 2px 7px #000c, 0 0 0 1px #8b8b82;
+    pointer-events: none;
+  }
+  .joystick .stick {
+    position: absolute; width: 54%; aspect-ratio: 1; border-radius: 50%;
+    left: calc(50% + (var(--jx, .5) - .5) * 34%);
+    top: calc(50% + (.5 - var(--jy, .5)) * 34%);
+    transform: translate(-50%, -50%);
+    background: radial-gradient(circle at 35% 30%, #b3b5b9, #4a4c51 62%, #1d1e20);
+    border: 1px solid #0b0b0c; box-shadow: 0 3px 8px #000b, inset 0 1px 0 #ffffff66;
+    pointer-events: none;
+  }
+  .joystick .joy-push {
+    position: absolute; left: 16%; right: 16%; bottom: 3%; height: 12%;
+    border-radius: 999px; border: 1px solid #0b0b0c;
+    background: linear-gradient(180deg, #4a4c51, #25262a);
+    color: #d9dad4; font: inherit; font-size: max(4px, calc(var(--s) * .62px));
+    letter-spacing: .12em; text-transform: uppercase; cursor: pointer; z-index: 2;
+  }
+  .joystick .joy-push:active { background: #7a2f26; }
+
+  .power-sw {
+    position: absolute; z-index: 5; cursor: pointer;
+    border: 1px solid #7b7b73; border-radius: calc(.7 * var(--s) * 1px);
+    background: linear-gradient(180deg, #3a3b3f, #1a1b1d);
+    box-shadow: inset 0 2px 4px #000a;
+  }
+  .power-lever {
+    position: absolute; top: 12%; bottom: 12%; width: 34%;
+    left: calc(6% + var(--p, 0) * 54%);
+    border-radius: calc(.4 * var(--s) * 1px);
+    background: linear-gradient(180deg, #b0b1b5, #5d5f63);
+    border: 1px solid #101112; box-shadow: inset 0 1px 0 #ffffff66;
+    pointer-events: none;
+  }
+  .jack {
+    position: absolute; z-index: 5; border-radius: calc(1.6 * var(--s) * 1px);
+    background:
+      radial-gradient(circle at 50% 30%, #060607 0 13%, #1b1c1f 14% 26%, transparent 27%),
+      linear-gradient(180deg, #4a4b4f, #26272a);
+    border: 1px solid #0e0f10;
+    box-shadow: inset 0 2px 5px #0009, 0 1px 0 #ffffff20;
+    pointer-events: none;
+  }
+  .jack-hole {
+    position: absolute; left: 50%; top: 26%; width: 28%; aspect-ratio: 1;
+    transform: translate(-50%, -50%); border-radius: 50%;
+    background: #08090a; box-shadow: inset 0 0 0 2px #55575b, 0 0 0 1px #000;
+  }
+  .pico {
+    position: absolute; z-index: 5; box-sizing: border-box;
+    border-radius: calc(.7 * var(--s) * 1px);
+    background: linear-gradient(180deg, #1e4b34, #12321f);
+    border: 1px solid #0a2418; color: #d6ecdc;
+    box-shadow: inset 0 1px 0 #ffffff18, 0 2px 5px #0008;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: calc(2.7 * var(--s) * 1px) calc(.8 * var(--s) * 1px) calc(.9 * var(--s) * 1px);
+    pointer-events: none;
+  }
+  .pico .pico-name {
+    font-size: max(5px, calc(var(--s) * .95px)); font-weight: 800; letter-spacing: .16em;
+    color: #ff6b5d;
+  }
+  .pico .pico-sub {
+    font-size: max(4px, calc(var(--s) * .68px)); letter-spacing: .08em; color: #a9c9b5;
+  }
+  .pico .pico-usb {
+    /* The module is vertical on the board's top edge, so its micro-USB is 9 mm
+       across the 23 mm short edge and hangs up and over that edge. */
+    position: absolute; left: 50%; top: calc(-.35 * var(--s) * 1px);
+    width: calc(9 * var(--s) * 1px); height: calc(2.2 * var(--s) * 1px);
+    transform: translateX(-50%);
+    border-radius: calc(.35 * var(--s) * 1px);
+    background: linear-gradient(180deg, #d7dade, #777b82);
+    border: 1px solid #33363b;
+  }
+
+  /* ---------- SSD1306 OLED ---------- */
+  .oled {
+    position: absolute; z-index: 6; box-sizing: border-box;
+    border-radius: calc(.8 * var(--s) * 1px);
+    background: linear-gradient(180deg, #1b2028, #0d1117);
+    border: max(1px, calc(.18 * var(--s) * 1px)) solid #4d5562;
+    box-shadow: inset 0 1px 0 #ffffff20, 0 2px 5px #0008;
+    pointer-events: none;
+  }
+  .oled-screen {
+    position: absolute; left: 13%; right: 13%; top: 14%;
+    width: auto; height: auto; aspect-ratio: 128 / 64;
+    box-sizing: border-box;
+    background: #020806; border-radius: calc(.35 * var(--s) * 1px);
+    border: 1px solid #26323a;
+    box-shadow: inset 0 0 8px #000, 0 0 6px #2fd4ff26;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: calc(.3 * var(--s) * 1px) calc(.4 * var(--s) * 1px);
+    overflow: hidden;
+  }
+  .oled-line {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font-size: max(4px, calc(.72 * var(--s) * 1px));
+    line-height: 1.0; letter-spacing: 0; color: #a8ecff;
+    text-shadow: 0 0 3px #2fd4ff99; white-space: pre;
+  }
+  /* ---------- simulator dock ---------- */
+  .dock {
+    margin-top: 10px; border: 1px solid #35373b; border-radius: 12px;
+    background: linear-gradient(180deg, #202124, #191a1c);
+    box-shadow: 0 10px 30px #0008;
+  }
+  .dock > summary {
+    cursor: pointer; padding: 10px 14px; font-size: 10px; font-weight: 700;
+    list-style: none;
+    letter-spacing: .16em; text-transform: uppercase; color: #d8d9d3;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .dock > summary span {
+    font-weight: 400; letter-spacing: .08em; color: #8e908b; text-transform: none;
+  }
+  .dock > summary::-webkit-details-marker { display: none; }
+  .dock > summary::before { content: "▸"; color: #8e908b; font-size: 12px; }
+  .dock[open] > summary::before { content: "▾"; }
+  .dock[open] > summary { border-bottom: 1px solid #303237; }
+  .dock-grid {
+    display: grid; gap: 10px; padding: 10px;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, .9fr);
+  }
+  @media (max-width: 1100px) { .dock-grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 760px) { .dock-grid { grid-template-columns: 1fr; } }
+  .card {
+    background: #18191b; border: 1px solid #35373b; border-radius: 8px;
+    padding: 9px 10px; min-width: 0;
+  }
+  .card h3 {
+    margin: 0 0 7px; font-size: 9px; letter-spacing: .14em; text-transform: uppercase;
+    display: flex; justify-content: space-between; gap: 8px; color: #e3e4de;
+  }
+  .card h3 span { color: #858782; font-weight: 400; letter-spacing: .06em; text-transform: none; }
+  .seq-cells { display: grid; grid-template-columns: repeat(16, minmax(24px, 1fr)); gap: 2px; margin-bottom: 7px; }
+  .cell {
+    position: relative; height: 30px; border-radius: 3px; border: 1px solid #3d4045;
+    background: #232529; cursor: pointer; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 8px; color: #a9aba5; user-select: none;
+  }
+  .cell.note { background: #3b3d42; color: #f2f1e8; border-color: #5b5f66; }
+  .cell.rest { color: #5e615d; }
+  .cell.tie::after {
+    content: ""; position: absolute; left: 4px; right: 4px; top: 50%; height: 2px;
+    background: #ffffff88; border-radius: 2px;
+  }
+  .cell.play { box-shadow: inset 0 0 0 2px #fff, 0 0 7px #fff6; }
+  .cell.page-out { opacity: .28; }
+  .seq-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seq-meta label, .field { display: flex; align-items: center; gap: 5px;
+    font-size: 8px; letter-spacing: .1em; text-transform: uppercase; color: #8e908b; }
+  .seq-meta input[type=number], .field select {
+    font: inherit; font-size: 9px; background: #26282c; border: 1px solid #43464c;
+    border-radius: 4px; color: #e8e8e1; padding: 3px 4px;
+  }
+  .seq-meta input[type=range] { width: 100px; accent-color: var(--red); }
+  .extras { display: flex; flex-direction: column; gap: 7px; }
+  .extras .row-btns { display: flex; gap: 6px; margin-top: 2px; }
+  .scope-card canvas {
+    width: 100%; height: 80px; display: block; border-radius: 5px;
+    background: var(--screen); border: 1px solid #2c2f33; box-shadow: inset 0 0 18px #000;
+  }
+  .meters { display: flex; flex-direction: column; gap: 3px; margin-top: 6px;
+    font-size: 8px; color: #9a9d97; letter-spacing: .08em; text-transform: uppercase; }
+  .meters .m { display: flex; justify-content: space-between; gap: 8px; }
+  .meters b { color: #e8e8e1; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: #2b2e31; border-radius: 3px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #3f8e5d, #d8b93c 70%, #c93a2b); }
+
+  .footer {
+    margin-top: 10px; display: flex; justify-content: space-between; gap: 12px;
+    flex-wrap: wrap; color: #6e716c; font-size: 9px; letter-spacing: .06em;
+  }
+  .footer a { color: #a8aaa5; text-decoration: none; border-bottom: 1px dotted #555; }
+  .footer a:hover { color: #fff; }
+  .footer code { color: #b9bbb5; }
+  .status-ok { color: #7dcf9b; } .status-bad { color: #f08a7a; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <b>PACOPI</b><span>SH&#8209;ONE</span>
+      <div class="model" id="boardSize">PCB TESTBED · 361.95 × 208.33 mm · 19.05 mm KEY PITCH</div>
+    </div>
+    <div class="view">
+      <button class="btn small" id="fitBtn" type="button">FIT</button>
+      <button class="btn small" id="actualBtn" type="button" title="1 CSS millimetre per physical millimetre (96 dpi)">1:1</button>
+      <label>ZOOM <input id="zoom" type="range" min="1.2" max="4.5" step="0.05" value="2.4"></label>
+      <span class="scale" id="scaleLabel">2.40 px/mm</span>
+      <div class="scalebar"><i id="scalebar"></i><span>100 mm</span></div>
+      <label class="chk" title="Faint outlines of every non-interactive footprint; the board is single-sided, so they are all on the front"><input id="partsToggle" type="checkbox" checked> PCB PARTS</label>
+      <label class="chk"><input id="refToggle" type="checkbox"> PART NUMBERS</label>
+    </div>
+    <div class="readout" id="readout">hover a control</div>
+    <button class="power" id="audioBtn" type="button" aria-pressed="false">
+      <span class="led"></span><span id="audioLabel">AUDIO OFF</span>
+    </button>
+    <div class="stat"><b id="oClock">–</b><span id="oStatus">connecting…</span></div>
+  </header>
+
+  <main class="stage" id="stage">
+    <div class="board" id="board" aria-label="pacopi panel, physical layout"></div>
+  </main>
+
+  <details class="dock" id="dock">
+    <summary>SIMULATOR · SEQUENCE, EXTRAS &amp; OUTPUT <span>not on the PCB — the board above is the panel</span></summary>
+    <div class="dock-grid">
+      <section class="card">
+        <h3>SEQUENCER <span>FOCUS <b id="seqFocus">F2</b> · press a key, then a step</span></h3>
+        <div class="seq-cells" id="seqCells"></div>
+        <div class="seq-meta">
+          <label>LEN <input id="seqLen" type="number" min="1" max="16" value="16"></label>
+          <label>GATE <input id="seqGate" type="range" min="0.05" max="1" step="0.05" value="0.55"></label>
+          <button class="btn small" id="seqClear" type="button">CLEAR</button>
+        </div>
+      </section>
+
+      <section class="card extras">
+        <h3>EXTRAS <span>not on the PCB</span></h3>
+        <div class="field" id="xKeyTranspose"></div>
+        <div class="field" id="xArpMode"></div>
+        <div class="field" id="xArpOct"></div>
+        <div class="field" id="xClockDiv"></div>
+        <div class="row-btns">
+          <button class="btn small" id="panic" type="button">PANIC</button>
+        </div>
+      </section>
+
+      <section class="card scope-card">
+        <h3>OUTPUT <span>48 kHz · 12-bit</span></h3>
+        <canvas id="scope"></canvas>
+        <div class="meters">
+          <div class="m"><span>active</span><b id="oActive">–</b></div>
+          <div class="m"><span>voice</span><b id="oVoices">–</b></div>
+          <div class="m"><span>master</span><b id="oMaster">–</b></div>
+          <div class="bar"><i id="oLevel"></i></div>
+        </div>
+      </section>
+    </div>
+  </details>
+
+  <footer class="footer">
+    <span>board geometry from <code>/board</code>, generated from <code>hw/kicad/pacopi.kicad_pcb</code> ·
+      parts are inserted from the front and soldered from the back; the back also carries routing and ground copper ·
+      controls are at PCB positions and sizes; text sizes are floored for screen legibility</span>
+    <span>
+      <a href="/board">/board</a> ·
+      <a href="/bank" download>BANK.BIN</a> ·
+      <a href="/audio.wav">AUDIO.WAV</a> ·
+      <a href="/panel">/panel</a> ·
+      <a href="/state">/state</a>
+    </span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// transport: coalesce slider motion into absolute control values
+// ---------------------------------------------------------------------------
+const pending = new Map();
+const localUntil = new Map();
+const LOCAL_GRACE_MS = 350;
+let inFlight = false;
+let scheduled = false;
+let lastTicks = -1;
+let statusOk = false;
+
+function queue(control, value) {
+  pending.set(control, String(value));
+  localUntil.set(control, performance.now() + LOCAL_GRACE_MS);
+  schedule();
+}
+function locallyFresh(control) {
+  return (localUntil.get(control) ?? 0) > performance.now();
+}
+function schedule() {
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(flush);
+}
+function flush() {
+  scheduled = false;
+  if (inFlight || pending.size === 0) return;
+  const params = new URLSearchParams();
+  for (const [k, v] of pending) params.set(k, v);
+  pending.clear();
+  inFlight = true;
+  fetch("/control?" + params)
+    .then((r) => r.json())
+    .then(apply)
+    .catch(() => setStatus(false))
+    .finally(() => { inFlight = false; if (pending.size) schedule(); });
+}
+
+function setStatus(ok) {
+  statusOk = ok;
+  const el = document.querySelector("#oStatus");
+  el.textContent = ok ? "connected" : "disconnected";
+  el.className = ok ? "status-ok" : "status-bad";
+}
+
+async function sendNow(params) {
+  const q = new URLSearchParams(params);
+  try {
+    const r = await fetch("/control?" + q);
+    const json = await r.json();
+    apply(json);
+    setStatus(true);
+    return json;
+  } catch {
+    setStatus(false);
+  }
+}
+async function pulse(button) {
+  await sendNow({ [`button.${button}`]: "1" });
+  setTimeout(() => sendNow({ [`button.${button}`]: "0" }), 45);
+}
+async function refresh() {
+  try {
+    const r = await fetch("/state");
+    apply(await r.json());
+    setStatus(true);
+  } catch { setStatus(false); }
+}
+
+// ---------------------------------------------------------------------------
+// DOM helpers
+// ---------------------------------------------------------------------------
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const mm = (v) => `calc(${v} * var(--s) * 1px)`;
+
+const params = new Map();   // name -> {set, spec}
+const keys = new Map();     // key0..key31 -> element
+const seqCells = new Map(); // 0..15 -> element
+const statusLeds = new Map(); // label -> element
+const stepLeds = [];        // index -> element
+const perfSelects = new Map();
+const local = { state: null, layout: null, panel: null, s: 2.4, fit: true };
+let octaveCurrent = 0;
+let octaveUntil = 0;
+
+const COLORS = {
+  vco: "var(--red)", mixer: "var(--yellow)", vcf: "var(--blue)",
+  env: "var(--green)", lfo: "var(--orange)", controller: "#6f6f67",
+  performance: "var(--violet)",
+};
+
+function fmtValue(spec, norm) {
+  const n = clamp01(norm);
+  let value;
+  if (spec.curve === "exp") value = spec.min * Math.pow(spec.max / spec.min, n);
+  else if (spec.curve === "bipolar") value = (n * 2 - 1) * spec.max;
+  else value = spec.min + (spec.max - spec.min) * n;
+  switch (spec.unit) {
+    case "Hz": return value >= 1000 ? (value / 1000).toFixed(value >= 10000 ? 1 : 2) + " k" : value.toFixed(value < 10 ? 1 : 0) + " Hz";
+    case "Seconds": return value < 1 ? (value * 1000).toFixed(value < 10 ? 1 : 0) + " ms" : value.toFixed(2) + " s";
+    case "Percent": return (value * 100).toFixed(0) + "%";
+    case "Cents": return (value >= 0 ? "+" : "") + value.toFixed(0) + "¢";
+    case "Semitones": return value.toFixed(1) + " st";
+    case "Bpm": return value.toFixed(0) + " BPM";
+    default: return value.toFixed(2);
+  }
+}
+
+function valueText(spec, norm) {
+  if (spec.curve === "detent" && spec.options && spec.options.length) {
+    return spec.options[Math.round(clamp01(norm) * (spec.options.length - 1))] ?? "";
+  }
+  return fmtValue(spec, norm);
+}
+
+function noteName(midi) {
+  if (midi == null || midi === 255) return "–";
+  const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  return names[((midi % 12) + 12) % 12] + (Math.floor(midi / 12) - 1);
+}
+
+function showReadout(text) {
+  const r = document.querySelector("#readout");
+  if (r) r.textContent = text;
+}
+
+// ---------------------------------------------------------------------------
+// physical geometry helpers
+// ---------------------------------------------------------------------------
+function placeRect(node, x, y, w, h) {
+  node.style.left = mm(x);
+  node.style.top = mm(y);
+  node.style.width = mm(w);
+  node.style.height = mm(h);
+}
+function placeCenter(node, cx, cy, w, h) {
+  placeRect(node, cx - w / 2, cy - h / 2, w, h);
+}
+function placePoint(node, x, y) {
+  node.style.left = mm(x);
+  node.style.top = mm(y);
+  node.style.transform = "translate(-50%, -50%)";
+}
+// Left-aligned text: the anchor is the text's left edge, vertically centred.
+function placeLeft(node, x, y) {
+  node.style.left = mm(x);
+  node.style.top = mm(y);
+  node.style.transform = "translate(0, -50%)";
+  node.style.textAlign = "left";
+}
+function placeX(node, x, y) {
+  node.style.left = mm(x);
+  node.style.top = mm(y);
+  node.style.transform = "translateX(-50%)";
+}
+
+// ---------------------------------------------------------------------------
+// panel construction
+// ---------------------------------------------------------------------------
+function specMap(panel) {
+  const specs = new Map();
+  for (const group of panel.groups) {
+    for (const control of group.controls) {
+      if (control.kind === "param") specs.set(control.name, { ...control });
+      if (control.kind === "master") {
+        specs.set("master", {
+          kind: "master", name: "master", label: "MASTER", group: "performance",
+          unit: "Percent", curve: "linear", min: 0, max: 1, default: 0.8, options: [],
+        });
+      }
+      if (control.kind === "bpm") {
+        specs.set("bpm", {
+          kind: "bpm", name: "bpm", label: "BPM", group: "performance",
+          unit: "Bpm", curve: "linear", min: 40, max: 240, default: 0.4, options: [],
+        });
+      }
+    }
+  }
+  return specs;
+}
+
+function makePot(board, p, spec) {
+  const body = el("div", "pot");
+  placeCenter(body, p.cx, p.cy, p.w, p.h);
+  body.dataset.ref = p.ref;
+  body.title = `${p.ref} · ${p.label}`;
+  body.style.setProperty("--cap", COLORS[p.group] || "#555");
+  body.tabIndex = 0;
+  body.setAttribute("role", "slider");
+  body.setAttribute("aria-label", `${p.label} (${p.ref})`);
+  body.setAttribute("aria-valuemin", "0");
+  body.setAttribute("aria-valuemax", "1");
+
+  const travel = el("div", "pot-travel");
+  travel.append(el("div", "pot-slot"));
+  const cap = el("div", "pot-cap");
+  travel.append(cap);
+  body.append(travel);
+
+  const detents = spec.curve === "detent" ? Math.max(2, spec.options.length) : 0;
+  const snap = (n) => detents ? Math.round(n * (detents - 1)) / (detents - 1) : n;
+
+  if (detents) {
+    for (let i = 0; i < detents; i++) {
+      const tick = el("span", "pot-tick");
+      tick.style.top = `${22.2 + (1 - i / (detents - 1)) * 55.6}%`;
+      body.append(tick);
+    }
+  }
+
+  const label = el("div", "pot-label");
+  const name = el("b", null, p.label);
+  const value = el("span", null, "");
+  const ref = el("i");
+  ref.append(document.createTextNode(p.ref));
+  label.append(name, value, ref);
+  placeX(label, p.cx, p.ly);
+
+  let norm = clamp01(spec.default ?? 0.5);
+  if (detents) norm = snap(norm);
+  const setVisual = () => {
+    body.style.setProperty("--n", norm);
+    const txt = valueText(spec, norm);
+    value.textContent = txt;
+    body.setAttribute("aria-valuenow", norm.toFixed(3));
+    body.setAttribute("aria-valuetext", txt);
+  };
+  const readout = () => showReadout(`${p.ref} · ${p.label} · ${valueText(spec, norm)}`);
+  const set = (v, send) => {
+    norm = clamp01(Number.isFinite(v) ? v : 0);
+    if (detents) norm = snap(norm);
+    setVisual();
+    if (send) queue(`knob.${spec.name}`, norm);
+    readout();
+  };
+  const fromEvent = (e) => {
+    const r = travel.getBoundingClientRect();
+    set(1 - (e.clientY - r.top) / r.height, true);
+  };
+  let dragging = false;
+  body.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    body.setPointerCapture(e.pointerId);
+    fromEvent(e);
+  });
+  body.addEventListener("pointermove", (e) => { if (dragging) fromEvent(e); });
+  body.addEventListener("pointerup", () => { dragging = false; });
+  body.addEventListener("pointercancel", () => { dragging = false; });
+  body.addEventListener("pointerenter", readout);
+  body.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    set(norm + (e.deltaY < 0 ? 1 : -1) * (detents ? 1 / (detents - 1) : 0.02), true);
+  }, { passive: false });
+  body.addEventListener("keydown", (e) => {
+    const step = detents ? 1 / (detents - 1) : (e.shiftKey ? 0.001 : 0.01);
+    if (e.key === "ArrowUp" || e.key === "ArrowRight") { set(norm + step, true); e.preventDefault(); }
+    if (e.key === "ArrowDown" || e.key === "ArrowLeft") { set(norm - step, true); e.preventDefault(); }
+    if (e.key === "Home") { set(0, true); e.preventDefault(); }
+    if (e.key === "End") { set(1, true); e.preventDefault(); }
+  });
+
+  setVisual();
+  params.set(spec.name, {
+    set: (v) => { norm = clamp01(Number.isFinite(v) ? v : 0); if (detents) norm = snap(norm); setVisual(); },
+    spec,
+  });
+  board.append(body, label);
+}
+
+function makeSwitch(board, p, spec) {
+  const options = spec.options || [];
+  const body = el("div", "selector");
+  placeCenter(body, p.cx, p.cy, p.w, p.h);
+  body.dataset.ref = p.ref;
+  body.title = `${p.ref} · ${p.label}`;
+  body.style.setProperty("--cap", COLORS[p.group] || "#555");
+  body.tabIndex = 0;
+  body.setAttribute("role", "group");
+  body.setAttribute("aria-label", `${p.label} (${p.ref})`);
+
+  const label = el("div", "pot-label");
+  const name = el("b", null, p.label);
+  const value = el("span", null, "");
+  const ref = el("i");
+  ref.append(document.createTextNode(p.ref));
+  label.append(name, value, ref);
+  placeX(label, p.cx, p.ly);
+
+  const buttons = options.map((text, i) => {
+    const button = el("div", "selector-pos", text);
+    button.dataset.index = String(i);
+    button.dataset.ref = p.ref;
+    button.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      set(i, true);
+    });
+    body.append(button);
+    return button;
+  });
+
+  let index = Math.round(clamp01(spec.default ?? 0) * Math.max(0, options.length - 1));
+  const set = (i, send) => {
+    if (!options.length) return;
+    index = Math.max(0, Math.min(options.length - 1, i));
+    buttons.forEach((button, n) => button.classList.toggle("on", n === index));
+    const text = options[index] ?? "";
+    value.textContent = text;
+    body.setAttribute("aria-valuenow", String(index));
+    body.setAttribute("aria-valuetext", text);
+    if (send) queue(`knob.${spec.name}`, index / Math.max(1, options.length - 1));
+    showReadout(`${p.ref} · ${p.label} · ${text}`);
+  };
+  body.addEventListener("pointerenter", () => showReadout(`${p.ref} · ${p.label} · ${options[index] ?? ""}`));
+
+  set(index, false);
+  params.set(spec.name, { set: (v) => set(Math.round(clamp01(v) * Math.max(0, options.length - 1)), false), spec });
+  board.append(body, label);
+}
+
+function makeKey(board, k) {
+  const div = el("div", `key${k.black ? " black" : ""}`);
+  placeCenter(div, k.cx, k.cy, k.w, k.d);
+  div.dataset.name = k.name;
+  div.title = `${k.label} (${k.ref})`;
+  div.append(el("span", "kc", k.label));
+  const down = (e) => {
+    e.preventDefault();
+    if (div.classList.contains("on")) return;
+    div.classList.add("on");
+    queue(`key.${k.name}`, 1);
+  };
+  const up = () => {
+    if (!div.classList.contains("on")) return;
+    div.classList.remove("on");
+    queue(`key.${k.name}`, 0);
+  };
+  div.addEventListener("pointerdown", down);
+  div.addEventListener("pointerup", up);
+  div.addEventListener("pointerleave", up);
+  div.addEventListener("pointercancel", up);
+  keys.set(k.name, div);
+  board.append(div);
+}
+
+function makeStep(board, s) {
+  const led = el("div", "led");
+  placeCenter(led, s.lx, s.ly, 3, 3);
+  led.style.setProperty("--b", 0);
+  const label = el("div", "ctl-label", s.label);
+  placePoint(label, s.tx, s.ty);
+  const key = el("button", "step-key");
+  key.type = "button";
+  placeCenter(key, s.cx, s.cy, s.w, s.h);
+  key.title = `${s.label} · toggles the focused key`;
+  key.setAttribute("aria-label", s.label);
+  key.addEventListener("click", () => sendNow({ step: s.i }));
+  stepLeds[s.i] = led;
+  board.append(led, label, key);
+}
+
+function bindHostButton(btn, name) {
+  let held = false;
+  const press = (e) => {
+    if (e) e.preventDefault();
+    if (held) return;
+    held = true;
+    btn.classList.add("down");
+    sendNow({ [`button.${name}`]: 1 });
+  };
+  const release = () => {
+    if (!held) return;
+    held = false;
+    btn.classList.remove("down");
+    sendNow({ [`button.${name}`]: 0 });
+  };
+  btn.addEventListener("pointerdown", press);
+  btn.addEventListener("pointerup", release);
+  btn.addEventListener("pointerleave", release);
+  btn.addEventListener("pointercancel", release);
+  btn.addEventListener("keydown", (e) => {
+    if (e.key === " " || e.key === "Enter") press(e);
+  });
+  btn.addEventListener("keyup", (e) => {
+    if (e.key === " " || e.key === "Enter") release();
+  });
+  btn.addEventListener("blur", release);
+}
+
+function makeTransport(board, t) {
+  const key = el("button", "transport-key");
+  key.type = "button";
+  placeCenter(key, t.cx, t.cy, t.w, t.h);
+  key.dataset.name = t.name;
+  key.title = `${t.label} (${t.ref}) — press and hold for the hardware long-press gesture`;
+  key.setAttribute("aria-label", t.label);
+  bindHostButton(key, t.name);
+  const label = el("div", "ctl-label", t.label);
+  placePoint(label, t.cx, t.ly);
+  board.append(key, label);
+}
+
+function makeStatus(board, s) {
+  const led = el("div", "led");
+  placeCenter(led, s.cx, s.cy, s.d, s.d);
+  led.style.setProperty("--b", 0);
+  statusLeds.set(s.label, led);
+  if (s.showLabel === false) {
+    board.append(led);
+  } else {
+    const label = el("div", "ctl-label status", s.label);
+    placePoint(label, s.cx, s.ly);
+    board.append(led, label);
+  }
+}
+
+function setOctaveVisual(v) {
+  octaveCurrent = v;
+  const node = document.querySelector(".octave");
+  if (node) node.style.setProperty("--o", (v + 1) / 2);
+  const labels = document.querySelectorAll(".octave-labels span");
+  labels.forEach((n, i) => n.classList.toggle("on", i - 1 === v));
+}
+
+function makeOctave(board, o) {
+  const body = el("div", "octave");
+  placeCenter(body, o.cx, o.cy, o.w, o.h);
+  body.title = "OCTAVE — three-position switch (−1 / 0 / +1)";
+  body.tabIndex = 0;
+  body.setAttribute("role", "slider");
+  body.setAttribute("aria-label", "OCTAVE");
+  body.append(el("div", "octave-lever"));
+  const choose = (v) => {
+    if (v === octaveCurrent) return;
+    octaveUntil = performance.now() + 400;
+    setOctaveVisual(v);
+    sendNow({ octave: v });
+    showReadout(`OCTAVE · ${v > 0 ? "+1" : v}`);
+  };
+  const fromEvent = (e) => {
+    const r = body.getBoundingClientRect();
+    const f = clamp01((e.clientX - r.left) / r.width);
+    choose(f < 1 / 3 ? -1 : f < 2 / 3 ? 0 : 1);
+  };
+  let dragging = false;
+  body.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    body.setPointerCapture(e.pointerId);
+    fromEvent(e);
+  });
+  body.addEventListener("pointermove", (e) => { if (dragging) fromEvent(e); });
+  body.addEventListener("pointerup", () => { dragging = false; });
+  body.addEventListener("pointercancel", () => { dragging = false; });
+  body.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") { choose(Math.max(-1, octaveCurrent - 1)); e.preventDefault(); }
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") { choose(Math.min(1, octaveCurrent + 1)); e.preventDefault(); }
+  });
+  const labels = el("div", "octave-labels");
+  labels.style.left = mm(o.cx);
+  labels.style.top = mm(o.ly);
+  labels.style.width = mm(o.w);
+  for (const [i, text] of ["-1", "0", "+1"].entries()) {
+    const s = el("span", i === 1 ? "on" : "", text);
+    labels.append(s);
+  }
+  board.append(body, labels);
+}
+
+function makeBender(board, b) {
+  const pad = el("div", "joystick");
+  placeCenter(pad, b.cx, b.cy, b.w, b.h);
+  pad.style.setProperty("--d", b.d);
+  pad.title = "BENDER — PS2 thumbstick: X = VCO bend, Y = VCF bend · push = LFO";
+  const well = el("div", "joy-well");
+  const stick = el("div", "stick");
+  well.append(stick);
+  pad.append(well);
+  const push = el("button", "joy-push", "LFO");
+  push.type = "button";
+  push.title = "Bender LFO push (momentary)";
+  pad.append(push);
+
+  let x = 0.5, y = 0.5;
+  const setVisual = () => {
+    pad.style.setProperty("--jx", x);
+    pad.style.setProperty("--jy", y);
+  };
+  const send = () => {
+    queue("knob.bend-x", x);
+    queue("knob.bend-y", y);
+    showReadout(`BENDER · X ${(x * 2 - 1).toFixed(2)} · Y ${(y * 2 - 1).toFixed(2)}`);
+  };
+  const fromEvent = (e) => {
+    // The hole is the whole travel of a thumbstick, so drag in the hole's frame.
+    const r = well.getBoundingClientRect();
+    x = clamp01((e.clientX - r.left) / r.width);
+    y = clamp01(1 - (e.clientY - r.top) / r.height);
+    setVisual();
+    send();
+  };
+  let dragging = false;
+  pad.addEventListener("pointerdown", (e) => {
+    if (e.target === push) return;
+    e.preventDefault();
+    dragging = true;
+    pad.setPointerCapture(e.pointerId);
+    fromEvent(e);
+  });
+  pad.addEventListener("pointermove", (e) => { if (dragging) fromEvent(e); });
+  const release = () => {
+    if (!dragging) return;
+    dragging = false;
+    x = 0.5; y = 0.5;
+    setVisual();
+    send();
+  };
+  pad.addEventListener("pointerup", release);
+  pad.addEventListener("pointercancel", release);
+  pad.addEventListener("pointerleave", release);
+
+  let pushed = false;
+  const lfoOn = (e) => {
+    e.preventDefault();
+    if (pushed) return;
+    pushed = true;
+    push.classList.add("on");
+    sendNow({ "switch.bend-lfo": "on" });
+  };
+  const lfoOff = () => {
+    if (!pushed) return;
+    pushed = false;
+    push.classList.remove("on");
+    sendNow({ "switch.bend-lfo": "off" });
+  };
+  push.addEventListener("pointerdown", lfoOn);
+  push.addEventListener("pointerup", lfoOff);
+  push.addEventListener("pointerleave", lfoOff);
+  push.addEventListener("pointercancel", lfoOff);
+
+  params.set("bend-x", { set: (v) => { x = clamp01(v); setVisual(); }, spec: { name: "bend-x" } });
+  params.set("bend-y", { set: (v) => { y = clamp01(v); setVisual(); }, spec: { name: "bend-y" } });
+  setVisual();
+  // The board prints no legend under the stick: the frame title already says
+  // BENDER / OCTAVE, so the page does not invent one either.
+  board.append(pad);
+}
+
+function makePower(board, p) {
+  const body = el("div", "power-sw");
+  placeCenter(body, p.cx, p.cy, p.w, p.h);
+  if (p.rot === 90) {
+    body.dataset.rot = "90";
+    body.style.transform = "translate(-50%, -50%) rotate(90deg)";
+  }
+  body.appendChild(el("div", "power-lever"));
+  let on = true;
+  const set = () => body.style.setProperty("--p", on ? 1 : 0);
+  set();
+  body.title = "POWER — visual only in the simulator (the board switches +5 V and RUN)";
+  body.addEventListener("click", () => {
+    on = !on;
+    set();
+    showReadout(`POWER · ${on ? "ON" : "OFF"} (visual only)`);
+  });
+  const label = el("div", "ctl-label", "POWER");
+  placePoint(label, p.cx, p.ly);
+  board.append(body, label);
+}
+
+function makeJack(board, j) {
+  const body = el("div", "jack");
+  placeCenter(body, j.cx, j.cy, j.w, j.h);
+  body.append(el("div", "jack-hole"));
+  // The board prints "MONO" over "AUDIO OUT", right-aligned to the board edge.
+  const label = el("div", "ctl-label right");
+  for (const line of String(j.label).split("\n")) {
+    label.append(el("div", null, line));
+  }
+  label.style.left = mm(j.cx);
+  label.style.top = mm(j.ly);
+  label.style.transform = "translate(-100%, -50%)";
+  board.append(body, label);
+}
+
+function makePico(board, p) {
+  const body = el("div", "pico");
+  placeCenter(body, p.cx, p.cy, p.w, p.h);
+  body.append(el("span", "pico-name", "PICO 2"),
+              el("span", "pico-sub", "RP2350 · 200 MHz"),
+              el("div", "pico-usb"));
+  body.title = "Raspberry Pi Pico 2 — vertical on the top edge, micro-USB pointing up";
+  board.append(body);
+}
+
+function displayLines(state) {
+  const p = state.params || {};
+  // Match the firmware's integer truncation, not the UI's rounded labels.
+  const bpm = Math.trunc(state.global?.bpm ?? 0);
+  const master = Math.trunc((state.output?.master_volume ?? 0) * 100);
+  const cutoff = p.cutoff ?? 0;
+  const cutoffText = cutoff >= 1000
+    ? `${(Math.floor(cutoff / 100) / 10).toFixed(1)}K`
+    : `${Math.trunc(cutoff)}H`;
+  const res = Math.trunc((p.resonance ?? 0) * 100);
+  const tune = Math.trunc(p["vco-tune"] ?? 0);
+  const pw = Math.trunc((p["pulse-width"] ?? 0) * 100);
+  const lfo = Math.floor((p["lfo-rate"] ?? 0) * 10) / 10;
+  return [
+    `BPM    ${bpm}`,
+    `MASTER ${master}%`,
+    `CUTOFF ${cutoffText}`,
+    `RES    ${res}%`,
+    `TUNE   ${tune >= 0 ? "+" : ""}${tune}C`,
+    `PW     ${pw}%`,
+    `LFO    ${lfo.toFixed(1)}H`,
+  ];
+}
+
+function makeDisplay(board, d) {
+  const body = el("div", "oled");
+  placeCenter(body, d.cx, d.cy, d.w, d.h);
+  const screen = el("div", "oled-screen");
+  for (let i = 0; i < 7; i++) screen.append(el("div", "oled-line", ""));
+  body.append(screen);
+  // Leave the readout unobstructed; the farm title identifies its section.
+  body.title = `SSD1306 128x64 I2C (${d.label}) — BPM and live pot values`;
+  board.append(body);
+  updateDisplay(local.state || {});
+}
+
+function updateDisplay(state) {
+  const lines = displayLines(state);
+  document.querySelectorAll("#board .oled-line").forEach((node, i) => {
+    node.textContent = lines[i] ?? "";
+  });
+}
+
+function makeFrame(board, f) {
+  const box = el("div", "frame");
+  placeRect(box, f.x, f.y, f.w, f.h);
+  const title = el("div", f.a === "l" ? "frame-title left" : "frame-title", f.t);
+  if (f.a === "l") {
+    placeLeft(title, f.tx, f.ty);
+    // Stop at the frame's right edge instead of running into the next box.
+    title.style.maxWidth = mm(f.x + f.w - f.tx - 1.0);
+  } else {
+    placePoint(title, f.tx, f.ty);
+  }
+  board.append(box, title);
+}
+
+function makeSilk(board, s) {
+  const node = el("div", `silk${s.bold ? " bold" : ""}`, s.t);
+  node.style.setProperty("--sz", s.size);
+  if (s.a === "l") placeLeft(node, s.x, s.y);
+  else placePoint(node, s.x, s.y);
+  if (s.angle === 90) {
+    const base = s.a === "l" ? "translate(0, -50%)" : "translate(-50%, -50%)";
+    node.style.transform = `${base} rotate(-90deg)`;
+  }
+  board.append(node);
+}
+
+// The board's mark: a filled circle with a tilde carved through the middle,
+// drawn as an SVG so the carve is a real hole rather than a painted one.
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgEl(name, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, name);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
+
+function makeLogo(board, logo) {
+  const d = logo.d;
+  const node = svgEl("svg", {
+    class: "logo",
+    viewBox: `0 0 ${d} ${d}`,
+  });
+  node.style.left = mm(logo.cx - d / 2);
+  node.style.top = mm(logo.cy - d / 2);
+  node.style.width = mm(d);
+  node.style.height = mm(d);
+
+  // A mask keeps the silk colour out of the tilde's stroke: the disc is drawn
+  // through it, so the slot reads as bare board.
+  const defs = svgEl("defs");
+  const mask = svgEl("mask", { id: "pacopi-tilde" });
+  mask.append(svgEl("rect", { width: d, height: d, fill: "#fff" }));
+  mask.append(svgEl("path", {
+    d: `M 0 ${d / 2} Q ${d / 4} ${d * 0.18} ${d / 2} ${d / 2} T ${d} ${d / 2}`,
+    stroke: "#000",
+    "stroke-width": d * 0.17,
+    "stroke-linecap": "butt",
+    fill: "none",
+  }));
+  defs.append(mask);
+  node.append(defs);
+  node.append(svgEl("circle", {
+    cx: d / 2, cy: d / 2, r: d / 2, fill: "#26261f",
+    mask: "url(#pacopi-tilde)",
+  }));
+  board.append(node);
+}
+
+// The bender's direction arrows, straight from the board's silk segments.
+function makeArrows(board, arrows, size) {
+  if (!arrows.length) return;
+  const node = svgEl("svg", {
+    class: "marks",
+    viewBox: `0 0 ${size.w} ${size.h}`,
+  });
+  for (const a of arrows) {
+    node.append(svgEl("line", {
+      x1: a.x0, y1: a.y0, x2: a.x1, y2: a.y1,
+      stroke: "#2a2a24", "stroke-width": 0.2,
+    }));
+  }
+  board.append(node);
+}
+
+function makeChecker(board, ck) {
+  if (!ck || !ck.cell) return;
+  const node = el("div", "checker");
+  node.style.setProperty("--c", mm(ck.cell * 2));
+  node.style.left = mm(ck.x0);
+  node.style.top = mm(ck.y0);
+  node.style.width = mm(ck.x1 - ck.x0);
+  node.style.height = mm(ck.y1 - ck.y0);
+  board.append(node);
+}
+
+function makeFoot(board, f) {
+  const node = el("div", "foot");
+  placeCenter(node, f.cx, f.cy, f.d, f.d);
+  node.title = `${f.ref} · 10 mm adhesive foot on the back`;
+  board.append(node);
+}
+
+// The generator records every section title twice: on its frame (which also
+// carries the box) and in the silk pass.  Draw it once, with the frame.
+const titleKey = (t, x, y) => `${t}|${x}|${y}`;
+
+function makeGhost(board, g) {
+  const node = el("div", "ghost");
+  placeCenter(node, g.cx, g.cy, g.w, g.h);
+  node.dataset.side = g.side;
+  node.title = `${g.ref} · ${g.value}`;
+  // Only a package is big enough to print its designator; a 2.6 mm diode body
+  // would just smear.
+  if (Math.min(g.w, g.h) >= 5 && /^U\d/.test(g.ref)) node.append(el("span", null, g.ref));
+  board.append(node);
+}
+
+function makeHole(board, h) {
+  const node = el("div", "hole");
+  placeCenter(node, h.x, h.y, h.d, h.d);
+  board.append(node);
+}
+
+function buildBoard(layout, panel) {
+  const board = document.querySelector("#board");
+  board.style.width = mm(layout.board.w);
+  board.style.height = mm(layout.board.h);
+  const size = document.querySelector("#boardSize");
+  if (size) size.textContent = `PCB TESTBED · ${layout.board.w} × ${layout.board.h} mm · ${layout.scale.key_pitch} mm KEY PITCH`;
+  board.style.borderRadius = mm(layout.board.r);
+  board.textContent = "";
+
+  const specs = specMap(panel);
+
+  const frameTitles = new Set();
+  for (const f of layout.frames) {
+    makeFrame(board, f);
+    if (f.t) frameTitles.add(titleKey(f.t, f.tx, f.ty));
+  }
+  for (const g of layout.ghost) makeGhost(board, g);
+  for (const f of layout.feet || []) makeFoot(board, f);
+  for (const h of layout.holes) makeHole(board, h);
+  for (const s of layout.silks) {
+    if (frameTitles.has(titleKey(s.t, s.x, s.y))) continue;
+    makeSilk(board, s);
+  }
+
+  makeChecker(board, layout.checker);
+  if (layout.logo) makeLogo(board, layout.logo);
+  makeArrows(board, layout.arrows || [], layout.board);
+  makePico(board, layout.pico);
+  if (layout.display) makeDisplay(board, layout.display);
+  makeJack(board, layout.jack);
+  makePower(board, layout.power);
+
+  for (const p of layout.pots) {
+    const spec = specs.get(p.name) || {
+      kind: "param", name: p.name, label: p.label, group: p.group,
+      unit: "Percent", curve: "linear", min: 0, max: 1, default: 0.5, options: [],
+    };
+    if (p.kind === "switch") makeSwitch(board, p, spec);
+    else makePot(board, p, spec);
+  }
+
+  makeOctave(board, layout.octave);
+  makeBender(board, layout.bender);
+
+  for (const t of layout.transport) makeTransport(board, t);
+  for (const s of layout.status) makeStatus(board, s);
+  for (const s of layout.steps) makeStep(board, s);
+
+  // Whites first, then blacks, so the blacks sit on top like real keycaps.
+  for (const k of layout.keys.filter((k) => !k.black)) makeKey(board, k);
+  for (const k of layout.keys.filter((k) => k.black)) makeKey(board, k);
+
+  board.classList.toggle("no-parts", !document.querySelector("#partsToggle").checked);
+  board.classList.toggle("show-refs", document.querySelector("#refToggle").checked);
+}
+
+// ---------------------------------------------------------------------------
+// simulator dock (sequence, extras, output)
+// ---------------------------------------------------------------------------
+function buildSim(panel) {
+  const grid = document.querySelector("#seqCells");
+  for (let i = 0; i < 16; i++) {
+    const cell = el("div", "cell");
+    cell.dataset.slot = i;
+    cell.title = `Step ${i + 1}`;
+    cell.addEventListener("click", () => sendNow({ step: i }));
+    grid.append(cell);
+    seqCells.set(i, cell);
+  }
+
+  const len = document.querySelector("#seqLen");
+  len.addEventListener("change", () => sendNow({ "seq.1.length": len.value }));
+  const gate = document.querySelector("#seqGate");
+  gate.addEventListener("input", () => queue("seq.1.gate", gate.value));
+  document.querySelector("#seqClear").addEventListener("click", () => pulse("seq-clear"));
+  document.querySelector("#panic").addEventListener("click", () => sendNow({ panic: 1 }));
+
+  const select = (host, label, options, value, onchange) => {
+    const wrap = document.querySelector(host);
+    wrap.textContent = "";
+    wrap.append(el("span", null, label));
+    const s = el("select");
+    for (const [v, t] of options) {
+      const o = el("option", null, t);
+      o.value = v;
+      s.append(o);
+    }
+    s.value = String(value);
+    s.addEventListener("change", () => onchange(s.value));
+    wrap.append(s);
+    perfSelects.set(label, s);
+  };
+
+  select("#xKeyTranspose", "KEY TRANSPOSE",
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) =>
+      [n, ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][n]]),
+    0, (v) => sendNow({ key_transpose: v }));
+
+  select("#xArpMode", "ARP MODE",
+    [[0, "UP"], [1, "DOWN"], [2, "UP/DOWN"], [3, "RANDOM"]],
+    0, (v) => sendNow({ arp_mode: v }));
+
+  select("#xArpOct", "ARP OCT",
+    [[1, "1"], [2, "2"], [3, "3"], [4, "4"]], 1,
+    (v) => sendNow({ arp_octaves: v }));
+
+  select("#xClockDiv", "CLOCK DIV",
+    [[1, "1"], [2, "2"], [3, "3"], [4, "4"], [6, "6"], [8, "8"]], 4,
+    (v) => sendNow({ seq_division: v }));
+}
+
+// ---------------------------------------------------------------------------
+// keyboard
+// ---------------------------------------------------------------------------
+const KEYMAP = {
+  "KeyA": 0, "KeyW": 1, "KeyS": 2, "KeyE": 3, "KeyD": 4, "KeyF": 5,
+  "KeyT": 6, "KeyG": 7, "KeyY": 8, "KeyH": 9, "KeyU": 10, "KeyJ": 11,
+  "KeyK": 12, "KeyO": 13, "KeyL": 14, "KeyP": 15, "Semicolon": 16,
+};
+
+function bindComputerKeyboard(panelKeys) {
+  window.addEventListener("keydown", (e) => {
+    if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+    const offset = KEYMAP[e.code];
+    if (offset == null || e.repeat) return;
+    if (!playing) toggleAudio();
+    const key = panelKeys[12 + offset];
+    if (!key) return;
+    const div = keys.get(key.name);
+    if (!div || div.classList.contains("on")) return;
+    div.classList.add("on");
+    queue(`key.${key.name}`, 1);
+    e.preventDefault();
+  });
+  window.addEventListener("keyup", (e) => {
+    const offset = KEYMAP[e.code];
+    if (offset == null) return;
+    const key = panelKeys[12 + offset];
+    if (!key) return;
+    const div = keys.get(key.name);
+    if (!div) return;
+    div.classList.remove("on");
+    queue(`key.${key.name}`, 0);
+  });
+  window.addEventListener("blur", () => {
+    for (const [name, div] of keys) {
+      if (!div.classList.contains("on")) continue;
+      div.classList.remove("on");
+      queue(`key.${name}`, 0);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// view: fit / zoom
+// ---------------------------------------------------------------------------
+function setScale(s) {
+  local.s = Math.max(1.2, Math.min(4.5, s));
+  document.querySelector("#board").style.setProperty("--s", local.s);
+  document.querySelector("#zoom").value = local.s;
+  document.querySelector("#scaleLabel").textContent = `${local.s.toFixed(2)} px/mm`;
+  document.querySelector("#scalebar").style.width = `${100 * local.s}px`;
+}
+function fitBoard() {
+  const stage = document.querySelector("#stage");
+  const dock = document.querySelector("#dock");
+  const footer = document.querySelector(".footer");
+  // Measure fixed-height UI around the board so fitting tracks viewport changes.
+  const hud = stage.getBoundingClientRect().top;
+  const under = (dock ? dock.getBoundingClientRect().height + 10 : 0)
+    + (footer ? footer.getBoundingClientRect().height + 10 : 0);
+  const availW = stage.clientWidth - 24;   // stage padding + board border
+  const availH = Math.max(240, window.innerHeight - hud - under - 50);
+  const bw = local.layout?.board?.w ?? 361.95;
+  const bh = local.layout?.board?.h ?? 208.33;
+  // The board keeps 5 mm above and 4 mm below itself, in px/mm like the board.
+  setScale(Math.min(availW / bw, availH / (bh + 9)));
+  local.fit = true;
+}
+function bindView() {
+  document.querySelector("#zoom").addEventListener("input", (e) => {
+    local.fit = false;
+    setScale(Number(e.target.value));
+  });
+  document.querySelector("#fitBtn").addEventListener("click", fitBoard);
+  document.querySelector("#actualBtn").addEventListener("click", () => {
+    local.fit = false;
+    setScale(96 / 25.4);
+  });
+  document.querySelector("#partsToggle").addEventListener("change", (e) => {
+    document.querySelector("#board").classList.toggle("no-parts", !e.target.checked);
+  });
+  document.querySelector("#refToggle").addEventListener("change", (e) => {
+    document.querySelector("#board").classList.toggle("show-refs", e.target.checked);
+  });
+  document.querySelector("#dock").addEventListener("toggle", () => { if (local.fit) fitBoard(); });
+  window.addEventListener("resize", () => { if (local.fit) fitBoard(); });
+}
+
+// ---------------------------------------------------------------------------
+// output / scope
+// ---------------------------------------------------------------------------
+let audioCtx = null, analyser = null, playing = false, audioStarting = false;
+let audioAbort = null;
+let audioNextTime = 0;
+const scheduledSources = new Set();
+
+function drawScope() {
+  const canvas = document.querySelector("#scope");
+  if (!canvas || !canvas.clientWidth) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width = canvas.clientWidth * devicePixelRatio;
+  const h = canvas.height = canvas.clientHeight * devicePixelRatio;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#101214";
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "#2a2d31";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath(); ctx.moveTo(0, h * i / 4); ctx.lineTo(w, h * i / 4); ctx.stroke();
+  }
+  if (!analyser || !playing) {
+    ctx.strokeStyle = "#d8b93c";
+    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    return;
+  }
+  const data = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(data);
+  ctx.strokeStyle = "#d8b93c";
+  ctx.lineWidth = 1.5 * devicePixelRatio;
+  ctx.beginPath();
+  for (let i = 0; i < data.length; i++) {
+    const x = (i / (data.length - 1)) * w;
+    const y = (data[i] / 255) * h;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+function audioUi(on) {
+  const btn = document.querySelector("#audioBtn");
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  document.querySelector("#audioLabel").textContent = on ? "AUDIO ON" : "AUDIO OFF";
+}
+
+function stopAudio() {
+  playing = false;
+  if (audioAbort) audioAbort.abort();
+  audioAbort = null;
+  for (const src of scheduledSources) {
+    try { src.stop(); } catch { /* already ended */ }
+  }
+  scheduledSources.clear();
+  audioNextTime = 0;
+  audioUi(false);
+}
+
+function schedulePcm(int16) {
+  if (!audioCtx || !playing || int16.length === 0) return;
+  if (audioCtx.state !== "running") { audioNextTime = 0; return; }
+  const buffer = audioCtx.createBuffer(1, int16.length, 48000);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < int16.length; i++) channel[i] = int16[i] / 32768;
+
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(analyser);
+  const now = audioCtx.currentTime;
+  let at = audioNextTime;
+  if (at < now + 0.02) at = now + 0.05;
+  src.start(at);
+  audioNextTime = at + buffer.duration;
+  scheduledSources.add(src);
+  src.onended = () => scheduledSources.delete(src);
+}
+
+async function audioPump(reader) {
+  let pending = new Uint8Array(0);
+  let header = true;
+  while (playing) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    let data = new Uint8Array(pending.length + value.length);
+    data.set(pending);
+    data.set(value, pending.length);
+    if (header) {
+      if (data.length < 44) { pending = data; continue; }
+      data = data.subarray(44);
+      header = false;
+    }
+    const even = data.length & ~1;
+    if (even > 0) {
+      const samples = new Int16Array(even / 2);
+      for (let i = 0; i < samples.length; i++) {
+        samples[i] = data[i * 2] | (data[i * 2 + 1] << 8);
+      }
+      schedulePcm(samples);
+    }
+    pending = even === data.length ? new Uint8Array(0) : data.slice(even);
+  }
+  if (playing) stopAudio();
+}
+
+function ensureAudio() {
+  if (!playing && !audioStarting) toggleAudio();
+}
+
+async function toggleAudio() {
+  if (playing) { stopAudio(); return; }
+  if (audioStarting) return;
+  audioStarting = true;
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try {
+      audioCtx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
+    } catch {
+      audioCtx = new AC();
+    }
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.connect(audioCtx.destination);
+  }
+  try { await audioCtx.resume(); } catch { /* browser policy */ }
+  playing = true;
+  audioUi(true);
+  audioNextTime = 0;
+  audioAbort = new AbortController();
+  audioStarting = false;
+  fetch(`/audio.wav?t=${Date.now()}`, { signal: audioAbort.signal })
+    .then((res) => {
+      if (!res.ok || !res.body) throw new Error("audio stream unavailable");
+      return audioPump(res.body.getReader());
+    })
+    .catch((err) => {
+      if (err.name !== "AbortError") {
+        playing = false;
+        audioUi(false);
+      }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// apply a snapshot
+// ---------------------------------------------------------------------------
+const LED = {
+  PLAY: (s) => s.playing ? 1 : 0,
+  ARP: (s) => s.switches["arp-enabled"] ? 1 : 0,
+  HOLD: (s) => s.switches["hold"] ? 1 : 0,
+  TRANSPOSE: (s) => s.transpose === -1 ? 60 / 255 : s.transpose === 0 ? 140 / 255 : 1,
+};
+
+function setLed(node, b) {
+  if (!node) return;
+  // The firmware's PWM values (70/255, 60/255, ...) are electrical duty
+  // cycles, not screen alpha; lift the low end so a "dim" LED still reads as
+  // lit on a monitor while off stays completely dark.
+  const v = b <= 0 ? 0 : 0.18 + 0.82 * Math.min(1, b);
+  node.style.setProperty("--b", v);
+}
+
+function renderSeq(state) {
+  const seq = state.sequences[0];
+  const focus = state.seq_focus ?? 0;
+  const focusEl = document.querySelector("#seqFocus");
+  if (focusEl) focusEl.textContent = noteName(41 + focus);
+  const len = document.querySelector("#seqLen");
+  const gate = document.querySelector("#seqGate");
+  if (len && document.activeElement !== len) len.value = seq.length;
+  if (gate && document.activeElement !== gate) gate.value = seq.gate;
+  const playStep = state.output?.step?.[0] ?? -1;
+  const focusMidi = 41 + focus;
+  for (let i = 0; i < 16; i++) {
+    const cell = seqCells.get(i);
+    const step = seq.steps[i];
+    cell.className = "cell";
+    cell.textContent = "";
+    if (i >= seq.length) cell.classList.add("page-out");
+    if (step.n === 255) {
+      cell.classList.add("rest");
+      cell.textContent = "·";
+    } else {
+      cell.classList.add("note");
+      cell.textContent = noteName(step.n);
+    }
+    if (step.t) cell.classList.add("tie");
+    if (state.playing && playStep === i) cell.classList.add("play");
+
+    setLed(stepLeds[i], state.playing && playStep === i ? 1
+      : (step.n === focusMidi && i < seq.length) ? 70 / 255 : 0);
+  }
+}
+
+function apply(state) {
+  setStatus(true);
+  if (state.ticks < lastTicks) return;
+  lastTicks = state.ticks;
+  local.state = state;
+
+  document.querySelector("#oClock").textContent = `${(state.global?.bpm ?? 120).toFixed(0)} BPM`;
+  document.querySelector("#oStatus").textContent = statusOk ? "connected" : "disconnected";
+  document.querySelector("#oStatus").className = statusOk ? "status-ok" : "status-bad";
+
+  for (const [name, c] of params) {
+    if (locallyFresh(`knob.${name}`)) continue;
+    const v = state.knobs[name];
+    if (typeof v === "number") c.set(v);
+  }
+  const held = new Set(state.buttons);
+  for (const [name, div] of keys) {
+    if (locallyFresh(`key.${name}`)) continue;
+    div.classList.toggle("on", held.has(name));
+  }
+
+  document.querySelector("#oActive").textContent = state.output.active_voices;
+  document.querySelector("#oMaster").textContent = `${Math.round(state.output.master_volume * 100)}%`;
+  document.querySelector("#oVoices").textContent = state.output.voices
+    .map((v, i) => v.gate ? `V${i + 1}:${noteName(v.note)}` : null)
+    .filter(Boolean).join(" ") || "–";
+  const level = Math.min(1, (state.output.active_voices || 0) / Math.max(1, state.instrument_count || 1));
+  document.querySelector("#oLevel").style.width = `${Math.round(level * 100)}%`;
+
+  for (const [label, node] of statusLeds) {
+    const fn = LED[label];
+    if (fn) setLed(node, fn(state));
+  }
+
+  if (performance.now() > octaveUntil) setOctaveVisual(state.octave);
+
+  const perfValues = {
+    "KEY TRANSPOSE": state.key_transpose,
+    "ARP MODE": state.global?.arp_mode,
+    "ARP OCT": state.global?.arp_octaves,
+    "CLOCK DIV": state.global?.seq_division,
+  };
+  for (const [label, select] of perfSelects) {
+    if (document.activeElement === select) continue;
+    const value = perfValues[label];
+    if (value != null) select.value = String(value);
+  }
+
+  updateDisplay(state);
+  if (state.sequences?.length) renderSeq(state);
+}
+
+// ---------------------------------------------------------------------------
+// boot
+// ---------------------------------------------------------------------------
+function loadSync(url) {
+  const xhr = new XMLHttpRequest();
+  xhr.open("GET", url, false);
+  xhr.send();
+  if (xhr.status < 200 || xhr.status >= 300) throw new Error(`${url}: HTTP ${xhr.status}`);
+  try {
+    return JSON.parse(xhr.responseText);
+  } catch {
+    throw new Error(`${url}: invalid JSON`);
+  }
+}
+
+async function boot() {
+  let panel, layout;
+  try {
+    // `?sync=1` makes the two tiny layout fetches synchronous so a headless
+    // screenshot (which fires at the load event) always captures the board.
+    if (new URLSearchParams(location.search).has("sync")) {
+      panel = loadSync("/panel");
+      layout = loadSync("/board");
+    } else {
+      [panel, layout] = await Promise.all([
+        fetch("/panel").then((r) => r.json()),
+        fetch("/board").then((r) => r.json()),
+      ]);
+    }
+  } catch {
+    document.querySelector("#oStatus").textContent = "cannot load /panel or /board";
+    document.querySelector("#oStatus").className = "status-bad";
+    return;
+  }
+  local.panel = panel;
+  local.layout = layout;
+
+  buildBoard(layout, panel);
+  document.querySelector("#board").addEventListener("pointerdown", ensureAudio, true);
+  buildSim(panel);
+  bindView();
+  bindComputerKeyboard(panel.keys);
+  const qs = new URLSearchParams(location.search);
+  if (qs.has("dock")) document.querySelector("#dock").open = true;
+  if (qs.has("sync")) {
+    try {
+      apply(loadSync("/state"));
+    } catch {
+      /* screenshot hook only: the async refresh below still runs */
+    }
+  }
+  document.querySelector("#audioBtn").addEventListener("click", toggleAudio);
+  document.addEventListener("pointerdown", () => {
+    if (playing && audioCtx && audioCtx.state === "suspended") {
+      const r = audioCtx.resume();
+      if (r && r.catch) r.catch(() => {});
+    }
+  }, { passive: true });
+
+  const requested = Number(new URLSearchParams(location.search).get("s"));
+  if (Number.isFinite(requested) && requested > 0) {
+    local.fit = false;
+    setScale(requested);
+  } else {
+    setScale(local.s);
+    fitBoard();
+  }
+  refresh();
+  requestAnimationFrame(function loop() {
+    drawScope();
+    requestAnimationFrame(loop);
+  });
+  setInterval(() => {
+    if (inFlight || pending.size > 0) return;
+    refresh();
+  }, 100);
+}
+
+boot();
+</script>
+</body>
+</html>

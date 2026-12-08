@@ -1,0 +1,9 @@
+gerbers/
+*.dsn
+*.rpt
+*.log
+netlist.csv
+pacopi.kicad_sch
+pacopi.kicad_pcb
+temp-freerouting.dsn
+~*.lck

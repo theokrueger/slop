@@ -1,0 +1,82 @@
+[package]
+name = "pacopi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# Two binaries exist (firmware + simulator), so plain `cargo run` needs a hint.
+default-run = "pacopi"
+
+# One crate, two targets. The shared logic in `src/lib.rs` is `no_std` and
+# target-agnostic; the features only choose which edges (`input`, `output`)
+# get compiled and which binary is built:
+#
+#   rp2350 (default) - firmware for `thumbv8m.main-none-eabihf`
+#   sim              - host simulator for `x86_64-unknown-linux-gnu`
+#
+# `cargo sim` in `.cargo/config.toml` expands to the right `--target`,
+# `--no-default-features` and `--bin` combination.
+[features]
+default = ["rp2350"]
+rp2350 = [
+    "dep:cortex-m",
+    "dep:cortex-m-rt",
+    "dep:embedded-hal",
+    "dep:panic-halt",
+    "dep:rp235x-hal",
+    "dep:usb-device",
+    "dep:usbd-serial",
+    "dep:critical-section",
+    "dep:fugit",
+    "dep:pio",
+]
+sim = []
+
+# Only needed by the `rp2350` feature, so the host simulator never pulls in the
+# HAL, the Cortex-M runtime, or USB.
+[dependencies]
+cortex-m = { version = "0.7", optional = true }
+cortex-m-rt = { version = "0.7", optional = true }
+embedded-hal = { version = "1.0", optional = true }
+panic-halt = { version = "1.0", optional = true }
+rp235x-hal = { version = "0.4", optional = true, features = [
+    "rt",
+    "critical-section-impl",
+    "binary-info",
+] }
+usb-device = { version = "0.3", optional = true }
+usbd-serial = { version = "0.2", optional = true }
+critical-section = { version = "1", optional = true }
+fugit = { version = "0.3", optional = true }
+pio = { version = "0.3", optional = true }
+
+# Deterministic no_std float math for control-rate coefficients (tan/exp/pow).
+libm = "0.2"
+
+# RP2350 firmware.
+[[bin]]
+name = "pacopi"
+path = "src/main.rs"
+required-features = ["rp2350"]
+
+# Host simulator: same input -> state -> output pipeline, faked edges.
+[[bin]]
+name = "sim"
+path = "src/bin/sim.rs"
+required-features = ["sim"]
+
+# `cargo build` / `cargo run` are the normal workflow, so the dev profile is
+# deliberately a clone of release: no on-target debugging here, and the DSP
+# inner loops care about speed, not compile time. Keep the two blocks in sync.
+[profile.dev]
+opt-level = 3
+lto = "fat"
+debug = 2
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release]
+debug = 2
+lto = "fat"
+# 3, not "s": the audio/DSP inner loops matter more than image size here.
+opt-level = 3

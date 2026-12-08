@@ -1,0 +1,95 @@
+(footprint "Foot_Adhesive_D10"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "B.Cu")
+	(descr "Self-adhesive bumper foot, 10 mm across: a silk target on the back of the board with a 10.4 mm courtyard keep-out. No holes and no copper, so the pad sits flat where the board is bare; keep it clear of through-hole pads, whose solder would rock the foot.")
+	(tags "foot bumper adhesive standoff rubber")
+	(property "Reference" "H1"
+		(at 0 -7 0)
+		(layer "B.SilkS")
+		(uuid "00000000-0000-0000-0000-000000000101")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+			(justify mirror)
+		)
+	)
+	(property "Value" "FOOT D10"
+		(at 0 7 0)
+		(layer "B.Fab")
+		(uuid "00000000-0000-0000-0000-000000000102")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+			(justify mirror)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(unlocked yes)
+		(layer "B.Fab")
+		(hide yes)
+		(uuid "00000000-0000-0000-0000-000000000103")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+			(justify mirror)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(unlocked yes)
+		(layer "B.Fab")
+		(hide yes)
+		(uuid "00000000-0000-0000-0000-000000000104")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+			(justify mirror)
+		)
+	)
+	(attr exclude_from_pos_files exclude_from_bom)
+	(fp_circle
+		(center 0 0)
+		(end 5 0)
+		(stroke
+			(width 0.15)
+			(type solid)
+		)
+		(fill none)
+		(layer "B.SilkS")
+		(uuid "00000000-0000-0000-0000-000000000110")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 5.2 0)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill none)
+		(layer "B.CrtYd")
+		(uuid "00000000-0000-0000-0000-000000000111")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 7 0)
+		(layer "B.Fab")
+		(uuid "00000000-0000-0000-0000-000000000112")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+			(justify mirror)
+		)
+	)
+)
