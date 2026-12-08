@@ -36,5 +36,7 @@
     "cacheWarming": true,
     "compactionCosts": true,
     "reasoningDrops": true
-  }
+  },
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash"
 }
