@@ -5,9 +5,11 @@
  *
  * Escape aborts a run but leaves the partial response in context. /retry starts a
  * new run with a hidden trigger message (the only way the extension API can start
- * a run), but a `context` handler strips every retry trigger out of the transcript
- * before the model request, so the LLM sees exactly the same message list as the
- * previous attempt — no nudge, no duplicate entries, just a plain retry.
+ * a run). The request that the trigger starts cannot be altered before it is sent,
+ * so a `context` handler strips the trigger from that one request. `turn_end` then
+ * records a context edit that omits the trigger from every later request, without
+ * rewriting the transcript or replaying the prompt. The model sees the same
+ * messages as the previous attempt — no nudge, no duplicate entries, a plain retry.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -25,11 +27,44 @@ function isRetryTrigger(message: AgentMessage): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-  // Hide the trigger from the LLM: the retried request carries the same
-  // conversation as before, with the partial assistant response still last.
-  pi.on("context", (event) => ({
-    messages: event.messages.filter((m) => !isRetryTrigger(m)),
-  }));
+  // Hide the trigger from the request it starts. Returning the same list when
+  // nothing was removed keeps Pi from replaying the prompt and tool declarations.
+  pi.on("context", (event) => {
+    const messages = event.messages.filter(
+      (message) => !isRetryTrigger(message),
+    );
+    return messages.length === event.messages.length ? undefined : { messages };
+  });
+
+  // Once the trigger has started its run, a context edit omits it from future
+  // requests. This is the native replacement for keeping every request filtered.
+  pi.on("turn_end", (event, ctx) => {
+    const branch = ctx.sessionManager.getBranch();
+    const edited = new Set<string>();
+    for (const entry of branch)
+      if (entry.type === "context_edit") edited.add(entry.targetId);
+    for (const draft of event.entries)
+      if (draft.type === "context_edit") edited.add(draft.targetId);
+
+    const triggers = branch.filter(
+      (entry) =>
+        entry.type === "custom_message" &&
+        entry.customType === CUSTOM_TYPE &&
+        !edited.has(entry.id),
+    );
+    if (triggers.length === 0) return;
+
+    return {
+      entries: [
+        ...event.entries,
+        ...triggers.map((entry) => ({
+          type: "context_edit" as const,
+          targetId: entry.id,
+          replacement: null,
+        })),
+      ],
+    };
+  });
 
   pi.registerCommand("retry", {
     description: "Retry the last request.",

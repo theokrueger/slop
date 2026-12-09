@@ -28,7 +28,7 @@
     "mermaid": "final"
   },
   "compaction": {
-    "enabled": false
+    "enabled": true
   },
   "notices": {
     "cacheMisses": true,
