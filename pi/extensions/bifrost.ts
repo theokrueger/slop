@@ -24,7 +24,29 @@ interface RemoteModel {
   context_length?: number;
   max_output_tokens?: number;
   architecture?: { output_modalities?: string[] };
+  /** Capability flags Bifrost does not send today; honored if a gateway starts sending them. */
+  reasoning?: boolean;
+  supports_reasoning?: boolean;
+  capabilities?: { reasoning?: boolean };
 }
+
+/**
+ * Families that reason. Bifrost's `GET /models` reports no capability flags, so the id is the
+ * only signal; keep the patterns narrow so models that reject `reasoning_effort` stay off.
+ */
+const REASONING_ID_PATTERNS: readonly RegExp[] = [
+  /gpt-[5-9](?:[-.]|$)/u,
+  /(?:^|[/-])o[1-9](?:$|[-.])/u,
+  /claude/u,
+  /kimi-k/iu,
+  /deepseek-(?:r\d|v[4-9])/iu,
+  /glm-5/iu,
+  /qwen3/iu,
+  /mimo/iu,
+  /grok-4/iu,
+  /gemini-(?:2\.5|3)/iu,
+  /minimax-m/iu,
+];
 
 /** Accept bare host:port and append Bifrost's OpenAI mount unless a `/v1` URL is given. */
 function normalizeBaseUrl(value: string): string {
@@ -57,6 +79,13 @@ function positive(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+/** Prefer a capability flag if the gateway ever sends one, otherwise fall back to the id. */
+function isReasoningModel(value: RemoteModel, id: string): boolean {
+  const hinted = value.reasoning ?? value.supports_reasoning ?? value.capabilities?.reasoning;
+  if (typeof hinted === "boolean") return hinted;
+  return REASONING_ID_PATTERNS.some((pattern) => pattern.test(id));
+}
+
 function toModel(value: RemoteModel, baseUrl: string): Model<"openai-completions"> | undefined {
   const id = value.id?.trim();
   if (!id || !isChatModel(value)) return undefined;
@@ -68,7 +97,7 @@ function toModel(value: RemoteModel, baseUrl: string): Model<"openai-completions
     provider: PROVIDER,
     api: "openai-completions",
     baseUrl,
-    reasoning: false,
+    reasoning: isReasoningModel(value, id),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
