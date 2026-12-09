@@ -4,9 +4,8 @@
  * The mirror lives beside the session and is rebuilt from the newest `ctx`
  * state on the branch, so pruning survives resume and branch switches. Accepted
  * edits are appended as custom state entries, not compaction summaries. The meter
- * is measured on the mirror and rides on the user message that opens a turn and on
- * real tool results, so it stays out of the session tree while the model still sees
- * the budget line.
+ * is measured on the mirror and rides on real tool results, so it stays out of the
+ * session tree while the model still sees the budget line.
  */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -18,7 +17,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { TextContent, Usage } from "@earendil-works/pi-ai";
+import type { Usage } from "@earendil-works/pi-ai";
 
 const SUFFIX = ".ctx.json";
 const REJECT_TYPE = "ctx-reject";
@@ -352,26 +351,7 @@ function turns(ctx: ExtensionContext): number {
 /** Turn and how much of the context window is used. */
 function meter(ctx: ExtensionContext, turn: number): string {
   const percent = ctx.getContextUsage()?.percent;
-  return `[turn ${turn} | ctx: ${percent == null ? "?" : `${Math.round(percent)}%`}]`;
-}
-
-/** The meter line, appended to a tool result where the model is already reading. */
-const meterBlock = (text: string): TextContent => ({ type: "text", text });
-
-/** The meter before the user message that opens a turn; the request only, not the mirror. */
-function withMeter(messages: AgentMessage[], text: string): AgentMessage[] {
-  const last = messages[messages.length - 1];
-  if (!last || last.role !== "user") return messages;
-  const body =
-    typeof last.content === "string"
-      ? last.content
-        ? [{ type: "text" as const, text: last.content }]
-        : []
-      : last.content;
-  return [
-    ...messages.slice(0, -1),
-    { ...last, content: [{ type: "text", text }, ...body] } as AgentMessage,
-  ];
+  return `[turn ${turn} | ctx: ${percent == null ? "?" : `${Math.round(percent)}% usage`}]`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -490,19 +470,9 @@ export default function (pi: ExtensionAPI) {
         marked = used;
         due = false;
       }
-      // The mark moves when the line is delivered, so a crossing that finds no tool
-      // result to ride on is measured again here instead of arriving turns later.
+      // Only a delivered line moves the mark, so a crossing with no tool result to
+      // ride on stays due until one arrives.
       if (used - marked >= tickStep(window)) due = true;
-    }
-
-    // A new user message has no tool result to carry the meter, so send it with the
-    // request that opens the turn. A delivered line moves the mark, so the next one
-    // waits a full step instead of arriving with the turn's first tool result.
-    const opened = session[session.length - 1]?.role === "user";
-    const outgoing = opened ? withMeter(messages, meter(ctx, turns(ctx))) : messages;
-    if (outgoing !== messages) {
-      marked = null;
-      due = false;
     }
 
     const json = JSON.stringify(messages, null, 2);
@@ -521,7 +491,7 @@ export default function (pi: ExtensionAPI) {
       } catch {
         // Keep the previous `sent`; the next context pass will try again.
       }
-      return { messages: [...outgoing, rejected(problem, reverted)] };
+      return { messages: [...messages, rejected(problem, reverted)] };
     }
 
     if (json !== disk) {
@@ -530,7 +500,7 @@ export default function (pi: ExtensionAPI) {
     }
     sent = json;
     sentAt = session.length;
-    return outgoing === messages ? (edited ? { messages } : undefined) : { messages: outgoing };
+    return edited ? { messages } : undefined;
   });
 
   // The meter rides on a real tool result: no message of its own, no extra session
@@ -547,7 +517,7 @@ export default function (pi: ExtensionAPI) {
     marked = null;
     // Keep structured content: returning `content` alone would drop it.
     return {
-      content: [...event.content, meterBlock(meter(ctx, turns(ctx)))],
+      content: [...event.content, { type: "text", text: meter(ctx, turns(ctx)) }],
       structuredContent: event.structuredContent,
     };
   });
