@@ -8,10 +8,12 @@
  *
  * Always non-interactive: ask_user is blocked while a loop runs.
  *
- * After the agent stops, a judge reads the current attempt and returns
- * met / not_yet / impossible. "met" needs an exact quote from a successful tool
+ * After the agent stops, an evaluator sees only the goal, the agent's latest
+ * message, and the pass/fail tool calls of that attempt. It answers by calling
+ * `loop_pass` or `loop_fail`, each with a reason. A pass needs a successful tool
  * result, so the agent's own claim is not enough. The loop stops at the cap,
- * after repeated text-only attempts, on abort/error, or when the judge fails.
+ * after repeated text-only attempts, on abort/error, or when the evaluator does
+ * not answer.
  */
 
 import type {
@@ -19,19 +21,27 @@ import type {
   ExtensionContext,
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  Message,
+  Tool,
+  ToolResultMessage,
+} from "@earendil-works/pi-ai";
 
 const STATUS_KEY = "20loop";
 const QUESTION_TOOL = "ask_user";
 const GOAL_TYPE = "loop-goal";
 const ACTIONS = ["on", "off", "goal"];
+const PASS_TOOL = "loop_pass";
+const FAIL_TOOL = "loop_fail";
 
-const MAX_ATTEMPTS = 10; // attempts before the loop gives up
+const MAX_LOOPS = 10; // evaluations before the loop gives up
 const GOAL_LIMIT = 4000; // a condition, not an essay
-const JUDGE_MESSAGES = 40; // recent messages carry the evidence
-const JUDGE_MAX_TOKENS = 500;
+const MESSAGE_CHARS = 4000; // the agent's latest message, trimmed
+const RESULT_COUNT = 12; // recent tool calls carry the evidence
+const RESULT_CHARS = 1200; // per tool result
+const JUDGE_MAX_TOKENS = 10_000; // doubled on the retry
 const IDLE_LIMIT = 2; // text-only attempts after a failed evaluation
-const EVIDENCE_MIN = 16; // characters of quoted tool output
 
 const USAGE = `  /loop on              evaluate against the last user prompt
   /loop goal <target>   evaluate against this target
@@ -41,19 +51,27 @@ const USAGE = `  /loop on              evaluate against the last user prompt
 interface Judgment {
   verdict: "met" | "not_yet" | "impossible";
   reason: string;
-  evidence?: string;
+}
+
+/** One pass/fail tool call from the latest attempt. */
+interface AttemptCall {
+  ok: boolean;
+  name: string;
+  text: string;
+}
+
+/** Everything the evaluator may see: goal, latest claim, pass/fail calls. */
+interface JudgeInput {
+  goal: string;
+  message: string;
+  calls: AttemptCall[];
 }
 
 const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1)}…` : text;
 
-const tail = (text: string, max: number) =>
-  text.length > max ? `…${text.slice(-max)}` : text;
-
 const oneLine = (text: string, max: number) =>
   clip(text.replace(/\s+/g, " ").trim(), max);
-
-const normalizeSpace = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const stripAnsi = (text: string) =>
   text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
@@ -82,39 +100,112 @@ const isToolResult = (message: Message): message is ToolResultMessage =>
 
 const toolText = (message: ToolResultMessage) => textParts(message.content);
 
-/** The current attempt, plus the only tool output that may count as proof. */
-function judgeInput(messages: readonly Message[]) {
-  const full = messages.filter((message) => message.role !== "system");
-  const after = full.slice(lastUserIndex(full) + 1);
-  let begin = Math.max(0, after.length - JUDGE_MESSAGES);
-  // A tool result needs the assistant tool call before it; don't cut between them.
-  while (begin < after.length && after[begin].role === "toolResult") begin += 1;
-  const transcript = after.slice(begin);
-  const lastFailure = transcript.findLastIndex(
-    (message) => message.role === "toolResult" && message.isError,
-  );
-  // A later failure invalidates an earlier pass, so only results after it count.
-  const corpus = transcript
-    .slice(lastFailure + 1)
-    .filter(isToolResult)
-    .filter((message) => !message.isError)
-    .flatMap((message) => {
-      const text = toolText(message);
-      return text.trim() ? [text, stripAnsi(text)] : [];
-    });
-  return { transcript, corpus };
+/** The agent's latest claim. Tool calls are represented by their results. */
+function latestMessage(messages: readonly Message[]): string {
+  const message = messages.findLast((item) => item.role === "assistant");
+  if (message?.role !== "assistant") return "";
+  return clip(textParts(message.content).trim(), MESSAGE_CHARS);
 }
 
-const JUDGE_PROMPT = `Decide whether the agent has achieved the goal, using only the transcript. You cannot run commands or read files.
-Answer with JSON only:
-{"verdict":"met"|"not_yet"|"impossible","reason":"one sentence","evidence":"exact quote from a tool result"}
+/** The pass/fail tool calls of the current attempt, oldest first. */
+function attemptCalls(messages: readonly Message[]): AttemptCall[] {
+  return messages
+    .slice(lastUserIndex(messages) + 1)
+    .filter(isToolResult)
+    .slice(-RESULT_COUNT)
+    .map((message) => ({
+      ok: !message.isError,
+      name: message.toolName,
+      text: clip(stripAnsi(toolText(message)).trim(), RESULT_CHARS) || "(no output)",
+    }));
+}
 
-Rules:
-- "met" needs an exact quote from a successful tool result that shows the goal achieved.
-- The agent's statements, plans, and summaries are not evidence.
-- If the quote is missing, generic, or does not show success, answer "not_yet".
-- "impossible" only when the goal cannot hold as written: contradictory requirements or missing access. Difficulty is not impossibility.
-- reason says what evidence is missing or what state to reach.`;
+function judgeInput(goal: string, messages: readonly Message[]): JudgeInput {
+  return {
+    goal,
+    message: latestMessage(messages),
+    calls: attemptCalls(messages),
+  };
+}
+
+/** A pass needs a successful call after the last failure, not an earlier one. */
+function hasPass(input: JudgeInput): boolean {
+  const lastFailure = input.calls.findLastIndex((call) => !call.ok);
+  return input.calls.slice(lastFailure + 1).some((call) => call.ok);
+}
+
+function renderInput(input: JudgeInput): string {
+  const calls = input.calls.length
+    ? input.calls
+        .map(
+          (call, index) =>
+            `[${index + 1}] ${call.ok ? "PASS" : "FAIL"} ${call.name}\n${call.text}`,
+        )
+        .join("\n\n")
+    : "No tool calls in this attempt.";
+  return [
+    `GOAL:\n${input.goal}`,
+    `AGENT'S MOST RECENT MESSAGE:\n${input.message || "(no text)"}`,
+    `TOOL CALLS IN THIS ATTEMPT:\n${calls}`,
+  ].join("\n\n");
+}
+
+/** Both answer tools require a reason, so every verdict explains itself. */
+const ANSWER_TOOLS: Tool[] = [
+  {
+    name: PASS_TOOL,
+    description:
+      "Answer that the goal is met. Call this only when a PASS tool call in the input shows the goal achieved.",
+    parameters: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          description:
+            "One or two sentences: which PASS output shows the goal, and what it shows.",
+        },
+      },
+      required: ["reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: FAIL_TOOL,
+    description:
+      "Answer that the goal is not met yet, or cannot be met. Call this whenever the goal is not demonstrated.",
+    parameters: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          description:
+            "One sentence: what is missing and which output would prove the goal.",
+        },
+        impossible: {
+          type: "boolean",
+          description:
+            "True only when the goal cannot hold as written: contradictory requirements or missing access. Difficulty, risk, or more work is not impossibility.",
+        },
+      },
+      required: ["reason"],
+      additionalProperties: false,
+    },
+  },
+];
+
+const JUDGE_PROMPT = `You evaluate a goal for an autonomous agent loop. The input contains the goal, the agent's most recent message, and the tool calls of the latest attempt, marked PASS (the call succeeded) or FAIL (the call errored). That is all you know: you cannot run commands, read files, or ask questions.
+
+Answer by calling exactly one answer tool. Never answer in prose.
+- ${PASS_TOOL}: the goal is met. Pass only when a PASS tool call shows the goal achieved. The agent's message is a claim, not proof.
+- ${FAIL_TOOL}: the goal is not met yet, or cannot be met. Set impossible only when the goal cannot hold as written: contradictory requirements or missing access. Difficulty is not impossibility.
+
+Judging rules:
+- Judge the goal as written, not the effort. Ignore extra polish, untested edge cases, and work nobody asked for.
+- One PASS output that shows the requested result is enough. Do not demand more proof than the goal needs.
+- A FAIL call is a problem only when it concerns the goal; unrelated failures do not block a pass.
+- A later FAIL can invalidate an earlier PASS. Use the latest state.
+- If the agent claims success but no PASS call shows it, fail and say what output is missing.
+- Keep the reason short, concrete, and about the goal.`;
 
 function normalizeVerdict(value: unknown): Judgment["verdict"] | undefined {
   if (typeof value !== "string") return undefined;
@@ -130,12 +221,38 @@ function normalizeVerdict(value: unknown): Judgment["verdict"] | undefined {
     /\b(not|never|no|none|unmet|failed|failing|failure|partial|partly|partially|mostly|almost)\b/.test(lower)
   )
     return "not_yet";
-  if (flat.includes("_met_") || flat.includes("_done_") || flat.includes("_pass_"))
+  if (
+    flat.includes("_met_") ||
+    flat.includes("_done_") ||
+    flat.includes("_pass_") ||
+    flat.includes("_passed_") ||
+    flat.includes("_complete_") ||
+    flat.includes("_completed_")
+  )
     return "met";
   return undefined;
 }
 
-/** JSON first; a first-line verdict is accepted, but "met" still needs evidence. */
+/** An explicit first-line verdict, e.g. "met: 5 tests pass". */
+function parseLine(text: string): Judgment | undefined {
+  const [head = "", ...rest] = text.trim().split(/\n+/);
+  const match =
+    /^(not\s+yet|not\s+met|impossible|blocked|incomplete|met|pass(?:ed)?|done|complete(?:d)?|fail(?:ed)?)\b(?:\s*[:—-]\s*|\s+)?(.*)$/i.exec(
+      head.trim(),
+    );
+  if (!match) return undefined;
+  const token = match[1] ?? "";
+  const verdict = /^(impossible|blocked)$/i.test(token)
+    ? "impossible"
+    : /^(not\s+yet|not\s+met|incomplete|fail(?:ed)?)$/i.test(token)
+      ? "not_yet"
+      : "met";
+  if (!verdict) return undefined;
+  const suffix = [match[2] ?? "", ...rest].join(" ").trim();
+  return { verdict, reason: oneLine(suffix || head, 240) };
+}
+
+/** A text answer is only a fallback; the tools are the intended channel. */
 function parseJudge(text: string): Judgment | undefined {
   const trimmed = text.trim();
   const start = trimmed.indexOf("{");
@@ -145,38 +262,51 @@ function parseJudge(text: string): Judgment | undefined {
       const parsed = JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
       const verdict = normalizeVerdict(parsed.verdict);
       if (verdict) {
-        const reason = oneLine(typeof parsed.reason === "string" ? parsed.reason : "", 240);
         return {
           verdict,
-          reason: reason || "No reason given.",
-          evidence: typeof parsed.evidence === "string" ? parsed.evidence : undefined,
+          reason:
+            oneLine(typeof parsed.reason === "string" ? parsed.reason : "", 240) ||
+            "No reason given.",
         };
       }
     } catch {
       // Fall through to the line form.
     }
   }
-
-  const [head = "", ...rest] = trimmed.split(/\n+/);
-  const verdict = normalizeVerdict(head);
-  if (!verdict) return undefined;
-  return {
-    verdict,
-    reason: oneLine(rest.join(" ") || head, 240),
-  };
+  return parseLine(trimmed);
 }
 
-function evidenceIn(evidence: string | undefined, corpus: readonly string[]): boolean {
-  const raw = (evidence ?? "").trim();
-  if (!raw) return false;
-  // Models often wrap a quote in a code fence; accept the inner text too.
-  const inner = raw.replace(/^```[a-z0-9_-]*\s*/i, "").replace(/\s*```$/, "");
-  const quotes = [...new Set([raw, inner])]
-    .map(normalizeSpace)
-    .filter((quote) => quote.length >= EVIDENCE_MIN);
-  return quotes.some((quote) =>
-    corpus.some((text) => normalizeSpace(text).includes(quote)),
-  );
+/** Read the answer tool call, falling back to text for models that ignore tools. */
+function parseAnswer(
+  reply: AssistantMessage,
+  input: JudgeInput,
+): Judgment | undefined {
+  for (const part of reply.content) {
+    if (part.type !== "toolCall") continue;
+    if (part.name !== PASS_TOOL && part.name !== FAIL_TOOL) continue;
+    const reason = oneLine(
+      typeof part.arguments.reason === "string" ? part.arguments.reason : "",
+      300,
+    );
+    if (!reason) continue;
+    if (part.name === PASS_TOOL)
+      return hasPass(input)
+        ? { verdict: "met", reason }
+        : {
+            verdict: "not_yet",
+            reason: `The evaluator passed, but no PASS tool output shows the goal: ${reason}`,
+          };
+    return {
+      verdict: part.arguments.impossible === true ? "impossible" : "not_yet",
+      reason,
+    };
+  }
+
+  const text = textParts(reply.content);
+  const fallback = parseJudge(text);
+  if (fallback?.verdict === "met" && !hasPass(input))
+    return { verdict: "not_yet", reason: "No PASS tool output supports the met verdict." };
+  return fallback;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -189,6 +319,18 @@ export default function (pi: ExtensionAPI) {
   let evalAbort: AbortController | undefined; // stops an in-flight judge on off/restart
   let generation = 0; // invalidates an evaluation racing with stop/start
   let settledGeneration = -1; // the loop that owned the last settle boundary
+
+  const loopCount = () =>
+    `${iterations} loop${iterations === 1 ? "" : "s"}`;
+
+  /** Local completion time, e.g. "2026-12-09 00:31". */
+  const localTime = () =>
+    new Date().toLocaleString("sv-SE", {
+      dateStyle: "short",
+      timeStyle: "short",
+    });
+
+  const finished = () => `${loopCount()} at ${localTime()}`;
 
   const progress = () => {
     if (!current) return "";
@@ -225,7 +367,7 @@ export default function (pi: ExtensionAPI) {
     phase = "run";
     lastJudgment = undefined;
     renderStatus(ctx);
-    ctx.ui.notify(`Loop started (max ${MAX_ATTEMPTS}, non-interactive).`, "info");
+    ctx.ui.notify(`Loop started (max ${MAX_LOOPS} loops, non-interactive).`, "info");
     if (!ctx.isIdle()) {
       ctx.ui.notify("The current turn is still running; steering the goal into it.", "info");
       pi.sendUserMessage(
@@ -262,50 +404,54 @@ export default function (pi: ExtensionAPI) {
       "Do not ask the user; decide, note the assumption, and keep working.",
     ].join("\n");
 
-  /** One judge call: the goal, the current attempt, a verdict. */
+  /**
+   * One judge call: the goal, the latest claim, the pass/fail calls, one answer
+   * tool call. A silent model gets one retry with a larger budget.
+   */
   const judge = async (
     ctx: ExtensionContext,
-    transcript: readonly Message[],
-    corpus: readonly string[],
+    input: JudgeInput,
   ): Promise<Judgment | undefined> => {
     if (!ctx.model || !current) return undefined;
     const controller = evalAbort ?? new AbortController();
     evalAbort = controller;
     const unbind = bindAbort(ctx, controller);
     try {
-      const reply = await ctx.modelRegistry.complete(
-        ctx.model,
-        {
-          systemPrompt: JUDGE_PROMPT,
-          messages: [
-            ...transcript,
-            {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (controller.signal.aborted) return undefined;
+        const prompt =
+          attempt === 0
+            ? renderInput(input)
+            : `${renderInput(input)}\n\nYour previous reply did not answer. Call ${PASS_TOOL} or ${FAIL_TOOL} now, with a reason.`;
+        const reply = await ctx.modelRegistry.complete(
+          ctx.model,
+          {
+            systemPrompt: JUDGE_PROMPT,
+            messages: [{
               role: "user",
-              content: `GOAL: ${current}\n\nReturn the JSON verdict.`,
+              content: prompt,
               timestamp: Date.now(),
-            },
-          ],
-        },
-        { maxTokens: JUDGE_MAX_TOKENS, temperature: 0, signal: controller.signal },
-      );
-      if (
-        reply.stopReason === "error" ||
-        reply.stopReason === "aborted" ||
-        reply.stopReason === "deferred"
-      )
-        return undefined;
-      const text = reply.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("\n");
-      const parsed = parseJudge(text);
-      if (!parsed) return undefined;
-      if (parsed.verdict === "met" && !evidenceIn(parsed.evidence, corpus))
-        return {
-          verdict: "not_yet",
-          reason: "No matching tool output was found.",
-        };
-      return parsed;
+            }],
+            tools: ANSWER_TOOLS,
+          },
+          {
+            maxTokens: JUDGE_MAX_TOKENS * (attempt + 1),
+            temperature: 0,
+            // Providers such as opencode-go reject requests without a session id.
+            sessionId: ctx.sessionManager.getSessionId(),
+            signal: controller.signal,
+          },
+        );
+        if (
+          reply.stopReason === "error" ||
+          reply.stopReason === "aborted" ||
+          reply.stopReason === "deferred"
+        )
+          return undefined;
+        const judgment = parseAnswer(reply, input);
+        if (judgment) return judgment;
+      }
+      return undefined;
     } catch {
       return undefined;
     } finally {
@@ -345,7 +491,8 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (text === "off") {
-        if (active) return stop(ctx, `Loop stopped manually after ${iterations} attempt(s).`);
+        if (active)
+          return stop(ctx, `Loop stopped after ${finished()} (manual).`);
         return ctx.ui.notify("Loop is not running.", "info");
       }
 
@@ -397,25 +544,26 @@ export default function (pi: ExtensionAPI) {
     settledGeneration = runId;
 
     // Aborted runs normally skip this boundary; treat a late abort as a stop.
-    if (event.outcome === "aborted") return stop(ctx, "Loop stopped: the run was aborted.");
+    if (event.outcome === "aborted")
+      return stop(ctx, `Loop stopped after ${finished()}: the run was aborted.`);
     if (event.outcome === "error")
-      return stop(ctx, "Loop stopped: the run ended with an error.");
+      return stop(ctx, `Loop stopped after ${finished()}: the run ended with an error.`);
 
     const goal = current;
     phase = "eval";
     renderStatus(ctx);
 
-    const { transcript, corpus } = judgeInput(event.context.llmMessages);
-    const judgment = await judge(ctx, transcript, corpus);
+    const input = judgeInput(goal, event.context.llmMessages);
+    const judgment = await judge(ctx, input);
     if (runId !== generation) return;
 
-    // There is no claim to fall back on, so a failed judge ends the loop.
+    // There is no claim to fall back on, so a silent judge ends the loop.
     if (!judgment)
       return stop(
         ctx,
         ctx.signal?.aborted
-          ? "Loop stopped: the run was aborted."
-          : "Loop stopped: the evaluator did not answer.",
+          ? `Loop stopped after ${finished()}: the run was aborted.`
+          : `Loop stopped after ${finished()}: the evaluator did not answer.`,
       );
 
     lastJudgment = judgment;
@@ -423,28 +571,25 @@ export default function (pi: ExtensionAPI) {
 
     const conclude = (text: string, notice: string) => {
       stop(ctx, notice);
-      const content = judgment.evidence
-        ? `${text}\n\n${tail(judgment.evidence, 1200)}`
-        : text;
-      return { entries: [...event.entries, entry(content)] };
+      return { entries: [...event.entries, entry(text)] };
     };
 
     if (judgment.verdict === "met")
       return conclude(
-        `**Goal met.** ${judgment.reason}`,
-        `Goal met after ${iterations} attempt(s).`,
+        `**Goal met after ${finished()}.** ${judgment.reason}`,
+        `Goal met after ${finished()}.`,
       );
 
     if (judgment.verdict === "impossible")
       return conclude(
-        `**Goal cannot be met.** ${judgment.reason}`,
-        `Goal cannot be met: ${oneLine(judgment.reason, 160)}`,
+        `**Goal cannot be met after ${finished()}.** ${judgment.reason}`,
+        `Goal cannot be met after ${finished()}: ${oneLine(judgment.reason, 160)}`,
       );
 
-    if (iterations >= MAX_ATTEMPTS)
+    if (iterations >= MAX_LOOPS)
       return conclude(
-        `**Loop stopped at the ${MAX_ATTEMPTS}-attempt cap.** Last: ${judgment.reason}`,
-        `Loop stopped at the ${MAX_ATTEMPTS}-attempt cap.`,
+        `**Loop stopped at the ${MAX_LOOPS}-loop cap after ${finished()}.** Last: ${judgment.reason}`,
+        `Loop stopped at the ${MAX_LOOPS}-loop cap after ${finished()}.`,
       );
 
     phase = "run";
@@ -452,9 +597,9 @@ export default function (pi: ExtensionAPI) {
 
     // A turn that only talked is a turn the loop cannot build on. Check the whole
     // iteration: a productive turn may end with a prose summary after its tools.
-    const start = lastUserIndex(event.context.llmMessages);
+    const begin = lastUserIndex(event.context.llmMessages);
     const acted = event.context.llmMessages
-      .slice(start + 1)
+      .slice(begin + 1)
       .some(
         (message) =>
           message.role === "assistant" &&
@@ -463,8 +608,8 @@ export default function (pi: ExtensionAPI) {
     idleTurns = acted ? 0 : idleTurns + 1;
     if (idleTurns >= IDLE_LIMIT)
       return conclude(
-        `**Loop stopped.** ${IDLE_LIMIT} consecutive attempts without a tool call. Last: ${judgment.reason}`,
-        `Loop stopped: ${IDLE_LIMIT} attempts with no tool call.`,
+        `**Loop stopped after ${finished()}.** ${IDLE_LIMIT} attempts in a row without a tool call. Last: ${judgment.reason}`,
+        `Loop stopped after ${finished()}: ${IDLE_LIMIT} attempts with no tool call.`,
       );
 
     return {
@@ -477,9 +622,10 @@ export default function (pi: ExtensionAPI) {
   // If this fires for the loop that owned the boundary, the continuation did not happen.
   pi.on("agent_settled", (event, ctx) => {
     if (!active) return;
-    if (event.aborted) return stop(ctx, "Loop stopped: the run was aborted.");
+    if (event.aborted)
+      return stop(ctx, `Loop stopped after ${finished()}: the run was aborted.`);
     if (generation !== settledGeneration) return; // a newer loop owns the next run
-    stop(ctx, "Loop stopped: the run settled without continuing.");
+    stop(ctx, `Loop stopped after ${finished()}: the run settled without continuing.`);
   });
 
   // Don't leak loop state across /new, /resume, /fork or /reload.
