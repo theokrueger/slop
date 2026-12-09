@@ -24,8 +24,8 @@ const REJECT_TYPE = "ctx-reject";
 const STATE_TYPE = "ctx";
 const STATE_VERSION = 1;
 const SECTION = "ctx";
-const TICK_FRACTION = 0.2; // context growth between ticks, as a share of the window
-const TICK_FLOOR = 15_000; // ...but never fewer tokens than this
+const TICK_FRACTION = 0.1; // context growth between ticks, as a share of the window
+const TICK_FLOOR = 10_000; // ...but never fewer tokens than this
 
 /** Opening of the prompt text. A mirror copy of this would reach the model twice. */
 const GUIDE_OPENER = "Your editable context is the JSON message array at";
@@ -336,7 +336,7 @@ const rejected = (problem: string, reverted: boolean): AgentMessage =>
     timestamp: Date.now(),
   }) as AgentMessage;
 
-/** Tokens of growth between meters: a fifth of the window, but never fewer than the floor. */
+/** Tokens of growth between meters: a tenth of the window, but never fewer than the floor. */
 const tickStep = (window: number) =>
   Math.max(Math.round(window * TICK_FRACTION), TICK_FLOOR);
 
