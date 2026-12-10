@@ -7,7 +7,12 @@
  * different gateway. BIFROST_URL / BIFROST_API_KEY also work without a login.
  */
 
-import { createProvider, type Model, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
+import {
+  createProvider,
+  type Model,
+  openAICompletionsApi,
+  type ThinkingLevelMap,
+} from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const PROVIDER = "bifrost";
@@ -47,6 +52,22 @@ const REASONING_ID_PATTERNS: readonly RegExp[] = [
   /gemini-(?:2\.5|3)/iu,
   /minimax-m/iu,
 ];
+
+/**
+ * Level maps verified against a live gateway. `off` is left unmapped where disabling is not
+ * portable: OpenRouter answers "Reasoning is mandatory for this endpoint" for some models, and no
+ * `off` value sends nothing, which every route accepts. `openai` stays unmapped because its
+ * accepted efforts could not be verified here.
+ */
+const THINKING_LEVEL_MAPS: readonly { route: RegExp; map: ThinkingLevelMap }[] = [
+  { route: /^deepinfra-openai\//u, map: { off: "none", xhigh: "xhigh", max: "max" } },
+  { route: /^anthropic\//u, map: { off: "none", xhigh: "xhigh", max: "max" } },
+  { route: /^openrouter\//u, map: { xhigh: "xhigh", max: "max" } },
+];
+
+function thinkingLevelMapFor(id: string): ThinkingLevelMap | undefined {
+  return THINKING_LEVEL_MAPS.find(({ route }) => route.test(id))?.map;
+}
 
 /** Accept bare host:port and append Bifrost's OpenAI mount unless a `/v1` URL is given. */
 function normalizeBaseUrl(value: string): string {
@@ -91,13 +112,16 @@ function toModel(value: RemoteModel, baseUrl: string): Model<"openai-completions
   if (!id || !isChatModel(value)) return undefined;
   const contextWindow =
     positive(value.context_window) ?? positive(value.context_length) ?? DEFAULT_CONTEXT_WINDOW;
+  const reasoning = isReasoningModel(value, id);
+  const thinkingLevelMap = reasoning ? thinkingLevelMapFor(id) : undefined;
   return {
     id,
     name: value.normalized_name ?? value.name ?? id,
     provider: PROVIDER,
     api: "openai-completions",
     baseUrl,
-    reasoning: isReasoningModel(value, id),
+    reasoning,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
