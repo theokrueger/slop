@@ -320,6 +320,25 @@ impl Server {
                     self.dirty = true;
                 }
             }
+            SessionEvent::Clipboard { pane, text } => {
+                // A program in a pane copied text. Every client looking at that
+                // project gets the OSC 52 write, so the copy lands on the
+                // terminal the user is actually sitting in - including an SSH
+                // session, where no local clipboard program exists.
+                let clients: Vec<ClientId> = self
+                    .clients
+                    .iter()
+                    .filter(|(_, client)| self.session.pane_visible_in(pane, &client.ui.view))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in clients {
+                    if let Some(client) = self.clients.get(&id) {
+                        let _ = client
+                            .tx
+                            .send(ServerMessage::Clipboard { text: text.clone() });
+                    }
+                }
+            }
         }
     }
 

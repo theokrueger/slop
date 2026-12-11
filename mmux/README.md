@@ -133,6 +133,11 @@ for them. A selection never leaves its pane - borders, the status bar, and
 neighbouring panes are not part of it - and Shift+drag still reaches the
 terminal's or gpm's own selection if you want one that spans the screen.
 
+A program in a pane that copies with OSC 52 (neovim, for example) is passed
+through to the terminal of every client looking at that project. That is what
+makes copying from a remote program work over SSH: the clipboard belongs to the
+terminal you attached from, not to the machine running the daemon.
+
 In a normal terminal pane, every key that is not a mmux binding, including
 arrows and function keys, is forwarded to the focused pane. A selector pane is
 different: while it has focus it consumes the keys itself, where `Up`/`Down`

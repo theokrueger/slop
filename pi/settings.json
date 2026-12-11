@@ -37,5 +37,6 @@
     "reasoningDrops": true
   },
   "defaultProvider": "opencode-go",
-  "defaultModel": "deepseek-v4.1-flash"
+  "defaultModel": "deepseek-v4.1-flash",
+  "radiusIntroShown": true
 }

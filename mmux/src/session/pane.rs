@@ -16,6 +16,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use tokio::sync::mpsc;
 use vt100::{Callbacks, Parser, Screen};
 
+use crate::clipboard;
 use crate::config::PaneConfig;
 use crate::session::{PaneId, SessionEvent};
 use crate::theme::{self, Appearance, Palette};
@@ -133,6 +134,7 @@ impl PaneState {
 #[derive(Debug)]
 struct PaneCallbacks {
     responses: String,
+    clipboard: Option<String>,
     palette: Palette,
 }
 
@@ -146,6 +148,7 @@ impl PaneCallbacks {
     fn new(appearance: Appearance) -> Self {
         Self {
             responses: String::new(),
+            clipboard: None,
             palette: theme::palette(appearance),
         }
     }
@@ -157,6 +160,12 @@ impl PaneCallbacks {
 
     fn take_responses(&mut self) -> String {
         std::mem::take(&mut self.responses)
+    }
+
+    /// The last clipboard write from the program, decoded from its OSC 52
+    /// base64. An empty string is a request to clear the clipboard.
+    fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
     }
 
     fn cursor_report(&mut self, screen: &Screen, private: bool) {
@@ -171,6 +180,15 @@ impl PaneCallbacks {
 }
 
 impl Callbacks for PaneCallbacks {
+    fn copy_to_clipboard(&mut self, _screen: &mut Screen, _ty: &[u8], data: &[u8]) {
+        let Some(bytes) = std::str::from_utf8(data).ok().and_then(clipboard::decode) else {
+            return;
+        };
+        if let Ok(text) = String::from_utf8(bytes) {
+            self.clipboard = Some(text);
+        }
+    }
+
     fn unhandled_osc(&mut self, _screen: &mut Screen, params: &[&[u8]]) {
         let Some(kind) = params.first().copied() else {
             return;
@@ -686,14 +704,21 @@ impl Pane {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
-                        let responses = {
+                        let (responses, clipboard) = {
                             let mut state = pane.state.lock();
                             let scrollback_before = state.parser.screen().scrollback_len();
                             state.parser.process(&buffer[..count]);
                             state.settle_output(scrollback_before);
-                            state.parser.callbacks_mut().take_responses()
+                            let callbacks = state.parser.callbacks_mut();
+                            (callbacks.take_responses(), callbacks.take_clipboard())
                         };
                         let _ = pane.events.send(SessionEvent::PaneOutput { pane: pane.id });
+                        if let Some(text) = clipboard {
+                            let _ = pane.events.send(SessionEvent::Clipboard {
+                                pane: pane.id,
+                                text,
+                            });
+                        }
                         if !responses.is_empty()
                             && let Err(err) =
                                 pane.write_input_for_generation(generation, responses.as_bytes())
@@ -1220,6 +1245,23 @@ mod tests {
         assert_eq!(query(b"\x1b[>c"), "\x1b[>41;370;0c");
         assert_eq!(query(b"\x1b[18t"), "\x1b[8;24;80t");
         assert_eq!(query(b"\x1b[19t"), "\x1b[9;24;80t");
+    }
+
+    #[test]
+    fn forwards_osc_52_clipboard_writes() {
+        let rows = std::num::NonZeroU16::new(24).unwrap();
+        let cols = std::num::NonZeroU16::new(80).unwrap();
+        let mut parser = Parser::new_with_callbacks(rows, cols, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(
+            parser.callbacks_mut().take_clipboard().as_deref(),
+            Some("hello")
+        );
+        // A query is not a write, and an empty payload clears the clipboard.
+        parser.process(b"\x1b]52;c;?\x07");
+        assert_eq!(parser.callbacks_mut().take_clipboard(), None);
+        parser.process(b"\x1b]52;c;\x07");
+        assert_eq!(parser.callbacks_mut().take_clipboard().as_deref(), Some(""));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! The daemon owns the screen and streams terminal updates to clients.
 
 pub mod client;
+mod clipboard;
 pub mod config;
 pub mod daemon;
 mod fsutil;

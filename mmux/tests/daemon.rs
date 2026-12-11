@@ -210,6 +210,29 @@ impl TestClient {
         self.screen.text().contains(needle)
     }
 
+    async fn wait_for_clipboard(&mut self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let message = match tokio::time::timeout(
+                remaining,
+                read_message::<_, ServerMessage>(&mut self.reader),
+            )
+            .await
+            {
+                Ok(Ok(Some(message))) => message,
+                _ => return None,
+            };
+            match message {
+                ServerMessage::Clipboard { text } => return Some(text),
+                ServerMessage::Draw { data } => self.screen.apply(&data),
+                ServerMessage::Close { .. } | ServerMessage::Welcome { .. } => return None,
+                ServerMessage::Pong => {}
+            }
+        }
+        None
+    }
+
     async fn wait_for_text_count(&mut self, needle: &str, count: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -801,6 +824,35 @@ async fn selector_panes_stay_inside_their_own_pane() {
     assert!(
         client.screen.text().contains("[pane 1]"),
         "status bar missing the focused pane label: {}",
+        client.screen.text()
+    );
+    daemon.terminate();
+}
+
+#[tokio::test]
+async fn pane_osc52_writes_reach_the_attached_clipboard() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+    create_project(&mut client, &project_dir).await;
+    mark_started(&mut client).await;
+
+    // A program in the pane copies through OSC 52. The daemon has to hand the
+    // decoded text to the client, which turns it back into an OSC 52 write for
+    // the terminal at the other end of an SSH session.
+    client.chars("printf '\\033]52;c;SGVsbG8=\\007'").await;
+    client.key(KeyCodeMsg::Enter).await;
+    assert_eq!(
+        client
+            .wait_for_clipboard(Duration::from_secs(10))
+            .await
+            .as_deref(),
+        Some("Hello"),
+        "{}",
         client.screen.text()
     );
     daemon.terminate();

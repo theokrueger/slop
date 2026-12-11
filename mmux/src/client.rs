@@ -15,6 +15,7 @@ use crossterm::style::Print;
 use crossterm::{cursor, execute, terminal};
 use tokio::net::UnixStream;
 
+use crate::clipboard;
 use crate::protocol::{
     ClientMessage, KeyCodeMsg, KeyEventMsg, KeyModifiers as KeyMods, MouseButton, MouseEventMsg,
     MouseKind, PROTOCOL_VERSION, ServerMessage, read_message, write_message,
@@ -136,7 +137,7 @@ pub async fn run_stream(stream: UnixStream) -> anyhow::Result<()> {
                 match message {
                     Some(ServerMessage::Clipboard { text }) => {
                         let mut stdout = io::stdout().lock();
-                        write!(stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+                        stdout.write_all(clipboard::osc52(&text).as_bytes())?;
                         stdout.flush()?;
                     }
                     Some(ServerMessage::Draw { data }) => {
@@ -388,30 +389,6 @@ fn parse_gpm(bytes: &[u8; 28]) -> Option<MouseEventMsg> {
 /// Translate one terminal event into a protocol key, or `None` for keys a
 /// character terminal has no bytes for: media, modifier, lock, print and keypad
 /// keys have neither an encoding to forward nor a binding of their own.
-/// Base64 for OSC 52 clipboard payloads; the standard alphabet with padding.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = u32::from(chunk[0]);
-        let b = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let c = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let bits = (a << 16) | (b << 8) | c;
-        for shift in [18, 12] {
-            encoded.push(ALPHABET[(bits >> shift) as usize & 63] as char);
-        }
-        let tail = [(bits >> 6) as usize & 63, bits as usize & 63];
-        for (index, symbol) in tail.into_iter().enumerate() {
-            encoded.push(if index < chunk.len() - 1 {
-                ALPHABET[symbol] as char
-            } else {
-                '='
-            });
-        }
-    }
-    encoded
-}
-
 fn convert_key(key: KeyEvent) -> Option<KeyEventMsg> {
     let code = match key.code {
         KeyCode::Char(c) => KeyCodeMsg::Char(c),
@@ -506,15 +483,6 @@ mod tests {
         bytes[12..16].copy_from_slice(&1u32.to_ne_bytes());
         bytes[26..28].copy_from_slice(&1i16.to_ne_bytes());
         assert_eq!(parse_gpm(&bytes).unwrap().kind, MouseKind::ScrollUp);
-    }
-
-    #[test]
-    fn base64_pads_and_encodes_for_osc_52() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"a"), "YQ==");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
-        assert_eq!(base64(b"hello\nworld"), "aGVsbG8Kd29ybGQ=");
     }
 
     #[test]

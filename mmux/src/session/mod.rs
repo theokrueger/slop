@@ -74,8 +74,17 @@ impl View {
 /// Events produced by background pane threads.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    PaneOutput { pane: PaneId },
-    PaneStatus { pane: PaneId },
+    PaneOutput {
+        pane: PaneId,
+    },
+    PaneStatus {
+        pane: PaneId,
+    },
+    /// A program in a pane asked the terminal to set its clipboard.
+    Clipboard {
+        pane: PaneId,
+        text: String,
+    },
 }
 
 #[derive(Debug, Error)]
