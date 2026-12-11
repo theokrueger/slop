@@ -755,8 +755,14 @@ impl Session {
             return false;
         };
         let project_id = project.id;
+        let monocle = project.monocle;
         if let Some(project) = self.project_mut(project_id) {
             project.focus = Some(next);
+        }
+        // In monocle mode the newly focused pane becomes visible at the full
+        // content size, so its PTY needs the matching resize hint.
+        if monocle {
+            self.resize_project_to(project_id, area);
         }
         *view = View::of(project_id, Some(next));
         true
@@ -1250,11 +1256,22 @@ mod tests {
         session
             .create_project(dir.path().to_path_buf(), None, PaneIntegration::Bash)
             .unwrap();
+        let id = session.active_project().unwrap().id;
         let first = session.active_project().unwrap().focus.unwrap();
         let right = session
             .split_focused(Direction::Right, PaneIntegration::Bash)
             .unwrap();
         let area = Rect::new(0, 0, 80, 24);
+        let content = session.project_content_area(id).unwrap();
+        assert!(session.resize_project(id));
+        let tiled = session
+            .project(id)
+            .unwrap()
+            .panes
+            .get(&first)
+            .unwrap()
+            .size();
+        assert_ne!(tiled, (content.height, content.width));
         assert_eq!(
             session
                 .active_project()
@@ -1265,17 +1282,51 @@ mod tests {
         );
 
         assert!(session.toggle_monocle());
+        assert!(session.resize_project(id));
         let visible = session.active_project().unwrap().visible_geometry(area);
         assert_eq!(visible, vec![(right, area)]);
+        assert_eq!(
+            session
+                .project(id)
+                .unwrap()
+                .panes
+                .get(&right)
+                .unwrap()
+                .size(),
+            (content.height, content.width)
+        );
 
-        assert!(session.focus_direction(Direction::Left, area));
+        assert!(session.focus_direction(Direction::Left, content));
         assert_eq!(session.active_project().unwrap().focus, Some(first));
         assert_eq!(
             session.active_project().unwrap().visible_geometry(area),
             vec![(first, area)]
         );
+        // Switching the monocle pane resizes the newly visible pane so its
+        // program gets the resize hint.
+        assert_eq!(
+            session
+                .project(id)
+                .unwrap()
+                .panes
+                .get(&first)
+                .unwrap()
+                .size(),
+            (content.height, content.width)
+        );
 
         assert!(session.toggle_monocle());
+        assert!(session.resize_project(id));
+        assert_eq!(
+            session
+                .project(id)
+                .unwrap()
+                .panes
+                .get(&first)
+                .unwrap()
+                .size(),
+            tiled
+        );
         assert_eq!(
             session
                 .active_project()
