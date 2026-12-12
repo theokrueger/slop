@@ -2,17 +2,19 @@
 name = "qw"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
-description = "A minimal terminal interface for a coding harness"
+rust-version = "1.95"
+description = "ultraminimal coding harness"
 
 [dependencies]
 anyhow = "1.0"
+merman = { version = "0.12", features = ["ascii", "all-diagrams"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
 directories = "6.0"
 shell-words = "1.1"
 tempfile = "3.20"
+pulldown-cmark = "0.13"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"

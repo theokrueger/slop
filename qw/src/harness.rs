@@ -249,9 +249,42 @@ version = "0.1.0"
 ```"#
                 .into(),
         ),
+        ChatItem::Assistant(
+            r#"### Markdown presentation
+Regular paragraphs support **bold**, *italic*, `inline code`, and [underlined links](https://example.com).
+- Lists use accent-colored bullets.
+- Ordered lists retain their numbering.
+> Blockquotes use a vertical border and italic text.
+---
+"#
+                .into(),
+        ),
+        ChatItem::Assistant(
+            r#"Tables are laid out using their column alignment rules:
+| Component | State | Tests |
+|:----------|:-----:|------:|
+| Editor | ready | 18 |
+| Markdown | ready | 12 |
+| Mermaid | enabled | 2 |
+```mermaid
+graph TD
+    A[User prompt] --> B[Markdown parser]
+    B --> C[Syntax highlighter]
+    C --> D[Terminal]
+```
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant Q as qw
+    U->>Q: prompt
+    Q-->>U: rendered response
+```"#
+                .into(),
+        ),
         ChatItem::Error {
             source: "example".into(),
             body: "Example error message for testing the error background.".into(),
+            timing: Timing::new(100, 100),
         },
     ]
 }

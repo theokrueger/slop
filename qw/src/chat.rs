@@ -31,6 +31,7 @@ pub enum ChatItem {
     Error {
         source: String,
         body: String,
+        timing: Timing,
     },
     ToolCall {
         name: String,

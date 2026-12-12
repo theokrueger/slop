@@ -7,6 +7,12 @@ token accounting, and responses are currently stubs; the UI is interactive.
 cargo run
 ```
 
+## Commands
+
+Start a prompt with `/` to show filtered slash commands. Use Up/Down to select and
+Enter to run. `/help` renders the keybindings as a Markdown table. `/tree` opens a
+full-screen query tree with arrow navigation, Enter to jump, and Escape to close.
+
 ## Keys
 
 - **Enter**: submit the prompt (and append a dummy response)
@@ -23,7 +29,7 @@ cargo run
 - **Ctrl+Left / Ctrl+Right**: move by one word
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle thinking level
-- **Ctrl+T**: toggle display of thinking traces
+- **Ctrl+T**: toggle display of thinking traces (hidden by default)
 - **Ctrl+O**: expand / collapse tool results (collapsed by default)
 - **Ctrl+A / Ctrl+E**: beginning / end of the current line
 - **Ctrl+U**: clear the prompt
@@ -56,6 +62,7 @@ editor = "emacs -nw"
 fg = "#dedede"
 bg = "#222222"
 accent = "#aa759f"
+cursor = "#ff66cc"
 highlight = "#ffffff"
 fg_light = "#787878"
 tool_bg = "#42493c"
@@ -74,18 +81,22 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `chat`: chat event types and anchored scrolling
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
 - `harness`: replaceable `Harness` trait plus the dummy implementation
-- `highlight`: cached syntect/two-face highlighting for fenced assistant code blocks
+- `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
 - `runtime`: terminal lifecycle, event dispatch, and external-editor resume
 - `ui`: cached Ratatui rendering; stable frames use visible rows and appends are incremental
 - `config` / `theme`: validated TOML configuration and color conversion
 
 Highlighting uses [syntect](https://github.com/trishume/syntect) with
-[bat's two-face grammars](https://github.com/CosmicHorrorDev/two-face).
+[bat's two-face grammars](https://github.com/CosmicHorrorDev/two-face), using the Solarized Dark palette.
 
 User prompt blocks and sticky prompts use two cells of horizontal content padding.
 
-Assistant code fences support Python, Rust, Lua, SystemVerilog, Markdown, C/C++,
-Bash, TOML, JSON, YAML, TypeScript, and other bundled bat grammars.
+Assistant and user Markdown supports headings, emphasis, inline code, links, lists,
+blockquotes, rules, GFM tables, and fenced code with Python, Rust, Lua, SystemVerilog,
+Markdown, C/C++ Python, Rust, Lua, SystemVerilog, Markdown, C/C++,
+Bash, TOML, JSON, YAML, TypeScript, and other bundled bat grammars. Parsing uses
+`pulldown-cmark`; thinking blocks remain plain italic text. Mermaid fences render as
+terminal diagrams through Merman's full ASCII backend.
 
 Configuration resets use a same-directory temporary file and atomic rename.
 Automatic creation uses exclusive file creation so concurrent launches cannot

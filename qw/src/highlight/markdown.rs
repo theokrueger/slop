@@ -1,0 +1,492 @@
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+const BLUE: Color = Color::Rgb(0x26, 0x8b, 0xd2);
+const YELLOW: Color = Color::Rgb(0xb5, 0x89, 0x00);
+const MUTED: Color = Color::Rgb(0x93, 0xa1, 0xa1);
+
+pub fn markdown_lines(text: &str) -> Vec<Line<'static>> {
+    let mut renderer = Renderer::default();
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    for event in Parser::new_ext(text, options) {
+        renderer.event(event);
+    }
+    renderer.finish()
+}
+
+#[derive(Default)]
+struct Renderer {
+    output: Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    style: Style,
+    style_stack: Vec<Style>,
+    prefix: String,
+    continuation_prefix: String,
+    prefix_style: Style,
+    list_stack: Vec<Option<u64>>,
+    quote_depth: usize,
+    code: Option<(String, String)>,
+    table: Option<Table>,
+}
+
+impl Renderer {
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => {
+                if let Some((_, body)) = &mut self.code {
+                    body.push_str(&text);
+                } else {
+                    self.text(&text);
+                }
+            }
+            Event::Code(code) => self.span(code, self.style.fg(YELLOW)),
+            Event::InlineHtml(html) | Event::Html(html) => self.text(&html),
+            Event::SoftBreak => self.span(" ", self.style),
+            Event::HardBreak => self.finish_line(),
+            Event::Rule => {
+                self.finish_line();
+                self.output.push(Line::from(Span::styled(
+                    "────────────────────────────────────────",
+                    Style::default().fg(MUTED),
+                )));
+                self.blank();
+            }
+            Event::FootnoteReference(reference) => self.span(format!("[^{reference}]"), self.style),
+            Event::TaskListMarker(checked) => {
+                let marker = if checked { "[x] " } else { "[ ] " };
+                self.prefix.push_str(marker);
+                self.continuation_prefix.push_str(marker);
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Paragraph => self.finish_line(),
+            Tag::Table(alignments) => {
+                self.finish_line();
+                self.table = Some(Table::new(alignments));
+            }
+            Tag::TableHead => {
+                if let Some(table) = &mut self.table {
+                    table.start_row(true);
+                }
+            }
+            Tag::TableRow => {
+                if let Some(table) = &mut self.table {
+                    table.start_row(false);
+                }
+            }
+            Tag::TableCell => {
+                if let Some(table) = &mut self.table {
+                    table.current_cell.clear();
+                }
+            }
+            Tag::Heading { level, .. } => {
+                self.finish_line();
+                let mut style = Style::default().fg(BLUE).add_modifier(Modifier::BOLD);
+                if level == HeadingLevel::H1 {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                self.push_style(style);
+                let hashes = if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
+                    String::new()
+                } else {
+                    format!("{} ", "#".repeat(level as usize))
+                };
+                self.prefix = format!("{}{}", self.quote_prefix(), hashes);
+                self.prefix_style = self.style;
+            }
+            Tag::CodeBlock(kind) => {
+                self.finish_line();
+                let language = match kind {
+                    CodeBlockKind::Fenced(language) => language.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((language, String::new()));
+                self.output.push(Line::from(Span::styled(
+                    format!("```{}", self.code.as_ref().unwrap().0),
+                    Style::default().fg(MUTED),
+                )));
+            }
+            Tag::List(start) => {
+                self.finish_line();
+                self.list_stack.push(start);
+            }
+            Tag::Item => {
+                self.finish_line();
+                let depth = self.list_stack.len().saturating_sub(1);
+                let marker = match self.list_stack.last_mut() {
+                    Some(Some(start)) => {
+                        let current = *start;
+                        *start += 1;
+                        format!("{current}. ")
+                    }
+                    _ => "- ".to_owned(),
+                };
+                self.prefix = format!("{}{marker}", "  ".repeat(depth));
+                self.continuation_prefix = " ".repeat(self.prefix.width());
+                self.prefix_style = Style::default().fg(BLUE);
+            }
+            Tag::BlockQuote(_) => {
+                self.finish_line();
+                self.quote_depth += 1;
+                self.push_style(Style::default().fg(MUTED).add_modifier(Modifier::ITALIC));
+                self.prefix = self.quote_prefix();
+                self.continuation_prefix = self.prefix.clone();
+                self.prefix_style = self.style;
+            }
+            Tag::Strong => self.push_style(self.style.add_modifier(Modifier::BOLD)),
+            Tag::Emphasis => self.push_style(self.style.add_modifier(Modifier::ITALIC)),
+            Tag::Strikethrough => {
+                self.push_style(self.style.add_modifier(Modifier::CROSSED_OUT));
+            }
+            Tag::Link { .. } | Tag::Image { .. } => {
+                self.push_style(self.style.fg(BLUE).add_modifier(Modifier::UNDERLINED));
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::TableCell => {
+                if let Some(table) = &mut self.table {
+                    table.finish_cell();
+                }
+            }
+            TagEnd::TableRow | TagEnd::TableHead => {
+                if let Some(table) = &mut self.table {
+                    table.finish_row();
+                }
+            }
+            TagEnd::Table => {
+                if let Some(table) = self.table.take() {
+                    self.output.extend(table.render());
+                }
+                self.blank();
+            }
+            TagEnd::Paragraph => self.finish_line(),
+            TagEnd::Heading(_) => {
+                self.finish_line();
+                self.pop_style();
+                self.blank();
+            }
+            TagEnd::CodeBlock => self.finish_code(),
+            TagEnd::List(_) => {
+                self.finish_line();
+                self.list_stack.pop();
+                if self.list_stack.is_empty() {
+                    self.blank();
+                }
+            }
+            TagEnd::Item => {
+                self.finish_line();
+                self.continuation_prefix.clear();
+            }
+            TagEnd::BlockQuote(_) => {
+                self.finish_line();
+                self.pop_style();
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                self.prefix = self.quote_prefix();
+                self.continuation_prefix = self.prefix.clone();
+                self.prefix_style = self.style;
+                if self.quote_depth == 0 {
+                    self.blank();
+                }
+            }
+            TagEnd::Strong
+            | TagEnd::Emphasis
+            | TagEnd::Strikethrough
+            | TagEnd::Link
+            | TagEnd::Image => self.pop_style(),
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        let mut parts = text.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            self.span(part, self.style);
+            if parts.peek().is_some() {
+                self.finish_line();
+            }
+        }
+    }
+
+    fn span(&mut self, text: impl Into<String>, style: Style) {
+        let text = text.into();
+        if !text.is_empty() {
+            if let Some(table) = &mut self.table {
+                table.current_cell.push(Span::styled(text, style));
+            } else {
+                self.spans.push(Span::styled(text, style));
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.table.is_some() {
+            return;
+        }
+        let prefix = std::mem::take(&mut self.prefix);
+        let mut spans = Vec::new();
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix, self.prefix_style));
+        }
+        spans.append(&mut self.spans);
+        if !spans.is_empty() {
+            self.output.push(Line::from(spans));
+        }
+        self.prefix = std::mem::take(&mut self.continuation_prefix);
+    }
+
+    fn blank(&mut self) {
+        self.finish_line();
+        if self
+            .output
+            .last()
+            .is_some_and(|line| !line.spans.is_empty())
+        {
+            self.output.push(Line::default());
+        }
+    }
+
+    fn finish_code(&mut self) {
+        let Some((language, body)) = self.code.take() else {
+            return;
+        };
+        if language.eq_ignore_ascii_case("mermaid") {
+            if let Some(lines) = super::mermaid::render(&body) {
+                self.output.extend(lines);
+            } else {
+                self.output.extend(body.split('\n').map(|line| {
+                    Line::from(Span::styled(line.to_owned(), Style::default().fg(MUTED)))
+                }));
+            }
+        } else {
+            self.output.extend(super::highlight_code(&language, &body));
+        }
+        self.output
+            .push(Line::from(Span::styled("```", Style::default().fg(MUTED))));
+        self.blank();
+    }
+
+    fn push_style(&mut self, style: Style) {
+        self.style_stack.push(self.style);
+        self.style = style;
+    }
+
+    fn pop_style(&mut self) {
+        self.style = self.style_stack.pop().unwrap_or_default();
+    }
+
+    fn quote_prefix(&self) -> String {
+        "│ ".repeat(self.quote_depth)
+    }
+
+    fn finish(mut self) -> Vec<Line<'static>> {
+        self.finish_code();
+        self.finish_line();
+        self.output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn markdown_constructs_use_pi_style_presentation() {
+        let lines = markdown_lines(
+            "# Title\n\n**bold** *italic* `code` [link](https://example.com)\n\n- one\n- two\n\n> quote\n\n---",
+        );
+        let title = lines.iter().find(|line| text(line) == "Title").unwrap();
+        assert!(title.spans.iter().any(|span| {
+            span.style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        }));
+
+        let inline = lines
+            .iter()
+            .find(|line| text(line).contains("bold italic code link"))
+            .unwrap();
+        assert!(inline.spans.iter().any(|span| {
+            span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(inline.spans.iter().any(|span| {
+            span.content == "italic" && span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(
+            inline
+                .spans
+                .iter()
+                .any(|span| span.content == "code" && span.style.fg == Some(YELLOW))
+        );
+        assert!(inline.spans.iter().any(|span| {
+            span.content == "link" && span.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
+
+        assert!(lines.iter().any(|line| text(line).starts_with("- one")));
+        assert!(lines.iter().any(|line| text(line).starts_with("- two")));
+        let quote = lines
+            .iter()
+            .find(|line| text(line).starts_with("│ quote"))
+            .unwrap();
+        assert!(quote.spans.iter().any(|span| {
+            span.content == "quote" && span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(lines.iter().any(|line| text(line).contains("────")));
+    }
+
+    #[test]
+    fn tables_are_aligned_with_markdown_column_rules() {
+        let lines =
+            markdown_lines("| Name | Count |\n|:-----|------:|\n| foo | 1 |\n| longer | 22 |");
+        assert!(lines.iter().any(|line| text(line).starts_with("| Name")));
+        assert!(lines.iter().any(|line| text(line).contains("-:")));
+        assert!(lines.iter().any(|line| text(line).contains("22")));
+        let numbers = lines.iter().find(|line| text(line).contains("22")).unwrap();
+        assert_eq!(text(numbers), "| longer |    22 |");
+    }
+
+    #[test]
+    fn softbreaks_become_spaces_and_third_level_headings_keep_hashes() {
+        let lines = markdown_lines("one\ntwo\n\n### Third");
+        assert_eq!(text(&lines[0]), "one two");
+        assert!(lines.iter().any(|line| text(line) == "### Third"));
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    alignments: Vec<Alignment>,
+    rows: Vec<TableRow>,
+    current_row: Vec<Vec<Span<'static>>>,
+    current_cell: Vec<Span<'static>>,
+    header: bool,
+}
+
+struct TableRow {
+    cells: Vec<Vec<Span<'static>>>,
+    header: bool,
+}
+
+impl Table {
+    fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            ..Self::default()
+        }
+    }
+
+    fn start_row(&mut self, header: bool) {
+        self.header = header;
+        self.current_row.clear();
+    }
+
+    fn finish_cell(&mut self) {
+        self.current_row
+            .push(std::mem::take(&mut self.current_cell));
+    }
+
+    fn finish_row(&mut self) {
+        self.rows.push(TableRow {
+            cells: std::mem::take(&mut self.current_row),
+            header: self.header,
+        });
+    }
+
+    fn render(self) -> Vec<Line<'static>> {
+        let columns = self
+            .rows
+            .iter()
+            .map(|row| row.cells.len())
+            .max()
+            .unwrap_or(0);
+        let mut widths = vec![0; columns];
+        for row in &self.rows {
+            for (index, cell) in row.cells.iter().enumerate() {
+                widths[index] = widths[index].max(cell_width(cell));
+            }
+        }
+
+        let mut output = Vec::new();
+        for (row_index, row) in self.rows.iter().enumerate() {
+            output.push(render_table_row(
+                &row.cells,
+                &widths,
+                &self.alignments,
+                row.header,
+            ));
+            if row.header && row_index + 1 < self.rows.len() {
+                output.push(render_table_separator(&widths, &self.alignments));
+            }
+        }
+        output
+    }
+}
+
+fn cell_width(cell: &[Span<'_>]) -> usize {
+    cell.iter().map(|span| span.content.width()).sum()
+}
+
+fn render_table_row(
+    cells: &[Vec<Span<'static>>],
+    widths: &[usize],
+    alignments: &[Alignment],
+    header: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, width) in widths.iter().enumerate() {
+        let cell = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let width_used = cell_width(cell);
+        let padding = width.saturating_sub(width_used);
+        let (left, right) = match alignments.get(index).unwrap_or(&Alignment::None) {
+            Alignment::Right => (padding, 0),
+            Alignment::Center => (padding / 2, padding - padding / 2),
+            _ => (0, padding),
+        };
+        spans.push(Span::raw("| "));
+        spans.push(Span::raw(" ".repeat(left)));
+        spans.extend(cell.iter().cloned().map(|mut span| {
+            if header {
+                span.style = span.style.add_modifier(Modifier::BOLD);
+            }
+            span
+        }));
+        spans.push(Span::raw(" ".repeat(right)));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw("|"));
+    Line::from(spans)
+}
+
+fn render_table_separator(widths: &[usize], alignments: &[Alignment]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, width) in widths.iter().enumerate() {
+        let width = (*width).max(1);
+        let marker = match alignments.get(index).unwrap_or(&Alignment::None) {
+            Alignment::Right => format!("{}:", "-".repeat(width.saturating_sub(1).max(1))),
+            Alignment::Center => format!(":{}:", "-".repeat(width.saturating_sub(2).max(1))),
+            _ => "-".repeat(width),
+        };
+        spans.push(Span::raw(format!("| {marker} ")));
+    }
+    spans.push(Span::raw("|"));
+    Line::from(spans)
+}
