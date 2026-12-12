@@ -18,6 +18,8 @@ use crate::params::{ParamId, Patch};
 use crate::sequence::Step;
 use crate::state::State;
 
+#[cfg(any(feature = "rp2350", test))]
+mod ring_cursor;
 #[cfg(feature = "rp2350")]
 pub mod rp2350_output;
 #[cfg(feature = "sim")]
@@ -78,15 +80,9 @@ impl OutputState {
     pub fn derive(state: &State) -> Self {
         let bend_lfo = state.panel.switches.is_on(crate::input::SwitchId::BendLfo);
         let lfo_boost = if bend_lfo { 0.35 } else { 0.0 };
-        let mut voices = [VoiceParams::default(); MAX_VOICES];
-        let mut active_notes = [Step::REST; MAX_VOICES];
-        let mut step = [0u8; MAX_VOICES];
-
-        for i in 0..MAX_VOICES {
-            let patch = state.bank.patches[i];
+        let voices = core::array::from_fn(|i| {
+            let patch = &state.bank.patches[i];
             let decision = state.decisions[i];
-            active_notes[i] = decision.note;
-            step[i] = state.sequencer.steps[i];
 
             let sounding = decision.note != Step::REST;
             let gate = decision.gate && sounding;
@@ -145,26 +141,33 @@ impl OutputState {
                 }
             };
 
-            let cutoff = (patch.mapped(ParamId::Cutoff)
+            let cutoff_hz = (patch.mapped(ParamId::Cutoff)
                 * exp2f(state.bend_y * patch.mapped(ParamId::BendVcf) * 4.0))
             .clamp(10.0, 20_000.0);
+            let key_follow = patch.mapped(ParamId::KeyFollow);
+            let key_octaves = key_follow * (note_midi - 60.0) / 12.0;
+            let tracked_cutoff = (cutoff_hz * exp2f(key_octaves)).clamp(10.0, 20_000.0);
+            let resonance = patch.mapped(ParamId::Resonance);
+            let env_depth = patch.mapped(ParamId::EnvDepth);
+            let lfo_filter = (patch.mapped(ParamId::ModDepth) + lfo_boost).min(1.0);
+            let hpf_hz = patch.mapped(ParamId::Hpf);
 
-            let levels = patch.mapped(ParamId::PulseLevel)
-                + patch.mapped(ParamId::SawLevel)
-                + patch.mapped(ParamId::SubLevel)
-                + patch.mapped(ParamId::NoiseLevel);
-            let key_octaves = patch.mapped(ParamId::KeyFollow) * (note_midi - 60.0) / 12.0;
-            let tracked_cutoff = (cutoff * exp2f(key_octaves)).clamp(10.0, 20_000.0);
-            let attack = patch.mapped(ParamId::Attack).max(0.0005);
-            let decay = patch.mapped(ParamId::Decay).max(0.0005);
-            let release = patch.mapped(ParamId::Release).max(0.0005);
+            let pulse_level = patch.mapped(ParamId::PulseLevel);
+            let saw_level = patch.mapped(ParamId::SawLevel);
+            let sub_level = patch.mapped(ParamId::SubLevel);
+            let noise_level = patch.mapped(ParamId::NoiseLevel);
+            let levels = pulse_level + saw_level + sub_level + noise_level;
+
+            let attack_s = patch.mapped(ParamId::Attack);
+            let decay_s = patch.mapped(ParamId::Decay);
+            let release_s = patch.mapped(ParamId::Release);
             let glide_coeff = if glide_s <= 1e-5 {
                 1.0
             } else {
                 one_pole(glide_s * 0.25, SAMPLE_RATE)
             };
 
-            voices[i] = VoiceParams {
+            VoiceParams {
                 gate,
                 trigger: decision.trigger,
                 note_hz,
@@ -173,21 +176,21 @@ impl OutputState {
                 pulse_width: patch.mapped(ParamId::PulseWidth),
                 pwm_mode: patch.detent(ParamId::PwmMode) as u8,
                 pwm_depth: patch.mapped(ParamId::PwmDepth),
-                pulse_level: patch.mapped(ParamId::PulseLevel),
-                saw_level: patch.mapped(ParamId::SawLevel),
-                sub_level: patch.mapped(ParamId::SubLevel),
-                noise_level: patch.mapped(ParamId::NoiseLevel),
+                pulse_level,
+                saw_level,
+                sub_level,
+                noise_level,
                 sub_mode: patch.detent(ParamId::SubWave) as u8,
-                cutoff_hz: cutoff,
-                resonance: patch.mapped(ParamId::Resonance),
-                env_depth: patch.mapped(ParamId::EnvDepth),
-                key_follow: patch.mapped(ParamId::KeyFollow),
-                lfo_filter: (patch.mapped(ParamId::ModDepth) + lfo_boost).min(1.0),
-                hpf_hz: patch.mapped(ParamId::Hpf),
-                attack_s: patch.mapped(ParamId::Attack),
-                decay_s: patch.mapped(ParamId::Decay),
+                cutoff_hz,
+                resonance,
+                env_depth,
+                key_follow,
+                lfo_filter,
+                hpf_hz,
+                attack_s,
+                decay_s,
                 sustain: patch.mapped(ParamId::Sustain),
-                release_s: patch.mapped(ParamId::Release),
+                release_s,
                 vca_env: patch.detent(ParamId::VcaMode) == 0,
                 trig_mode: patch.detent(ParamId::EnvTrig) as u8,
                 lfo_rate: patch.mapped(ParamId::LfoRate).clamp(0.1, 30.0),
@@ -195,17 +198,17 @@ impl OutputState {
                 lfo_pitch: (patch.mapped(ParamId::LfoPitch) + lfo_boost).min(1.0),
                 volume: patch.mapped(ParamId::Volume),
                 g0: tpt_g(tracked_cutoff, SAMPLE_RATE),
-                hg: tpt_g(patch.mapped(ParamId::Hpf), SAMPLE_RATE),
-                k: resonance_feedback(patch.mapped(ParamId::Resonance)),
-                env_amt: patch.mapped(ParamId::EnvDepth) * 12.0,
-                lfo_amt: patch.mapped(ParamId::ModDepth) * 2.0,
-                a_coeff: one_pole(attack * 0.25, SAMPLE_RATE),
-                d_coeff: one_pole(decay * 0.25, SAMPLE_RATE),
-                r_coeff: one_pole(release * 0.25, SAMPLE_RATE),
+                hg: tpt_g(hpf_hz, SAMPLE_RATE),
+                k: resonance_feedback(resonance),
+                env_amt: env_depth * 12.0,
+                lfo_amt: lfo_filter * 2.0,
+                a_coeff: one_pole(attack_s.max(0.0005) * 0.25, SAMPLE_RATE),
+                d_coeff: one_pole(decay_s.max(0.0005) * 0.25, SAMPLE_RATE),
+                r_coeff: one_pole(release_s.max(0.0005) * 0.25, SAMPLE_RATE),
                 glide_coeff,
                 mix_norm: 1.0 / levels.max(1.0),
-            };
-        }
+            }
+        });
 
         Self {
             voices,
@@ -213,7 +216,7 @@ impl OutputState {
             selected: state.selected,
             enabled: state.enabled,
             playing: state.sequencer.playing,
-            step,
+            step: state.sequencer.steps,
             seq_focus: state.sequencer.focus,
             arp: state
                 .panel
@@ -227,7 +230,7 @@ impl OutputState {
             bend_x: state.bend_x,
             bend_y: state.bend_y,
             patch: state.bank.patches[state.selected],
-            active_notes,
+            active_notes: state.decisions.map(|decision| decision.note),
         }
     }
 
@@ -496,6 +499,26 @@ mod tests {
         assert_eq!(v.lfo_wave, 2);
         assert!((v.lfo_pitch - 0.4).abs() < 1e-6);
         assert!((v.volume - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bend_lfo_boosts_the_coefficient_used_for_filter_modulation() {
+        let mut state = state_with_key(0);
+        state.bank.patches[0].set(ParamId::ModDepth, 0.0);
+        let unboosted = OutputState::derive(&state).voices[0];
+        assert_eq!(unboosted.lfo_amt, 0.0);
+
+        let mut panel = state.panel;
+        panel.switches.set_on(SwitchId::BendLfo, true);
+        state.update(panel);
+        let boosted = OutputState::derive(&state).voices[0];
+        assert_eq!(boosted.lfo_filter, 0.35);
+        assert_eq!(boosted.lfo_amt, 0.70);
+
+        state.bank.patches[0].set(ParamId::ModDepth, 0.8);
+        let saturated = OutputState::derive(&state).voices[0];
+        assert_eq!(saturated.lfo_filter, 1.0);
+        assert_eq!(saturated.lfo_amt, 2.0);
     }
 
     #[test]

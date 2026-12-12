@@ -91,17 +91,31 @@ pub fn wav_header(sample_rate: u32, data_len: Option<u32>) -> [u8; 44] {
     h
 }
 
+/// Encode a PCM block into a caller-provided buffer of at least two bytes per sample.
+pub(crate) fn encode_pcm_le<'a>(samples: &[i16], buffer: &'a mut [u8]) -> &'a [u8] {
+    let bytes = &mut buffer[..samples.len() * 2];
+    for (sample, dst) in samples.iter().zip(bytes.as_chunks_mut::<2>().0) {
+        *dst = sample.to_le_bytes();
+    }
+    bytes
+}
+
 /// Write mono 16-bit PCM to a `.wav` file.
 pub fn write_wav(path: &std::path::Path, sample_rate: u32, samples: &[i16]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
-    let data_len = (samples.len() * 2) as u32;
-    file.write_all(&wav_header(sample_rate, Some(data_len)))?;
-    let mut bytes = std::vec::Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
+    use std::io::{self, Write};
+    if samples.len() > ((u32::MAX - 36) / 2) as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PCM exceeds WAV size limit",
+        ));
     }
-    file.write_all(&bytes)?;
+    let data_len = samples.len() as u32 * 2;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&wav_header(sample_rate, Some(data_len)))?;
+    let mut bytes = [0; 4096];
+    for block in samples.chunks(bytes.len() / 2) {
+        file.write_all(encode_pcm_le(block, &mut bytes))?;
+    }
     file.flush()
 }
 
@@ -149,6 +163,14 @@ mod tests {
         assert_eq!(&h[36..40], b"data");
         assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), 96_000);
         assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), 96_036);
+    }
+
+    #[test]
+    fn pcm_encoding_writes_only_the_requested_samples() {
+        let mut bytes = [0xAA; 8];
+        let encoded = encode_pcm_le(&[0x1234, -2, i16::MIN], &mut bytes);
+        assert_eq!(encoded, &[0x34, 0x12, 0xFE, 0xFF, 0x00, 0x80]);
+        assert_eq!(&bytes[6..], &[0xAA, 0xAA]);
     }
 
     #[test]

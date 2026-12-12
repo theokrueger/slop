@@ -27,6 +27,9 @@
 
 pub mod panel;
 pub mod switch;
+#[cfg(any(feature = "rp2350", test))]
+#[doc(hidden)]
+pub mod sync;
 
 #[cfg(feature = "rp2350")]
 pub mod rp2350_input;

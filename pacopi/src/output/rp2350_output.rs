@@ -1,76 +1,101 @@
 //! RP2350 audio output: a PIO SPI shifter and a DMA-fed ring.
 //!
-//! The MCP4921 frame is `0 0 1 1 D11..D0` (channel A, unbuffered, gain x1).
-//! PIO0 shifts each frame MSB-first, driving SCK/MOSI/CS; DMA continuously
-//! reads framed words from [`AUDIO_RING`] to the PIO TX FIFO. The 1 kHz control
-//! loop renders 48 samples into the ring each tick, so the audio path no longer
-//! needs a 48 kHz CPU interrupt.
-//!
-//! The ring is intentionally half-full of silence at boot: DMA starts at the
-//! beginning while the writer starts at the midpoint, giving the control loop
-//! ~42 ms of slack before the first rendered samples are consumed.
+//! DMA reads framed samples continuously. Keep only a few milliseconds of
+//! audio queued, and replace consumed words with midscale silence so a late
+//! control tick doesn't play old contents at the write cursor.
 
 use core::sync::atomic::{Ordering, fence};
 
+use super::ring_cursor::{BLOCK, Cursor, Fade, WORDS, advance};
 use super::{OutputState, PacopiOutput};
 
-/// MCP4921 frame: channel A, unbuffered, gain x1, active.
+/// MCP4921 frame: unbuffered reference, gain x1, active.
 const DAC_BASE: u16 = 0x3000;
-
-/// u32 words in the DMA ring.
-pub const RING_WORDS: usize = 4096;
-
 const SILENCE_FRAME: u32 = (DAC_BASE as u32 | 2048) << 16;
 
-/// DMA source ring. Initialized to silence; the writer starts at the midpoint.
+pub const RING_WORDS: usize = WORDS;
+pub const BLOCK_WORDS: usize = BLOCK;
+
+/// DMA source ring. Hardware wrapping needs size alignment in bytes.
 #[repr(align(16384))]
 struct AudioRing([u32; RING_WORDS]);
+
+const _: () = assert!(size_of::<AudioRing>() == RING_WORDS * size_of::<u32>());
+const _: () = assert!(align_of::<AudioRing>() == size_of::<AudioRing>());
 
 static mut AUDIO_RING: AudioRing = AudioRing([SILENCE_FRAME; RING_WORDS]);
 
 /// Address of the DMA ring for the DMA channel setup in `main`.
 pub fn ring_ptr() -> *mut u32 {
-    unsafe { core::ptr::addr_of_mut!(AUDIO_RING.0) as *mut u32 }
+    unsafe { core::ptr::addr_of_mut!(AUDIO_RING.0).cast::<u32>() }
 }
 
-/// Hardware wave generator.
+fn read_cursor() -> usize {
+    let dma = unsafe { &*rp235x_hal::pac::DMA::ptr() };
+    let read_address = dma.ch(0).ch_read_addr().read().bits();
+    let byte_offset = read_address.wrapping_sub(ring_ptr() as u32) as usize;
+    (byte_offset / size_of::<u32>()) & (RING_WORDS - 1)
+}
+
+fn clear_words(start: usize, count: usize) {
+    let base = ring_ptr();
+    for offset in 0..count {
+        // DMA is the only other user. It reads aligned words, never writes.
+        unsafe {
+            base.add(advance(start, offset))
+                .write_volatile(SILENCE_FRAME)
+        };
+    }
+}
+
+/// Hardware sink. Create it after starting DMA against the initial silent ring.
 pub struct Rp2350Output {
-    write: usize,
+    cursor: Cursor,
+    fade: Fade,
+    underruns: u32,
+    dropped_words: u32,
 }
 
 impl Rp2350Output {
     pub fn new() -> Self {
         Self {
-            write: RING_WORDS / 2,
+            cursor: Cursor::new(read_cursor()),
+            fade: Fade::default(),
+            underruns: 0,
+            dropped_words: 0,
         }
     }
 
-    /// Words that can be written without passing the DMA read pointer.
-    ///
-    /// One slot stays empty so a full ring remains distinguishable from an
-    /// empty one. If the control loop runs late, excess catch-up samples are
-    /// dropped instead of overwriting audio that the DAC has not played yet.
-    fn free_words(&self) -> usize {
-        let dma = unsafe { &*rp235x_hal::pac::DMA::ptr() };
-        let read_address = dma.ch(0).ch_read_addr().read().bits();
-        let byte_offset = read_address.wrapping_sub(ring_ptr() as u32) as usize;
-        let read = (byte_offset / core::mem::size_of::<u32>()) & (RING_WORDS - 1);
-        let used = (self.write + RING_WORDS - read) & (RING_WORDS - 1);
-        RING_WORDS - 1 - used
+    pub fn underruns(&self) -> u32 {
+        self.underruns
     }
 
-    /// Queue one 12-bit code as an MCP4921 frame.
-    #[inline(always)]
-    fn write_code(&mut self, code: u16) {
-        let word = u32::from(DAC_BASE | (code & 0x0FFF)) << 16;
-        let base = unsafe { core::ptr::addr_of_mut!(AUDIO_RING.0) as *mut u32 };
-        // The DMA reader is the only other user; a volatile store prevents the
-        // compiler from folding ring slots that DMA observes.
-        unsafe { base.add(self.write).write_volatile(word) };
-        self.write += 1;
-        if self.write == RING_WORDS {
-            self.write = 0;
-        }
+    pub fn dropped_words(&self) -> u32 {
+        self.dropped_words
+    }
+
+    pub fn fade_to_silence(&mut self, muted: bool) {
+        self.fade.set_muted(muted);
+    }
+
+    /// Silence the DAC during a synchronous flash operation. Rebase again
+    /// when it returns, since DMA kept running and may have made a full lap.
+    pub fn mute(&mut self) {
+        self.fade.reset();
+        clear_words(0, RING_WORDS);
+        fence(Ordering::Release);
+        self.reprime();
+    }
+
+    /// Only valid when the ring is already silent.
+    pub fn reprime(&mut self) {
+        self.cursor = Cursor::new(read_cursor());
+    }
+
+    /// DMA may have lapped the CPU; the wrapping address alone can't tell.
+    pub fn recover_after_long_pause(&mut self) {
+        self.underruns = self.underruns.wrapping_add(1);
+        self.mute();
     }
 }
 
@@ -84,11 +109,25 @@ impl PacopiOutput for Rp2350Output {
     fn apply(&mut self, _state: &OutputState) {}
 
     fn write_block(&mut self, codes: &[u16]) {
-        let free = self.free_words();
-        for code in codes.iter().take(free) {
-            self.write_code(*code);
+        let prev = self.cursor.read;
+        let (consumed, late) = self.cursor.observe(read_cursor());
+        clear_words(prev, consumed);
+        if late {
+            self.underruns = self.underruns.wrapping_add(1);
+            self.fade.reset();
         }
-        // Publish the block before the DMA can advance into it.
+
+        let base = ring_ptr();
+        let accepted = codes.len().min(self.cursor.room());
+        self.dropped_words = self
+            .dropped_words
+            .wrapping_add((codes.len() - accepted) as u32);
+        for code in &codes[..accepted] {
+            let code = self.fade.process(code & 0x0FFF);
+            let word = u32::from(DAC_BASE | code) << 16;
+            unsafe { base.add(self.cursor.write).write_volatile(word) };
+            self.cursor.write = advance(self.cursor.write, 1);
+        }
         fence(Ordering::Release);
     }
 }

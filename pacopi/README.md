@@ -19,7 +19,8 @@ cargo run                         # build UF2, then flash a mounted RP2350
 Firmware builds require the `thumbv8m.main-none-eabihf` Rust target installed
 for the same toolchain Cargo uses; a distro Rust earlier on `PATH` can shadow
 rustup. Flashing requires `picotool`; hold **BOOTSEL** while connecting the Pico 2, then run
-`cargo run` or copy the resulting UF2 to the RP2350 volume.
+`cargo run` or copy the resulting UF2 to the RP2350 volume. To build a UF2
+without a board attached, use `cargo run --release -- --uf2-only`.
 
 The simulator listens on every interface by default and has no authentication.
 Use loopback on an untrusted network:
@@ -48,8 +49,9 @@ download the current bank as **BANK.BIN**.
   non-resonant high-pass filters.
 - ADSR/VCA, LFO, portamento, pitch/filter bending, transpose and master volume.
 - Up/down/up-down/random arpeggiator with hold and a 1–4 octave range.
-- A 16-step focused-key sequencer with rests, ties, accent, editable length/gate
-  and a global 40–240 BPM control.
+- A 16-step focused-key sequencer with rests, ties, editable length/gate and
+  a global 40–240 BPM control. The bank format preserves accent flags, but
+  playback does not currently apply them.
 - One CRC-protected patch/sequence bank. The simulator uses `pacopi.bank` by
   default; firmware keeps an A/B pair in the top 8 KiB of flash.
 - 32 keys (F2–C5), 26 slide pots, six mode selectors, a two-axis thumbstick,
@@ -75,9 +77,10 @@ hw/              netlist, PCB/schematic generators, routing and BOM
 
 `State::tick` runs at 1 kHz. `OutputState::derive` converts panel state to
 engineering units; the shared `Engine` renders 48 samples per tick. PIO0 and
-DMA own the 48 kHz DAC timing; PIO1 captures external clock/reset edges. Both
-firmware and web
-output use the same 12-bit quantizer, so there is no separate browser synth.
+DMA own the 48 kHz DAC timing with roughly two milliseconds of queued audio.
+PIO1 captures clock and reset in order. OLED and LED transfers advance without
+waiting in the control loop. Firmware and web output use the same 12-bit
+quantizer, so there is no separate browser synth.
 
 The browser panel gets control metadata from `/panel` and physical geometry
 from `/board`. Other endpoints are `/state`, `/control`, `/audio.wav`, `/bank`,
@@ -127,9 +130,11 @@ python3 hw/gen_pcb.py --check
 kicad-cli pcb drc --severity-all hw/kicad/pacopi.kicad_pcb
 ```
 
-The firmware overclocks the RP2350 to 200 MHz at the stock core voltage.
-On-hardware timing, analog noise, stackup and enclosure fit still require a
-built board; software tests and DRC do not replace those measurements.
+The firmware uses the Pico 2's rated 150 MHz clock. SAVE briefly mutes audio
+while the flash is busy. Software tests and DRC do not replace board
+measurements. See [firmware acceptance](docs/FIRMWARE_VALIDATION.md) for
+USB diagnostics and the timing, audio, I²C, sync and flash checks to run on a
+built board.
 
 ## Ordering
 

@@ -1,140 +1,211 @@
-//! Power-fail-safe patch/sequence storage in the RP2350's QSPI flash.
+//! Power-fail-safe patch/sequence storage on the single-core Pico 2 firmware.
 //!
-//! Two 4 KiB sectors at the top of the 4 MiB flash hold two copies of the same
-//! 1280-byte [`Bank`]. Each copy is prefixed with a generation counter; on boot
-//! the valid copy with the higher generation wins, and on save the *other*
-//! sector is erased and rewritten. A power failure during a save therefore
-//! leaves the previous bank intact.
-//!
-//! The flash image is padded to six 256-byte pages because RP2350 flash
-//! programming is page-granular. Erase/program go through the boot ROM's
-//! `flash_op`, which handles the QMI/XIP dance; interrupts are disabled for the
-//! duration because the DSP ISR must not execute from XIP while the QSPI is in
-//! command mode.
+//! Two 4 KiB sectors at the top of the 4 MiB flash hold A/B copies of the bank.
+//! The same selection rule is used for loading and for deciding which sector
+//! to erase: a failed save leaves the selected copy intact.
 
-use cortex_m::interrupt;
-use rp235x_hal::rom_data;
+use core::mem::MaybeUninit;
+use cortex_m::{asm, interrupt};
+use rp235x_hal::{pac, rom_data};
 
-use crate::bank::{BANK_BYTES, Bank};
+use crate::bank::Bank;
+
+#[path = "flash_record.rs"]
+mod flash_record;
+use flash_record::{
+    Format, LEGACY_SEAL_BYTES, LEGACY_SEAL_OFFSET, PAGE_BYTES, PROGRAM_BYTES, Record, Slot,
+    legacy_seal, newest,
+};
+
+/// One flash erase sector.
+pub const SLOT_BYTES: usize = flash_record::SLOT_BYTES;
 
 /// Two 4 KiB slots at the top of the Pico 2's 4 MiB flash.
 pub const SLOT_A: u32 = 0x103F_E000;
 pub const SLOT_B: u32 = 0x103F_F000;
 
-/// Generation counter (4 bytes) + bank image (1280 bytes).
-const RECORD_LEN: usize = 4 + BANK_BYTES;
-
-/// Flash program granularity.
-const PAGE: usize = 256;
-
-/// Rounded-up program size.
-const PROGRAM_LEN: usize = 1536;
-
-/// The image actually written: generation, bank, then 0xFF padding.
-#[derive(Clone, Copy)]
-struct Record {
-    generation: u32,
-    bytes: [u8; PROGRAM_LEN],
-}
-
-impl Record {
-    fn new(generation: u32, bank: &Bank) -> Self {
-        let mut bytes = [0xFFu8; PROGRAM_LEN];
-        bytes[0..4].copy_from_slice(&generation.to_le_bytes());
-        bytes[4..4 + BANK_BYTES].copy_from_slice(&bank.to_bytes());
-        Self { generation, bytes }
+impl Slot {
+    fn address(self) -> u32 {
+        match self {
+            Self::A => SLOT_A,
+            Self::B => SLOT_B,
+        }
     }
 
-    fn bank(&self) -> Option<Bank> {
-        Bank::from_bytes(&self.bytes[4..4 + BANK_BYTES])
+    fn seal_address(self) -> u32 {
+        self.address() + LEGACY_SEAL_OFFSET as u32
     }
 }
 
-/// Read one slot directly through the XIP mapping. Safe for a 4 KiB aligned
-/// region that is always present.
-fn read_slot(address: u32) -> Option<Record> {
-    let src = address as *const u8;
-    let mut bytes = [0xFFu8; PROGRAM_LEN];
+fn read_slot(slot: Slot) -> Option<Record> {
+    let mut image = [0; PROGRAM_BYTES];
+    let mut seal = [0; LEGACY_SEAL_BYTES];
     unsafe {
-        core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), PROGRAM_LEN);
+        core::ptr::copy_nonoverlapping(
+            slot.address() as *const u8,
+            image.as_mut_ptr(),
+            image.len(),
+        );
+        core::ptr::copy_nonoverlapping(
+            slot.seal_address() as *const u8,
+            seal.as_mut_ptr(),
+            seal.len(),
+        );
     }
-    let generation = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let record = Record { generation, bytes };
-    record.bank().map(|_| record)
+    Record::decode(&image, seal)
+}
+
+fn active_slot() -> Option<(Slot, Record)> {
+    newest(read_slot(Slot::A), read_slot(Slot::B))
 }
 
 /// Load the newest valid bank, or `None` if both slots are blank/corrupt.
 pub fn load() -> Option<Bank> {
-    let a = read_slot(SLOT_A);
-    let b = read_slot(SLOT_B);
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            let newest = if a.generation >= b.generation { a } else { b };
-            newest.bank()
+    active_slot().map(|(_, record)| record.bank)
+}
+
+// RP2350 CFLASH flags: secure access, storage address space (the address
+// still includes XIP_BASE), with operation 0 = erase or 1 = program.
+const ERASE_FLAGS: u32 = 0x0000_0100;
+const PROGRAM_FLAGS: u32 = 0x0001_0100;
+
+type FlashRoutine = unsafe extern "C" fn();
+
+struct FlashRom {
+    connect: FlashRoutine,
+    exit_xip: FlashRoutine,
+    op: unsafe extern "C" fn(u32, u32, u32, *mut u8) -> i32,
+    flush: FlashRoutine,
+}
+
+/// The only routine entered while XIP may be unavailable. Its callees are
+/// pre-resolved ROM entries and the copy of the boot XIP setup in SRAM.
+/// Cortex-M-RT copies `.data.*` into SRAM at reset.
+#[inline(never)]
+#[unsafe(link_section = ".data.flash_op_in_sram")]
+unsafe fn flash_op_in_sram(
+    rom: &FlashRom,
+    restore_xip: FlashRoutine,
+    flags: u32,
+    address: u32,
+    len: u32,
+    buffer: *mut u8,
+) -> bool {
+    // The SDK preserves pad controls across connect/exit. The Pico 2 has no
+    // secondary QSPI/PSRAM device whose QMI configuration needs saving.
+    let pads = pac::PADS_QSPI::ptr()
+        .cast_mut()
+        .cast::<u32>()
+        .wrapping_add(1);
+    let mut saved_pads = [0; 6];
+    for (i, saved) in saved_pads.iter_mut().enumerate() {
+        *saved = unsafe { pads.add(i).read_volatile() };
+    }
+
+    unsafe {
+        (rom.connect)();
+        (rom.exit_xip)();
+        let rc = (rom.op)(flags, address, len, buffer);
+        // Even on a ROM error, restore the boot-time mode before returning
+        // to flash and make any changes visible through XIP.
+        (rom.flush)();
+        restore_xip();
+        for (i, saved) in saved_pads.into_iter().enumerate() {
+            pads.add(i).write_volatile(saved);
         }
-        (Some(a), None) => a.bank(),
-        (None, Some(b)) => b.bank(),
-        (None, None) => None,
+        rc == 0
     }
 }
 
-fn flash_op(flags: u32, address: u32, size: usize, buffer: &mut [u8]) -> i32 {
-    unsafe { rom_data::flash_op(flags, address, size as u32, buffer.as_mut_ptr()) }
+fn flash_matches(address: u32, expected: &[u8]) -> bool {
+    expected
+        .iter()
+        .enumerate()
+        .all(|(i, &byte)| unsafe { (address as *const u8).add(i).read_volatile() == byte })
 }
 
-/// Choose the slot a save may erase, and the generation to write there.
-///
-/// The target is never the newest *valid* record. A power failure during a
-/// previous program can leave a slot whose generation word made it to flash
-/// but whose bank/CRC is incomplete; `generation_of`-style raw reads would
-/// then treat that slot as newer and erase the only good copy. Validity comes
-/// from [`read_slot`], so a partial slot is simply reused.
-fn inactive_slot() -> (u32, u32) {
-    let a = read_slot(SLOT_A);
-    let b = read_slot(SLOT_B);
-    let slot = match (a, b) {
-        (Some(a), Some(b)) if a.generation > b.generation => SLOT_B,
-        (Some(_), Some(_)) => SLOT_A,
-        (Some(_), None) => SLOT_B,
-        (None, Some(_)) => SLOT_A,
-        (None, None) => SLOT_A,
-    };
-    let generation = [a.map(|r| r.generation), b.map(|r| r.generation)]
-        .into_iter()
-        .flatten()
-        .max()
-        .unwrap_or(0)
-        .wrapping_add(1);
-    (slot, generation)
+fn flash_sector_erased(address: u32) -> bool {
+    (0..SLOT_BYTES / 4)
+        .all(|i| unsafe { (address as *const u32).add(i).read_volatile() == u32::MAX })
 }
 
-/// Save `bank` to the inactive slot.
-///
-/// Returns `true` when the ROM reported success for both erase and program.
+/// Save `bank` to the inactive slot. Returns `true` only after read-back.
 pub fn save(bank: &Bank) -> bool {
-    let (slot, generation) = inactive_slot();
-    let mut record = Record::new(generation, bank);
+    let (target, generation, seal) = match active_slot() {
+        Some((slot, record)) => (
+            slot.other(),
+            record.generation.wrapping_add(1),
+            (record.format == Format::Legacy).then(|| (slot, legacy_seal(record.generation))),
+        ),
+        None => (Slot::A, 1, None),
+    };
+    let mut image = Record::encode(generation, bank);
+    if Record::decode(&image, [0xff; LEGACY_SEAL_BYTES]).is_none() {
+        return false;
+    }
 
+    let rom = FlashRom {
+        connect: rom_data::connect_internal_flash::ptr(),
+        exit_xip: rom_data::flash_exit_xip::ptr(),
+        op: rom_data::flash_op::ptr(),
+        flush: rom_data::flash_flush_cache::ptr(),
+    };
     interrupt::free(|_| {
-        // Erase first; the ROM expects a 4 KiB-aligned address and size.
-        let erase_flags = 0x0000_0100; // secure, erase, storage address space
-        let mut dummy = [0u8; 1];
-        let erase_rc = flash_op(erase_flags, slot, 4096, &mut dummy);
-        if erase_rc != 0 {
+        // Match the SDK's BOOTROM_LOCK_FLASH_OP (boot lock 1). The HAL's raw
+        // FO binding does not acquire it. Try even when ROM checks are off;
+        // if held elsewhere, do not touch the QSPI or release their lock.
+        let lock = unsafe { &*pac::BOOTRAM::ptr() }.bootlock1();
+        if lock.read().bits() == 0 {
             return false;
         }
-        let program_flags = 0x0001_0100; // secure, program
-        let program_rc = flash_op(program_flags, slot, PROGRAM_LEN, &mut record.bytes);
-        unsafe {
-            rom_data::flash_flush_cache();
+        asm::dmb();
+
+        // RP2350 Pico SDK `flash_init_boot2_copyout`: 64 words starting at
+        // BOOTRAM_BASE (offset zero), called from SRAM with the Thumb bit set.
+        let mut setup = MaybeUninit::<[u32; 64]>::uninit();
+        let dst = setup.as_mut_ptr().cast::<u32>();
+        let src = pac::BOOTRAM::ptr().cast::<u32>();
+        for i in 0..64 {
+            unsafe { dst.add(i).write(src.add(i).read_volatile()) };
         }
-        program_rc == 0
+        asm::dsb();
+        asm::isb();
+        let restore_xip: FlashRoutine = unsafe { core::mem::transmute(dst.cast::<u8>().add(1)) };
+
+        let success = (|| {
+            let op = |flags, address, len, buffer| unsafe {
+                flash_op_in_sram(&rom, restore_xip, flags, address, len, buffer)
+            };
+            if let Some((slot, seal)) = seal {
+                // Only program the unused page, without erasing or touching
+                // the legacy record itself. Verify it before erasing anything.
+                let address = slot.seal_address();
+                let mut page = [0xff; PAGE_BYTES];
+                page[..LEGACY_SEAL_BYTES].copy_from_slice(&seal);
+                if !op(PROGRAM_FLAGS, address, PAGE_BYTES as u32, page.as_mut_ptr())
+                    || !flash_matches(address, &page)
+                {
+                    return false;
+                }
+            }
+            let address = target.address();
+            op(
+                ERASE_FLAGS,
+                address,
+                SLOT_BYTES as u32,
+                core::ptr::null_mut(),
+            ) && flash_sector_erased(address)
+                && op(
+                    PROGRAM_FLAGS,
+                    address,
+                    PROGRAM_BYTES as u32,
+                    image.as_mut_ptr(),
+                )
+                && flash_matches(address, &image)
+        })();
+
+        asm::dmb();
+        unsafe { lock.write_with_zero(|w| w.bits(0)) };
+        success
     })
 }
-
-/// The number of bytes reserved for one slot, for tests and documentation.
-pub const SLOT_BYTES: usize = 4096;
-
-const _: () = assert!(RECORD_LEN <= SLOT_BYTES);
-const _: () = assert!(PROGRAM_LEN.is_multiple_of(PAGE));
-const _: () = assert!(PROGRAM_LEN >= RECORD_LEN);

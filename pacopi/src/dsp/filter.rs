@@ -1,9 +1,9 @@
 //! Filters: a 4-pole TPT ladder low-pass and a 1-pole TPT high-pass.
 //!
 //! The SH-101's IR3109 is a 4-pole (24 dB/oct) resonant low-pass. The model here
-//! is the standard topology-preserving-transform ladder: four one-pole stages
-//! with global negative feedback. It self-oscillates as the feedback coefficient
-//! approaches 4, which is what the Resonance control asks for.
+//! is a topology-preserving-transform ladder: four one-pole stages with
+//! zero-delay negative feedback. It self-oscillates in the top ~10% of the
+//! Resonance control.
 //!
 //! The per-sample path has no branches and no transcendental calls. Cutoff and
 //! resonance enter as precomputed coefficients (`g`, `k`); envelope/LFO/key
@@ -22,16 +22,27 @@ pub struct Ladder {
 impl Ladder {
     /// Process one sample.
     ///
-    /// `g` is the TPT one-pole coefficient (`0.0..1.0`), `k` the feedback
-    /// amount (`0.0..4.0`; 4 is self-oscillation). The input is soft-clipped
-    /// on the way in, which bounds self-oscillation without a branch.
+    /// `g` is the TPT one-pole coefficient (`0.0..1.0`), `k` the resonance
+    /// coefficient (`0.0..=4.0`). The loop drive is soft-clipped to bound
+    /// self-oscillation.
     #[inline(always)]
     pub fn process(&mut self, input: f32, g: f32, k: f32) -> f32 {
-        // Feedback from the last pole, with a little soft saturation. The
-        // one-sample delay is the classic ladder approximation and is stable
-        // for the whole useful range.
-        let feedback = self.s[3] * k;
-        let u = soft_clip(input - feedback);
+        // Each pole is y = g*x + (1-g)*s, so the last pole is g^4*u + state_out.
+        // Solve the small-signal loop against that *current* output. Using
+        // s[3] instead feeds back the integrator's near-Nyquist state swing.
+        let g2 = g * g;
+        let g4 = g2 * g2;
+        let state_out = (1.0 - g) * (self.s[3] + g * (self.s[2] + g * (self.s[1] + g * self.s[0])));
+
+        // With loop gain K, the small-signal poles in cutoff-normalized
+        // analog coordinates satisfy (1+p)^4 = -K. The rightmost pair crosses
+        // the imaginary axis at K=4, p=±j, so the bilinear transform puts
+        // onset at the programmed cutoff for any fixed g, not at Nyquist.
+        let loop_gain = k * (1.0 / 0.9);
+        // The cubic has slope 1.5, so the linear loop is u = 1.5*input - K*y3.
+        // Divide the solved drive by 1.5 before clipping to retain that
+        // linearization and bound u without an iterative nonlinear solve.
+        let u = soft_clip((input - (2.0 / 3.0) * loop_gain * state_out) / (1.0 + loop_gain * g4));
 
         // Four TPT one-poles. `g` here is already G = g/(1+g).
         let v0 = (u - self.s[0]) * g;
@@ -50,7 +61,7 @@ impl Ladder {
         let y3 = v3 + self.s[3];
         self.s[3] = y3 + v3;
 
-        // A touch of output saturation keeps self-oscillation bounded.
+        // Keep the output in range while the poles ring.
         soft_clip(y3)
     }
 }
@@ -91,8 +102,7 @@ impl DcBlocker {
     }
 }
 
-/// Map a resonance knob `0.0..=1.0` to ladder feedback. The last ~10 % is the
-/// self-oscillation region, matching the SH-101's "resonance to self-osc".
+/// Map a resonance knob `0.0..=1.0` to the ladder's `k` coefficient.
 #[inline(always)]
 pub fn resonance_feedback(resonance: f32) -> f32 {
     clamp(resonance, 0.0, 1.0) * 4.0
@@ -146,20 +156,95 @@ mod tests {
     }
 
     #[test]
+    fn max_modulated_cutoff_stays_quiet_below_self_oscillation() {
+        // Voice::sample can hit this clamp with envelope/LFO modulation even
+        // though tpt_g alone does not go this high. A small impulse seeds the
+        // old Nyquist mode; a full-scale impulse also exercises saturation.
+        for res in [0.25, 0.85] {
+            for impulse in [1.0e-3, 1.0] {
+                let mut filt = Ladder::default();
+                let k = resonance_feedback(res);
+                let mut tail_peak = 0.0f32;
+                for i in 0..48_000 {
+                    let y = filt.process(if i == 0 { impulse } else { 0.0 }, 0.995, k);
+                    assert!(y.is_finite());
+                    if i >= 47_000 {
+                        tail_peak = tail_peak.max(y.abs());
+                    }
+                }
+                assert!(
+                    tail_peak < 1.0e-4,
+                    "res {res} impulse {impulse}: tail peak {tail_peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_cutoff_still_passes_highs_with_resonance() {
+        let mut filt = Ladder::default();
+        let g = tpt_g(20_000.0, SAMPLE_RATE);
+        let k = resonance_feedback(0.25);
+        let amplitude = 0.001;
+        let samples = 2_400;
+        let mut in_phase = 0.0f32;
+        let mut quadrature = 0.0f32;
+        let mut energy = 0.0f32;
+        for i in 0..2 * samples {
+            // The 18 kHz tone repeats every eight samples at 48 kHz.
+            let phase = core::f32::consts::TAU * (i % 8) as f32 * (18_000.0 / SAMPLE_RATE);
+            let sin = libm::sinf(phase);
+            let y = filt.process(amplitude * sin, g, k);
+            if i >= samples {
+                in_phase += y * sin;
+                quadrature += y * libm::cosf(phase);
+                energy += y * y;
+            }
+        }
+        // Project onto the input tone; a high output peak alone could be an
+        // unrelated oscillation. Require gain and negligible off-tone energy.
+        let input_energy = 0.5 * amplitude * amplitude * samples as f32;
+        let tone_energy = (2.0 / samples as f32) * (in_phase * in_phase + quadrature * quadrature);
+        assert!(
+            tone_energy > input_energy,
+            "18 kHz tone energy {tone_energy}"
+        );
+        assert!(
+            tone_energy > 0.99 * energy,
+            "tone {tone_energy}, total {energy}"
+        );
+    }
+
+    #[test]
     fn self_oscillation_is_bounded() {
         let mut filt = Ladder::default();
         let g = tpt_g(200.0, SAMPLE_RATE);
         let k = resonance_feedback(1.0);
         let mut peak = 0.0f32;
+        let mut tail_peak = 0.0f32;
+        let mut crossings = 0;
+        let mut prev = 0.0f32;
         for i in 0..96_000 {
             // A tiny impulse gives the resonant pole something to grow from,
             // standing in for thermal noise in the analog circuit.
             let x = if i == 0 { 1.0e-3 } else { 0.0 };
             let y = filt.process(x, g, k);
             peak = peak.max(y.abs());
+            if i >= 48_000 {
+                tail_peak = tail_peak.max(y.abs());
+                crossings += usize::from((prev < 0.0) != (y < 0.0));
+            }
+            prev = y;
         }
-        assert!(peak > 0.3, "should self-oscillate, peak {peak}");
+        assert!(
+            tail_peak > 0.3,
+            "should sustain self-oscillation, tail peak {tail_peak}"
+        );
         assert!(peak <= 1.01, "must stay bounded, peak {peak}");
+        assert!(
+            (380..=420).contains(&crossings),
+            "expected ~200 Hz, {crossings} crossings/s"
+        );
     }
 
     #[test]

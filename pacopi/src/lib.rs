@@ -24,16 +24,20 @@
 extern crate std;
 
 pub mod bank;
-#[cfg(feature = "rp2350")]
-pub mod display;
+#[cfg(any(feature = "rp2350", test))]
+mod display;
 pub mod dsp;
+#[cfg(all(test, not(feature = "rp2350")))]
+mod flash_record;
 #[cfg(feature = "rp2350")]
 pub mod flash_store;
 pub mod input;
 pub mod lamps;
-#[cfg(feature = "rp2350")]
-pub mod leds;
+#[cfg(any(feature = "rp2350", test))]
+mod leds;
 pub mod output;
+#[cfg(any(feature = "rp2350", test))]
+pub mod panel_i2c;
 pub mod params;
 pub mod sequence;
 #[cfg(all(feature = "sim", not(target_os = "none")))]

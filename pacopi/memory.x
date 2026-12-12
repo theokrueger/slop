@@ -57,5 +57,10 @@ SECTIONS {
 
 } INSERT AFTER .uninit;
 
+/* The inserted FLASH section moves `.`; anchor these Cortex-M-RT RAM
+ * boundaries to the aligned end of .uninit instead. */
+__sheap = __euninit;
+_stack_end = __euninit;
+
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
 PROVIDE(end_to_start = __start_block_addr - __end_block_addr);

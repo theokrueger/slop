@@ -19,30 +19,31 @@
 //! | `GET /bank.json` | the bank as human-readable JSON |
 //!
 //! Threads: one audio thread renders blocks into a bounded ring, one control
-//! thread ticks at 1 kHz, and the accept loop spawns a short-lived thread per
-//! connection. No async runtime, no `serde`, no extra crates.
+//! thread ticks at 1 kHz, and the accept loop spawns a bounded number of
+//! connection workers. No async runtime, no `serde`, no extra crates.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use crate::bank::{Bank, GlobalSettings};
+use crate::bank::{BPM_MAX, BPM_MIN, Bank, GlobalSettings};
 use crate::dsp::{SAMPLE_RATE, dac_to_i16};
 use crate::input::{
     ButtonId, ControlGroup, KEY_COUNT, KnobId, PanelState, SEQUENCER_MEASURES, SEQUENCER_STEPS,
     STEP_BUTTONS, SwitchId, SwitchPosition, key_is_black, key_name, sim_input::SimInput,
 };
-use crate::output::{Output, OutputState, sim_output::SimOutput};
+use crate::output::sim_output::{SimOutput, encode_pcm_le, wav_header};
+use crate::output::{Output, OutputState};
 use crate::params::ParamId;
 use crate::sequence::SEQ_STEPS;
-use crate::state::{CONTROL_RATE, State};
+use crate::state::{Arp, CONTROL_RATE, Keys, State};
 
 /// Default listen address: every interface, port 8080.
 pub const DEFAULT_ADDR: &str = "0.0.0.0:8080";
@@ -59,7 +60,12 @@ const RING_SAMPLES: usize = 4096;
 /// Default bank file next to the simulator.
 pub const BANK_FILE: &str = "pacopi.bank";
 
+const MAX_CONNECTIONS: usize = 32;
+// Leave some connection workers available for panel requests.
+const MAX_AUDIO_CLIENTS: usize = 16;
+const MAX_HEADER_BYTES: usize = 8192;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PAGE: &str = include_str!("page.html");
 /// Generated PCB placement in millimetres, with the board origin at top-left.
 const BOARD_LAYOUT: &str = include_str!("board_layout.json");
@@ -122,12 +128,17 @@ pub fn run_with_bank(addr: &str, bank_path: Option<PathBuf>) -> io::Result<()> {
     std::println!("pacopi sim: listening on {addr} -> http://127.0.0.1:{port}  (Ctrl-C to stop)");
     std::println!("audio: http://127.0.0.1:{port}/audio.wav");
 
+    let connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = stream?;
+        let Some(connection) = ClientSlot::try_acquire(&connections, MAX_CONNECTIONS) else {
+            continue;
+        };
         let sim = Arc::clone(&sim);
         let ring = Arc::clone(&ring);
         let clients = Arc::clone(&clients);
         std::thread::spawn(move || {
+            let _connection = connection;
             let _ = stream.set_nodelay(true);
             match handle_conn(stream, sim, ring, clients) {
                 Err(err)
@@ -143,6 +154,33 @@ pub fn run_with_bank(addr: &str, bank_path: Option<PathBuf>) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Count a connection only for the lifetime of its worker or audio stream.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn try_acquire(count: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut active = count.load(Ordering::Relaxed);
+        while active < limit {
+            match count.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(count))),
+                Err(actual) => active = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The live instrument.
@@ -163,15 +201,9 @@ struct Sim {
 impl Sim {
     fn new(bank_path: Option<PathBuf>) -> Self {
         let (bank, load_note) = load_bank(bank_path.as_deref());
-        let mut input = crate::input::Input::new(SimInput::with_patch(&bank.patches[0]));
-        input
-            .backend_mut()
-            .set_knob(KnobId::Master, bank.global.master_volume);
-        input.backend_mut().set_knob(
-            KnobId::Bpm,
-            (bank.global.bpm - crate::bank::BPM_MIN)
-                / (crate::bank::BPM_MAX - crate::bank::BPM_MIN),
-        );
+        let mut backend = SimInput::with_patch(&bank.patches[0]);
+        sync_global_knobs(&mut backend, bank.global);
+        let mut input = crate::input::Input::new(backend);
         let mut state = State::with_bank(bank);
         let panel = input.update();
         state.note_panel_synced(panel);
@@ -192,7 +224,15 @@ impl Sim {
 
     /// One control tick. `dt = 0` processes edges without advancing time.
     fn tick(&mut self, dt: f32) {
-        let panel = self.input.update();
+        let mut panel = self.input.update();
+        if panel.buttons.is_pressed(ButtonId::Load)
+            && !self.state.panel.buttons.is_pressed(ButtonId::Load)
+        {
+            // Unlike the hardware, the simulator can move its Master/BPM pots.
+            // Do it before State reads them, so they don't overwrite the recall.
+            sync_global_knobs(self.input.backend_mut(), self.state.saved.global);
+            panel = self.input.update();
+        }
         self.state.tick(panel, dt);
 
         self.sync_epoch_now();
@@ -225,9 +265,7 @@ impl Sim {
             return;
         };
         let bytes = self.state.bank.to_bytes();
-        let tmp = path.with_extension("bank.tmp");
-        let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
-        match result {
+        match save_bank(path, &bytes) {
             Ok(()) => std::println!("sim: saved {} ({} bytes)", path.display(), bytes.len()),
             Err(err) => std::eprintln!("sim: could not save {}: {err}", path.display()),
         }
@@ -304,10 +342,10 @@ impl Sim {
                 return;
             }
             "master" => {
-                if let Ok(v) = value.parse::<f32>() {
-                    self.input
-                        .backend_mut()
-                        .set_knob(KnobId::Master, v.clamp(0.0, 1.0));
+                if let Ok(v) = value.parse::<f32>()
+                    && v.is_finite()
+                {
+                    self.input.backend_mut().set_knob(KnobId::Master, v);
                 }
                 return;
             }
@@ -337,6 +375,9 @@ impl Sim {
             }
             "panic" => {
                 self.input.backend_mut().release_all_buttons();
+                // Releasing physical keys alone leaves a HOLD chord latched.
+                self.state.keys = Keys::default();
+                self.state.arp = Arp::default();
                 return;
             }
             _ => {}
@@ -356,8 +397,12 @@ impl Sim {
                 });
                 if let Some(knob) = knob
                     && let Ok(position) = value.parse::<f32>()
+                    && position.is_finite()
                 {
                     self.input.backend_mut().set_knob(knob, position);
+                    if let Some(param) = knob.param() {
+                        self.state.arm_virtual_pot(param);
+                    }
                 }
             }
             "switch" => {
@@ -465,8 +510,37 @@ impl Sim {
     }
 }
 
+fn sync_global_knobs(input: &mut SimInput, global: GlobalSettings) {
+    input.set_knob(KnobId::Master, global.master_volume);
+    input.set_knob(KnobId::Bpm, (global.bpm - BPM_MIN) / (BPM_MAX - BPM_MIN));
+}
+
+/// Write a new file beside the bank, then replace it in one rename.
+fn save_bank(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(std::format!(".pacopi-bank-{}-{id}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Load a bank, falling back to the factory image.
-fn load_bank(path: Option<&std::path::Path>) -> (Bank, String) {
+fn load_bank(path: Option<&Path>) -> (Bank, String) {
     let Some(path) = path else {
         return (Bank::factory(), "sim: using factory bank".to_string());
     };
@@ -530,55 +604,72 @@ fn control_loop(sim: Arc<Mutex<Sim>>) {
     }
 }
 
-/// Bounded PCM ring shared by the audio thread and WAV clients.
+/// Bounded PCM history shared by the audio thread and WAV clients.
 struct AudioRing {
-    buffer: Mutex<VecDeque<i16>>,
+    buffer: Mutex<AudioBuffer>,
     ready: Condvar,
     capacity: usize,
 }
 
+struct AudioBuffer {
+    samples: VecDeque<i16>,
+    /// Absolute sample number of the next write.
+    next: u64,
+}
+
+/// Absolute sample number of a client's next read.
+struct AudioCursor(u64);
+
 impl AudioRing {
     fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
         Self {
-            buffer: Mutex::new(VecDeque::with_capacity(capacity)),
+            buffer: Mutex::new(AudioBuffer {
+                samples: VecDeque::with_capacity(capacity),
+                next: 0,
+            }),
             ready: Condvar::new(),
             capacity,
         }
     }
 
-    fn clear(&self) {
-        self.buffer.lock().unwrap().clear();
+    /// Join at the live edge, without replaying any previous client's backlog.
+    fn subscribe(&self) -> AudioCursor {
+        AudioCursor(self.buffer.lock().unwrap().next)
     }
 
     fn push_codes(&self, codes: &[u16]) {
         let mut buffer = self.buffer.lock().unwrap();
         for code in codes {
-            if buffer.len() >= self.capacity {
-                buffer.pop_front();
+            if buffer.samples.len() == self.capacity {
+                buffer.samples.pop_front();
             }
-            buffer.push_back(dac_to_i16(*code));
+            buffer.samples.push_back(dac_to_i16(*code));
         }
+        buffer.next += codes.len() as u64;
         self.ready.notify_all();
     }
 
-    /// Pop up to `max` samples, waiting up to `timeout` for the first one.
-    fn pop(&self, out: &mut Vec<i16>, max: usize, timeout: Duration) -> bool {
-        out.clear();
-        let mut buffer = self.buffer.lock().unwrap();
-        if buffer.is_empty() {
-            let (next, _) = self
-                .ready
-                .wait_timeout(buffer, timeout)
-                .unwrap_or_else(|e| e.into_inner());
-            buffer = next;
+    /// Read at the client's cursor. If it fell behind, skip only the samples
+    /// already overwritten by the producer. Other clients are unaffected.
+    fn read(&self, cursor: &mut AudioCursor, out: &mut [i16], timeout: Duration) -> usize {
+        let buffer = self.buffer.lock().unwrap();
+        let (buffer, _) = self
+            .ready
+            .wait_timeout_while(buffer, timeout, |buffer| cursor.0 == buffer.next)
+            .unwrap();
+        let oldest = buffer.next - buffer.samples.len() as u64;
+        cursor.0 = cursor.0.max(oldest);
+        let start = (cursor.0 - oldest) as usize;
+        let len = out.len().min(buffer.samples.len() - start);
+        for (dst, sample) in out[..len]
+            .iter_mut()
+            .zip(buffer.samples.range(start..start + len))
+        {
+            *dst = *sample;
         }
-        while out.len() < max {
-            match buffer.pop_front() {
-                Some(sample) => out.push(sample),
-                None => break,
-            }
-        }
-        !out.is_empty()
+        cursor.0 += len as u64;
+        len
     }
 }
 
@@ -612,6 +703,33 @@ fn audio_loop(sim: Arc<Mutex<Sim>>, ring: Arc<AudioRing>, clients: Arc<AtomicUsi
     }
 }
 
+/// Read just one complete HTTP header block under a single time budget.
+fn read_headers<'a>(
+    stream: &mut TcpStream,
+    buf: &'a mut [u8],
+    deadline: Instant,
+) -> io::Result<Option<&'a [u8]>> {
+    let mut used: usize = 0;
+    while used < buf.len() {
+        stream.set_read_timeout(Some(time_remaining(deadline)?))?;
+        match stream.read(&mut buf[used..]) {
+            Ok(0) if used == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                // The terminator can start in the previous read.
+                let start = used.saturating_sub(3);
+                used += n;
+                if let Some(end) = buf[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok(Some(&buf[..start + end + 4]));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
 /// One request per connection; `Connection: close` keeps bookkeeping trivial.
 fn handle_conn(
     mut stream: TcpStream,
@@ -619,17 +737,42 @@ fn handle_conn(
     ring: Arc<AudioRing>,
     clients: Arc<AtomicUsize>,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    let mut buf = [0u8; 4096];
-    let read = stream.read(&mut buf)?;
-    if read == 0 {
-        return Ok(());
-    }
-    let request = String::from_utf8_lossy(&buf[..read]);
-    let line = request.lines().next().unwrap_or_default();
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or("/");
+    let mut buf = [0u8; MAX_HEADER_BYTES];
+    let headers = match read_headers(&mut stream, &mut buf, Instant::now() + READ_TIMEOUT) {
+        Ok(Some(headers)) => headers,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            let (status, message) = match err.kind() {
+                io::ErrorKind::InvalidData => {
+                    ("431 Request Header Fields Too Large", "headers too large\n")
+                }
+                io::ErrorKind::UnexpectedEof => ("400 Bad Request", "incomplete headers\n"),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    ("408 Request Timeout", "request timed out\n")
+                }
+                _ => return Err(err),
+            };
+            return respond(&mut stream, status, TEXT, message.as_bytes());
+        }
+    };
+    let line_end = headers.windows(2).position(|w| w == b"\r\n").unwrap();
+    let mut parts = core::str::from_utf8(&headers[..line_end])
+        .unwrap_or_default()
+        .split(' ');
+    let method = parts.next().filter(|method| !method.is_empty());
+    let target = parts
+        .next()
+        .filter(|target| target.starts_with('/') && !target.bytes().any(|b| b.is_ascii_control()));
+    let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
+        (method, target, parts.next(), parts.next())
+    else {
+        return respond(
+            &mut stream,
+            "400 Bad Request",
+            TEXT,
+            b"invalid request line\n",
+        );
+    };
     if method != "GET" {
         return respond(&mut stream, "405 Method Not Allowed", TEXT, b"only GET\n");
     }
@@ -679,43 +822,67 @@ fn stream_audio(
     ring: Arc<AudioRing>,
     clients: Arc<AtomicUsize>,
 ) -> io::Result<()> {
-    let first = clients.fetch_add(1, Ordering::SeqCst) == 0;
-    if first {
-        ring.clear();
-    }
+    let mut cursor = ring.subscribe();
+    let Some(_client) = ClientSlot::try_acquire(&clients, MAX_AUDIO_CLIENTS) else {
+        return respond(
+            &mut stream,
+            "503 Service Unavailable",
+            TEXT,
+            b"too many audio clients\n",
+        );
+    };
+    write_parts(
+        &mut stream,
+        &[b"HTTP/1.1 200 OK\r\n\
+           Content-Type: audio/wav\r\n\
+           Cache-Control: no-store\r\n\
+           Transfer-Encoding: chunked\r\n\
+           Connection: close\r\n\r\n"],
+    )?;
+    // The WAV header is body bytes, so it must be a chunk too.
+    write_chunk(&mut stream, &wav_header(SAMPLE_RATE as u32, None))?;
 
-    let result = (|| -> io::Result<()> {
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: audio/wav\r\n\
-             Cache-Control: no-store\r\n\
-             Transfer-Encoding: chunked\r\n\
-             Connection: close\r\n\r\n"
-        )?;
-        // The WAV header is body bytes, so it must be a chunk too.
-        let header = crate::output::sim_output::wav_header(SAMPLE_RATE as u32, None);
-        write!(stream, "{:X}\r\n", header.len())?;
-        stream.write_all(&header)?;
-        stream.write_all(b"\r\n")?;
-
-        let mut pcm = Vec::with_capacity(512);
-        let mut bytes = Vec::with_capacity(1024);
-        loop {
-            if !ring.pop(&mut pcm, 512, Duration::from_millis(150)) {
-                continue;
-            }
-            bytes.clear();
-            for sample in &pcm {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            write!(stream, "{:X}\r\n", bytes.len())?;
-            stream.write_all(&bytes)?;
-            stream.write_all(b"\r\n")?;
+    let mut pcm = [0; AUDIO_BLOCK];
+    let mut bytes = [0; 2 * AUDIO_BLOCK];
+    loop {
+        let n = ring.read(&mut cursor, &mut pcm, Duration::from_millis(150));
+        if n != 0 {
+            write_chunk(&mut stream, encode_pcm_le(&pcm[..n], &mut bytes))?;
         }
-    })();
-    clients.fetch_sub(1, Ordering::SeqCst);
-    result
+    }
+}
+
+fn write_chunk(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+    const HEADER_SIZE: usize = 2 * size_of::<usize>() + 2;
+    let mut header = [0; HEADER_SIZE];
+    let mut remaining = &mut header[..];
+    write!(remaining, "{:X}\r\n", body.len())?;
+    let len = HEADER_SIZE - remaining.len();
+    write_parts(stream, &[&header[..len], body, b"\r\n"])
+}
+
+fn time_remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// One deadline for a whole response (or for one chunk of a live stream).
+fn write_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    for mut part in parts.iter().copied() {
+        while !part.is_empty() {
+            stream.set_write_timeout(Some(time_remaining(deadline)?))?;
+            match stream.write(part) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => part = &part[n..],
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn respond(
@@ -724,31 +891,27 @@ fn respond(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    write!(
-        stream,
+    let header = std::format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    );
+    write_parts(stream, &[header.as_bytes(), body])
 }
 
 fn respond_download(stream: &mut TcpStream, name: &str, body: &[u8]) -> io::Result<()> {
-    write!(
-        stream,
+    let header = std::format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: {OCTET}\r\n\
          Content-Length: {}\r\n\
          Content-Disposition: attachment; filename=\"{name}\"\r\n\
          Connection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    );
+    write_parts(stream, &[header.as_bytes(), body])
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,7 +1416,6 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use std::vec::Vec;
 
     fn pipeline() -> (Sim, String) {
         let mut sim = Sim::new(None);
@@ -1363,26 +1525,77 @@ mod tests {
 
     #[test]
     fn save_and_load_persist_to_a_temporary_bank() {
-        let path = std::env::temp_dir().join(std::format!(
-            "pacopi-test-{}-{}.bank",
+        let dir = std::env::temp_dir().join(std::format!(
+            "pacopi-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.bank");
         let mut sim = Sim::new(Some(path.clone()));
-        sim.tick(0.0);
-        sim.state.bank.patches[0].set(ParamId::Cutoff, 0.125);
-        sim.state.save_requested = true;
-        sim.tick(0.001);
+        sim.apply_control("knob.cutoff=0.5&save=1");
         assert!(path.exists(), "bank file was not written");
+        sim.apply_control("knob.cutoff=0.125&save=1");
 
-        let mut loaded = Sim::new(Some(path.clone()));
-        loaded.tick(0.0);
+        let loaded = Sim::new(Some(path));
         assert_eq!(loaded.state.bank.patches[0].get(ParamId::Cutoff), 0.125);
-        let _ = std::fs::remove_file(path);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_restores_the_virtual_global_knobs_on_the_press_edge() {
+        let (mut sim, _) = pipeline();
+        sim.apply_control("master=0.3&knob.bpm=0.62&save=1");
+        let saved = sim.state.saved.global;
+        sim.apply_control("master=0.9&knob.bpm=0.2");
+        assert_ne!(sim.state.bank.global, saved);
+
+        sim.apply_control("button.load=1");
+        assert_eq!(sim.state.bank.global, saved);
+        assert_eq!(sim.output.state().master_volume, saved.master_volume);
+        assert_eq!(sim.panel().knobs.normalized(KnobId::Master), 0.3);
+        assert_eq!(sim.panel().knobs.normalized(KnobId::Bpm), 0.62);
+
+        // Holding LOAD doesn't continually undo edits.
+        sim.apply_control("master=0.5");
+        assert_eq!(sim.state.bank.global.master_volume, 0.5);
+        sim.apply_control("button.load=0");
+        sim.apply_control("load=1");
+        sim.tick(1.0 / CONTROL_RATE);
+        assert_eq!(sim.state.bank.global, saved);
+    }
+
+    #[test]
+    fn small_virtual_pot_edits_take_effect_after_load() {
+        let (mut sim, _) = pipeline();
+        sim.apply_control("knob.cutoff=0.5&save=1");
+        sim.apply_control("knob.cutoff=0.75");
+        sim.apply_control("load=1");
+        assert_eq!(sim.state.patch().get(ParamId::Cutoff), 0.5);
+
+        sim.apply_control("knob.cutoff=0.501");
+        assert_eq!(sim.state.patch().get(ParamId::Cutoff), 0.501);
+    }
+
+    #[test]
+    fn panic_releases_the_held_arp_chord_without_flipping_switches() {
+        let (mut sim, _) = pipeline();
+        sim.apply_control("switch.hold=on&switch.arp-enabled=on&key.key3=1");
+        sim.apply_control("key.key3=0");
+        sim.tick(0.2);
+        assert!(sim.state.arp.gate_ticks > 0);
+        assert_eq!(sim.output.state().active_voices(), 1);
+
+        sim.apply_control("panic=1");
+        sim.tick(0.2);
+        assert!(sim.state.keys.is_empty());
+        assert_eq!(sim.state.arp.gate_ticks, 0);
+        assert_eq!(sim.output.state().active_voices(), 0);
+        assert!(sim.output.state().arp && sim.output.state().hold);
     }
 
     #[test]
@@ -1396,14 +1609,105 @@ mod tests {
     }
 
     #[test]
-    fn audio_ring_drops_old_samples_when_full() {
+    fn audio_ring_broadcasts_without_consuming_other_clients_samples() {
         let ring = AudioRing::new(4);
-        ring.push_codes(&[0, 1, 2, 3, 4, 5]);
-        let mut out = Vec::new();
-        assert!(ring.pop(&mut out, 10, Duration::from_millis(0)));
-        assert_eq!(out.len(), 4);
-        assert_eq!(out[0], dac_to_i16(2));
-        assert_eq!(out[3], dac_to_i16(5));
+        let mut fast = ring.subscribe();
+        let mut slow = ring.subscribe();
+        ring.push_codes(&[2049, 2050, 2051]);
+
+        let mut out = [0; 4];
+        assert_eq!(ring.read(&mut fast, &mut out[..2], Duration::ZERO), 2);
+        assert_eq!(&out[..2], &[16, 32]);
+        assert_eq!(ring.read(&mut slow, &mut out, Duration::ZERO), 3);
+        assert_eq!(&out[..3], &[16, 32, 48]);
+        assert_eq!(ring.read(&mut fast, &mut out, Duration::ZERO), 1);
+        assert_eq!(out[0], 48);
+    }
+
+    #[test]
+    fn audio_ring_skips_overwritten_samples_and_new_clients_start_live() {
+        let ring = AudioRing::new(4);
+        let mut slow = ring.subscribe();
+        ring.push_codes(&[2049, 2050, 2051, 2052, 2053, 2054]);
+        let mut new = ring.subscribe();
+        let mut out = [0; 4];
+        assert_eq!(ring.read(&mut new, &mut out, Duration::ZERO), 0);
+        assert_eq!(ring.read(&mut slow, &mut out, Duration::ZERO), 4);
+        assert_eq!(out, [48, 64, 80, 96]);
+
+        ring.push_codes(&[2055]);
+        for cursor in [&mut slow, &mut new] {
+            assert_eq!(ring.read(cursor, &mut out, Duration::ZERO), 1);
+            assert_eq!(out[0], 112);
+        }
+    }
+
+    fn http_connection() -> (TcpStream, std::thread::JoinHandle<io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || {
+            handle_conn(
+                server,
+                Arc::new(Mutex::new(Sim::new(None))),
+                Arc::new(AudioRing::new(RING_SAMPLES)),
+                Arc::new(AtomicUsize::new(0)),
+            )
+        });
+        (client, worker)
+    }
+
+    #[test]
+    fn http_waits_for_complete_headers_even_across_tcp_reads() {
+        let (mut client, worker) = http_connection();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r")
+            .unwrap();
+        let err = client.read(&mut [0]).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.write_all(b"\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with("\r\n\r\nok\n"));
+    }
+
+    #[test]
+    fn http_rejects_oversized_incomplete_and_stalled_headers() {
+        let oversized = [b'a'; MAX_HEADER_BYTES];
+        let incomplete = b"GET /control?master=0 HTTP/1.1\r\n";
+        for (request, close_write, status) in [
+            (&oversized[..], true, "431"),
+            (&incomplete[..], true, "400"),
+            (&incomplete[..], false, "408"),
+        ] {
+            let (mut client, worker) = http_connection();
+            client.write_all(request).unwrap();
+            if close_write {
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(
+                response.starts_with(&std::format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+        }
     }
 
     #[test]

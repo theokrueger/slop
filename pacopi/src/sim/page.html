@@ -648,41 +648,68 @@
 "use strict";
 
 // ---------------------------------------------------------------------------
-// transport: coalesce slider motion into absolute control values
+// transport: serialize control requests; coalesce only continuous knob motion
 // ---------------------------------------------------------------------------
-const pending = new Map();
-const localUntil = new Map();
+const pendingKnobs = new Map();
+const localChanges = new Map();
 const LOCAL_GRACE_MS = 350;
-let inFlight = false;
-let scheduled = false;
+let controlTail = Promise.resolve();
+let queuedControls = 0;
+let knobFramePending = false;
 let lastTicks = -1;
 let statusOk = false;
 
-function queue(control, value) {
-  pending.set(control, String(value));
-  localUntil.set(control, performance.now() + LOCAL_GRACE_MS);
-  schedule();
+function localChange(control, value) {
+  // Old snapshots must not undo a local change while its request is queued.
+  const change = { control, value, until: Infinity };
+  localChanges.set(control, change);
+  return change;
 }
 function locallyFresh(control) {
-  return (localUntil.get(control) ?? 0) > performance.now();
+  return (localChanges.get(control)?.until ?? 0) > performance.now();
 }
-function schedule() {
-  if (scheduled) return;
-  scheduled = true;
-  requestAnimationFrame(flush);
+function queueKnob(name, value) {
+  const control = `knob.${name}`;
+  pendingKnobs.set(control, localChange(control, value));
+  scheduleKnobs();
 }
-function flush() {
-  scheduled = false;
-  if (inFlight || pending.size === 0) return;
+function scheduleKnobs() {
+  if (queuedControls || knobFramePending || !pendingKnobs.size) return;
+  knobFramePending = true;
+  requestAnimationFrame(() => {
+    knobFramePending = false;
+    if (!queuedControls) flushKnobs();
+  });
+}
+function flushKnobs() {
+  if (!pendingKnobs.size) return;
+  enqueueControls([...pendingKnobs.values()]);
+  pendingKnobs.clear();
+}
+function queueControl(control, value) {
+  flushKnobs(); // Do not let later knob motion replace values before this edit.
+  // The server samples input after applying the query. Keep edges and step
+  // edits in separate requests so each edit sees the preceding edges.
+  return enqueueControls([localChange(control, value)]);
+}
+function enqueueControls(changes) {
   const params = new URLSearchParams();
-  for (const [k, v] of pending) params.set(k, v);
-  pending.clear();
-  inFlight = true;
-  fetch("/control?" + params)
-    .then((r) => r.json())
-    .then(apply)
-    .catch(() => setStatus(false))
-    .finally(() => { inFlight = false; if (pending.size) schedule(); });
+  for (const { control, value } of changes) params.set(control, value);
+  queuedControls++;
+  controlTail = controlTail.then(async () => {
+    try {
+      const r = await fetch("/control?" + params);
+      apply(await r.json());
+    } catch {
+      setStatus(false);
+    } finally {
+      const until = performance.now() + LOCAL_GRACE_MS;
+      for (const change of changes) change.until = until;
+      queuedControls--;
+      scheduleKnobs();
+    }
+  });
+  return controlTail;
 }
 
 function setStatus(ok) {
@@ -692,21 +719,9 @@ function setStatus(ok) {
   el.className = ok ? "status-ok" : "status-bad";
 }
 
-async function sendNow(params) {
-  const q = new URLSearchParams(params);
-  try {
-    const r = await fetch("/control?" + q);
-    const json = await r.json();
-    apply(json);
-    setStatus(true);
-    return json;
-  } catch {
-    setStatus(false);
-  }
-}
 async function pulse(button) {
-  await sendNow({ [`button.${button}`]: "1" });
-  setTimeout(() => sendNow({ [`button.${button}`]: "0" }), 45);
+  await queueControl(`button.${button}`, 1);
+  setTimeout(() => queueControl(`button.${button}`, 0), 45);
 }
 async function refresh() {
   try {
@@ -885,7 +900,10 @@ function makePot(board, p, spec) {
     norm = clamp01(Number.isFinite(v) ? v : 0);
     if (detents) norm = snap(norm);
     setVisual();
-    if (send) queue(`knob.${spec.name}`, norm);
+    if (send) {
+      if (detents) queueControl(`knob.${spec.name}`, norm);
+      else queueKnob(spec.name, norm);
+    }
     readout();
   };
   const fromEvent = (e) => {
@@ -963,7 +981,7 @@ function makeSwitch(board, p, spec) {
     value.textContent = text;
     body.setAttribute("aria-valuenow", String(index));
     body.setAttribute("aria-valuetext", text);
-    if (send) queue(`knob.${spec.name}`, index / Math.max(1, options.length - 1));
+    if (send) queueControl(`knob.${spec.name}`, index / Math.max(1, options.length - 1));
     showReadout(`${p.ref} · ${p.label} · ${text}`);
   };
   body.addEventListener("pointerenter", () => showReadout(`${p.ref} · ${p.label} · ${options[index] ?? ""}`));
@@ -983,12 +1001,12 @@ function makeKey(board, k) {
     e.preventDefault();
     if (div.classList.contains("on")) return;
     div.classList.add("on");
-    queue(`key.${k.name}`, 1);
+    queueControl(`key.${k.name}`, 1);
   };
   const up = () => {
     if (!div.classList.contains("on")) return;
     div.classList.remove("on");
-    queue(`key.${k.name}`, 0);
+    queueControl(`key.${k.name}`, 0);
   };
   div.addEventListener("pointerdown", down);
   div.addEventListener("pointerup", up);
@@ -1009,7 +1027,7 @@ function makeStep(board, s) {
   placeCenter(key, s.cx, s.cy, s.w, s.h);
   key.title = `${s.label} · toggles the focused key`;
   key.setAttribute("aria-label", s.label);
-  key.addEventListener("click", () => sendNow({ step: s.i }));
+  key.addEventListener("click", () => queueControl("step", s.i));
   stepLeds[s.i] = led;
   board.append(led, label, key);
 }
@@ -1021,13 +1039,13 @@ function bindHostButton(btn, name) {
     if (held) return;
     held = true;
     btn.classList.add("down");
-    sendNow({ [`button.${name}`]: 1 });
+    queueControl(`button.${name}`, 1);
   };
   const release = () => {
     if (!held) return;
     held = false;
     btn.classList.remove("down");
-    sendNow({ [`button.${name}`]: 0 });
+    queueControl(`button.${name}`, 0);
   };
   btn.addEventListener("pointerdown", press);
   btn.addEventListener("pointerup", release);
@@ -1089,7 +1107,7 @@ function makeOctave(board, o) {
     if (v === octaveCurrent) return;
     octaveUntil = performance.now() + 400;
     setOctaveVisual(v);
-    sendNow({ octave: v });
+    queueControl("octave", v);
     showReadout(`OCTAVE · ${v > 0 ? "+1" : v}`);
   };
   const fromEvent = (e) => {
@@ -1142,8 +1160,8 @@ function makeBender(board, b) {
     pad.style.setProperty("--jy", y);
   };
   const send = () => {
-    queue("knob.bend-x", x);
-    queue("knob.bend-y", y);
+    queueKnob("bend-x", x);
+    queueKnob("bend-y", y);
     showReadout(`BENDER · X ${(x * 2 - 1).toFixed(2)} · Y ${(y * 2 - 1).toFixed(2)}`);
   };
   const fromEvent = (e) => {
@@ -1180,13 +1198,13 @@ function makeBender(board, b) {
     if (pushed) return;
     pushed = true;
     push.classList.add("on");
-    sendNow({ "switch.bend-lfo": "on" });
+    queueControl("switch.bend-lfo", "on");
   };
   const lfoOff = () => {
     if (!pushed) return;
     pushed = false;
     push.classList.remove("on");
-    sendNow({ "switch.bend-lfo": "off" });
+    queueControl("switch.bend-lfo", "off");
   };
   push.addEventListener("pointerdown", lfoOn);
   push.addEventListener("pointerup", lfoOff);
@@ -1242,7 +1260,7 @@ function makePico(board, p) {
   const body = el("div", "pico");
   placeCenter(body, p.cx, p.cy, p.w, p.h);
   body.append(el("span", "pico-name", "PICO 2"),
-              el("span", "pico-sub", "RP2350 · 200 MHz"),
+              el("span", "pico-sub", "RP2350 · 150 MHz"),
               el("div", "pico-usb"));
   body.title = "Raspberry Pi Pico 2 — vertical on the top edge, micro-USB pointing up";
   board.append(body);
@@ -1479,17 +1497,17 @@ function buildSim(panel) {
     const cell = el("div", "cell");
     cell.dataset.slot = i;
     cell.title = `Step ${i + 1}`;
-    cell.addEventListener("click", () => sendNow({ step: i }));
+    cell.addEventListener("click", () => queueControl("step", i));
     grid.append(cell);
     seqCells.set(i, cell);
   }
 
   const len = document.querySelector("#seqLen");
-  len.addEventListener("change", () => sendNow({ "seq.1.length": len.value }));
+  len.addEventListener("change", () => queueControl("seq.1.length", len.value));
   const gate = document.querySelector("#seqGate");
-  gate.addEventListener("input", () => queue("seq.1.gate", gate.value));
+  gate.addEventListener("input", () => queueControl("seq.1.gate", gate.value));
   document.querySelector("#seqClear").addEventListener("click", () => pulse("seq-clear"));
-  document.querySelector("#panic").addEventListener("click", () => sendNow({ panic: 1 }));
+  document.querySelector("#panic").addEventListener("click", () => queueControl("panic", 1));
 
   const select = (host, label, options, value, onchange) => {
     const wrap = document.querySelector(host);
@@ -1510,19 +1528,19 @@ function buildSim(panel) {
   select("#xKeyTranspose", "KEY TRANSPOSE",
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) =>
       [n, ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][n]]),
-    0, (v) => sendNow({ key_transpose: v }));
+    0, (v) => queueControl("key_transpose", v));
 
   select("#xArpMode", "ARP MODE",
     [[0, "UP"], [1, "DOWN"], [2, "UP/DOWN"], [3, "RANDOM"]],
-    0, (v) => sendNow({ arp_mode: v }));
+    0, (v) => queueControl("arp_mode", v));
 
   select("#xArpOct", "ARP OCT",
     [[1, "1"], [2, "2"], [3, "3"], [4, "4"]], 1,
-    (v) => sendNow({ arp_octaves: v }));
+    (v) => queueControl("arp_octaves", v));
 
   select("#xClockDiv", "CLOCK DIV",
     [[1, "1"], [2, "2"], [3, "3"], [4, "4"], [6, "6"], [8, "8"]], 4,
-    (v) => sendNow({ seq_division: v }));
+    (v) => queueControl("seq_division", v));
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,7 +1563,7 @@ function bindComputerKeyboard(panelKeys) {
     const div = keys.get(key.name);
     if (!div || div.classList.contains("on")) return;
     div.classList.add("on");
-    queue(`key.${key.name}`, 1);
+    queueControl(`key.${key.name}`, 1);
     e.preventDefault();
   });
   window.addEventListener("keyup", (e) => {
@@ -1556,13 +1574,13 @@ function bindComputerKeyboard(panelKeys) {
     const div = keys.get(key.name);
     if (!div) return;
     div.classList.remove("on");
-    queue(`key.${key.name}`, 0);
+    queueControl(`key.${key.name}`, 0);
   });
   window.addEventListener("blur", () => {
     for (const [name, div] of keys) {
       if (!div.classList.contains("on")) continue;
       div.classList.remove("on");
-      queue(`key.${name}`, 0);
+      queueControl(`key.${name}`, 0);
     }
   });
 }
@@ -1932,7 +1950,7 @@ async function boot() {
     requestAnimationFrame(loop);
   });
   setInterval(() => {
-    if (inFlight || pending.size > 0) return;
+    if (queuedControls || pendingKnobs.size) return;
     refresh();
   }, 100);
 }

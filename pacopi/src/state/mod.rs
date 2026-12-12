@@ -66,7 +66,8 @@ pub struct VoiceDecision {
     /// Most recent valid note, retained through the release tail.
     pub last_note: u8,
     pub trigger: u32,
-    /// The gate was already open when this note arrived.
+    /// The gate was already open when this note arrived. Retained through
+    /// the note and its release so AUTO portamento does not snap to pitch.
     pub legato: bool,
 }
 
@@ -200,7 +201,7 @@ pub struct Sequencer {
     pub external_ticks: u16,
     /// Sequencer focus key (0..KEY_COUNT), set by the last key press.
     pub focus: usize,
-    /// Per-track gate countdown in control ticks.
+    /// Per-track countdown in control ticks for gates not held by a tie.
     pub gate_ticks: [u32; MAX_VOICES],
     /// Set by each non-tied sequencer onset until a voice decision consumes it.
     pub onsets: [bool; MAX_VOICES],
@@ -233,6 +234,8 @@ pub struct State {
     pub keys: Keys,
     pub arp: Arp,
     pub sequencer: Sequencer,
+    /// Sequencer gates held until the next step or external clock timeout.
+    sequencer_hold_gate: [bool; MAX_VOICES],
 
     /// -1 = L, 0 = M, +1 = H.
     pub transpose: i8,
@@ -262,8 +265,8 @@ pub struct State {
     /// Per-instrument decision for the current tick.
     pub decisions: [VoiceDecision; MAX_VOICES],
 
-    /// Pot positions at the previous tick, for soft takeover.
-    pot_last: [f32; PARAM_COUNT],
+    /// Pot positions when disarmed, for soft takeover.
+    pot_disarm_positions: [f32; PARAM_COUNT],
     /// Whether each pot has "grabbed" its parameter since the last patch load.
     pot_armed: [bool; PARAM_COUNT],
 
@@ -309,13 +312,14 @@ impl State {
             keys: Keys::default(),
             arp: Arp::default(),
             sequencer: Sequencer::default(),
+            sequencer_hold_gate: [false; MAX_VOICES],
             transpose,
             key_transpose,
             octave: 0,
             bend_x: 0.0,
             bend_y: 0.0,
             decisions: [VoiceDecision::default(); MAX_VOICES],
-            pot_last: [0.0; PARAM_COUNT],
+            pot_disarm_positions: [0.0; PARAM_COUNT],
             pot_armed: [false; PARAM_COUNT],
             arp_held_ticks: 0,
             arp_long_fired: false,
@@ -342,16 +346,23 @@ impl State {
     fn sync_pots_disarmed(&mut self) {
         for (index, param) in ParamId::ALL.into_iter().enumerate() {
             let knob = KnobId::from_param(param);
-            self.pot_last[index] = self.panel.knobs.normalized(knob);
+            self.pot_disarm_positions[index] = self.panel.knobs.normalized(knob);
             self.pot_armed[index] = false;
         }
     }
 
-    /// Re-sync the last pot positions from a panel snapshot (used by the
-    /// simulator after it moves its virtual knobs to a recalled patch).
+    /// Disarm takeover using the supplied panel snapshot (e.g. after the
+    /// simulator has moved its virtual knobs to a recalled patch).
     pub fn note_panel_synced(&mut self, panel: PanelState) {
         self.panel = panel;
         self.sync_pots_disarmed();
+    }
+
+    /// Accept an intentional virtual pot edit at the next tick without the
+    /// physical movement threshold. The tick still reads the panel position.
+    #[cfg(feature = "sim")]
+    pub(crate) fn arm_virtual_pot(&mut self, param: ParamId) {
+        self.pot_armed[param.index()] = true;
     }
 
     /// Fold one panel snapshot into the state and advance time by `dt` seconds.
@@ -420,6 +431,7 @@ impl State {
                         self.sequencer.counter = 0;
                         self.sequencer.phase = 0.0;
                         self.sequencer.gate_ticks.fill(0);
+                        self.sequencer_hold_gate.fill(false);
                         self.sequencer.onsets.fill(false);
                         self.sequencer.gates.fill(false);
                         self.sequencer.notes.fill(Step::REST);
@@ -516,17 +528,7 @@ impl State {
 
         // --- clocks --------------------------------------------------------
         let clock_hz = self.clock_hz();
-        if dt > 0.0 {
-            self.sequencer.external_ticks = self.sequencer.external_ticks.saturating_sub(1);
-        }
-        if self.sequencer.external_ticks > 0 {
-            // External edges call `external_sync`; decay gates without moving
-            // the internal phase while the external clock is present.
-            self.advance_sequencer(dt, 0.0);
-            self.sequencer.phase = 0.0;
-        } else {
-            self.advance_sequencer(dt, clock_hz);
-        }
+        self.advance_sequencer(dt, clock_hz);
         self.advance_arp(dt, clock_hz, arp_enabled);
 
         // --- per-instrument decisions --------------------------------------
@@ -540,7 +542,7 @@ impl State {
                 note: Step::REST,
                 last_note: previous.last_note,
                 trigger: previous.trigger,
-                legato: false,
+                legato: previous.legato,
             };
 
             let seq_gate = self.sequencer.playing && self.enabled[i] && self.sequencer.gates[i];
@@ -563,8 +565,11 @@ impl State {
                 decision.last_note = decision.note;
             }
             let repeated_onset = from_sequencer && self.sequencer.onsets[i];
-            if decision.note != previous.note || repeated_onset {
+            let changed_note = decision.note != previous.note || repeated_onset;
+            if changed_note {
                 decision.trigger = previous.trigger.wrapping_add(1);
+            }
+            if decision.gate && (changed_note || !previous.gate) {
                 decision.legato = previous.gate;
             }
             self.sequencer.onsets[i] = false;
@@ -583,10 +588,7 @@ impl State {
         self.transpose = self.bank.global.transpose.min(2) as i8 - 1;
         self.key_transpose = (self.bank.global.key_transpose % 12) as i8;
         self.parameter_epoch = self.parameter_epoch.wrapping_add(1);
-        for (i, param) in ParamId::ALL.into_iter().enumerate() {
-            self.pot_last[i] = self.panel.knobs.normalized(KnobId::from_param(param));
-            self.pot_armed[i] = false;
-        }
+        self.sync_pots_disarmed();
     }
 
     /// Toggle the focused key at one of the 16 steps.
@@ -612,13 +614,13 @@ impl State {
         for (index, param) in ParamId::ALL.into_iter().enumerate() {
             let knob = KnobId::from_param(param);
             let position = self.panel.knobs.normalized(knob);
-            if !self.pot_armed[index] && (position - self.pot_last[index]).abs() > 0.015 {
+            if !self.pot_armed[index] && (position - self.pot_disarm_positions[index]).abs() > 0.015
+            {
                 self.pot_armed[index] = true;
             }
             if self.pot_armed[index] {
                 self.bank.patches[self.selected].set(param, position);
             }
-            self.pot_last[index] = position;
         }
     }
 
@@ -629,8 +631,9 @@ impl State {
     }
 
     /// Apply captured external clock/reset edges before the next control tick.
-    /// One clock edge is one step; setting `external_ticks` here also prevents
-    /// the following tick from advancing the internal sequencer phase.
+    /// One clock edge is one step; `period_ticks == 0` uses the internal step
+    /// period until an external period is known. The clock edge suspends the
+    /// internal sequencer phase until the external clock times out.
     pub fn external_sync(&mut self, clock_edges: u32, reset_edges: u32, period_ticks: u32) {
         if clock_edges > 0 {
             self.sequencer.external_ticks = EXTERNAL_TIMEOUT_TICKS;
@@ -639,15 +642,20 @@ impl State {
             self.sequencer.counter = 0;
             self.sequencer.phase = 0.0;
             self.sequencer.gate_ticks.fill(0);
+            self.sequencer_hold_gate.fill(false);
             self.sequencer.onsets.fill(false);
             self.sequencer.gates.fill(false);
             self.sequencer.notes.fill(Step::REST);
             self.sequencer.steps.fill(0);
         }
-        if !self.sequencer.playing {
+        if !self.sequencer.playing || clock_edges == 0 {
             return;
         }
-        let ticks_per_step = period_ticks.max(1) as f32;
+        let ticks_per_step = if period_ticks == 0 {
+            (CONTROL_RATE / self.clock_hz()).max(1.0)
+        } else {
+            period_ticks as f32
+        };
         for _ in 0..clock_edges {
             let step_number = self.sequencer.counter;
             self.sequencer.counter = self.sequencer.counter.wrapping_add(1);
@@ -660,14 +668,27 @@ impl State {
         // click-free. A zero-dt tick only processes edges and must not shorten
         // an in-flight gate.
         if dt > 0.0 {
+            let external_expired = self.sequencer.external_ticks == 1;
+            self.sequencer.external_ticks = self.sequencer.external_ticks.saturating_sub(1);
             for i in 0..MAX_VOICES {
-                if self.sequencer.gate_ticks[i] > 0 {
+                if self.sequencer_hold_gate[i] {
+                    if external_expired || !self.sequencer.playing {
+                        self.sequencer_hold_gate[i] = false;
+                        self.sequencer.gates[i] = false;
+                    }
+                } else if !self.sequencer.onsets[i] && self.sequencer.gate_ticks[i] > 0 {
+                    // An external onset arrived before this tick. Don't decay
+                    // it until the voice decision has seen its first tick.
                     self.sequencer.gate_ticks[i] -= 1;
                     if self.sequencer.gate_ticks[i] == 0 {
                         self.sequencer.gates[i] = false;
                     }
                 }
             }
+        }
+        if self.sequencer.external_ticks > 0 {
+            self.sequencer.phase = 0.0;
+            return;
         }
         if !self.sequencer.playing || clock_hz <= 0.0 {
             return;
@@ -699,27 +720,26 @@ impl State {
                 self.sequencer.notes[i] = Step::REST;
                 self.sequencer.gates[i] = false;
                 self.sequencer.gate_ticks[i] = 0;
+                self.sequencer_hold_gate[i] = false;
                 continue;
             }
 
-            if step.tie() && self.sequencer.notes[i] != Step::REST {
+            if step.tie() && self.sequencer.gates[i] {
                 // Hold the previous note through this step.
             } else {
                 self.sequencer.notes[i] = step.note;
                 self.sequencer.onsets[i] = true;
             }
             self.sequencer.gates[i] = true;
-            let gate = (ticks_per_step * sequence.gate.clamp(0.05, 1.0)).max(1.0) as u32;
-            // A note whose next step is a tie has to stay gated into that tie:
-            // with gate < 1.0 the gate would close before the tie arrives and
-            // re-open on it, which is exactly the retrigger a tie avoids. The
-            // loop wraps, so the last step looks at the first one.
+            // Hold through the actual step boundary, not an estimate: the
+            // internal phase can take a fractional number of ticks to wrap,
+            // and external edges can arrive later than the previous period.
             let next = sequence.get((index + 1) % len);
-            let ties_next = next.tie() && !next.is_rest();
-            self.sequencer.gate_ticks[i] = if step.tie() || ties_next {
-                ticks_per_step.max(1.0) as u32
+            self.sequencer_hold_gate[i] = step.tie() || (next.tie() && !next.is_rest());
+            self.sequencer.gate_ticks[i] = if self.sequencer_hold_gate[i] {
+                0
             } else {
-                gate
+                (ticks_per_step * sequence.gate.clamp(0.05, 1.0)).max(1.0) as u32
             };
         }
     }
@@ -946,6 +966,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_portamento_persists_through_a_legato_note_and_its_release() {
+        let mut state = State::with_bank(Bank::factory());
+        let mut panel = panel_with_keys(&[0]);
+        let patch = &mut state.bank.patches[0];
+        patch.set(ParamId::PortaMode, 0.0); // AUTO
+        patch.set(ParamId::Portamento, 0.5);
+        state.update(panel);
+        assert_eq!(OutputState::derive(&state).voices[0].glide_s, 0.0);
+
+        panel.buttons.set_pressed(ButtonId::Key7, true);
+        for _ in 0..4 {
+            state.update(panel);
+            assert!(OutputState::derive(&state).voices[0].glide_s > 0.0);
+        }
+        panel.buttons.set_pressed(ButtonId::Key0, false);
+        panel.buttons.set_pressed(ButtonId::Key7, false);
+        for _ in 0..4 {
+            state.update(panel);
+            let voice = OutputState::derive(&state).voices[0];
+            assert!(!voice.gate);
+            assert!(voice.glide_s > 0.0, "release must not snap the pitch");
+        }
+        panel.buttons.set_pressed(ButtonId::Key7, true);
+        state.update(panel);
+        assert_eq!(OutputState::derive(&state).voices[0].glide_s, 0.0);
+    }
+
+    #[test]
     fn last_note_priority_survives_extra_ticks() {
         let mut state = State::with_bank(Bank::factory());
         let mut panel = PanelState::new();
@@ -1031,6 +1079,45 @@ mod tests {
         press(&mut state, &mut panel, ButtonId::Load);
         assert_eq!(state.bank.patches[0].get(ParamId::Cutoff), 0.123);
         assert_eq!(state.parameter_epoch, 1);
+    }
+
+    #[test]
+    fn a_slow_pot_arms_once_it_has_moved_far_enough_since_load() {
+        let mut state = State::with_bank(Bank::factory());
+        let mut panel = PanelState::new();
+        state.saved.patches[0].set(ParamId::Cutoff, 0.8);
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.6);
+        state.update(panel);
+        assert_eq!(state.patch().get(ParamId::Cutoff), 0.6);
+
+        press(&mut state, &mut panel, ButtonId::Load);
+        for position in [0.596, 0.604, 0.608, 0.612] {
+            panel.knobs.set_normalized(KnobId::Cutoff, position);
+            state.update(panel);
+            assert_eq!(state.patch().get(ParamId::Cutoff), 0.8);
+        }
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.616);
+        state.update(panel);
+        assert_eq!(state.patch().get(ParamId::Cutoff), 0.616);
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_virtual_pot_edit_bypasses_the_physical_threshold() {
+        let mut state = State::with_bank(Bank::factory());
+        let mut panel = PanelState::new();
+        let cutoff = state.patch().get(ParamId::Cutoff);
+        panel.knobs.set_normalized(KnobId::Cutoff, cutoff);
+        state.note_panel_synced(panel);
+
+        let position = cutoff - 0.001;
+        panel.knobs.set_normalized(KnobId::Cutoff, position);
+        state.tick(panel, 0.0);
+        assert_eq!(state.patch().get(ParamId::Cutoff), cutoff);
+
+        state.arm_virtual_pot(ParamId::Cutoff);
+        state.tick(panel, 0.0);
+        assert_eq!(state.patch().get(ParamId::Cutoff), position);
     }
 
     #[test]
@@ -1121,6 +1208,71 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_external_period_uses_the_internal_step_duration() {
+        let mut state = State::with_bank(Bank::blank());
+        let mut panel = PanelState::new();
+        panel.knobs.set_normalized(KnobId::Bpm, 0.4); // 120 BPM
+        state.bank.global.seq_division = 4;
+        state.bank.sequences[0].set_note(0, 60);
+        state.bank.sequences[0].gate = 0.5;
+        press(&mut state, &mut panel, ButtonId::Play);
+
+        state.external_sync(1, 0, 0);
+        for _ in 0..62 {
+            state.update(panel);
+            assert!(state.decisions[0].gate, "half of 125 ticks per step");
+        }
+        state.update(panel);
+        assert!(!state.decisions[0].gate);
+    }
+
+    #[test]
+    fn a_one_tick_external_gate_is_visible_on_its_onset() {
+        let mut state = State::with_bank(Bank::blank());
+        let panel = PanelState::new();
+        state.bank.sequences[0].set_note(0, 60);
+        state.bank.sequences[0].gate = 0.05;
+        state.sequencer.playing = true;
+
+        state.external_sync(1, 0, 10);
+        state.update(panel);
+        assert!(state.decisions[0].gate);
+        assert_eq!(state.decisions[0].note, 60);
+        assert_ne!(state.decisions[0].trigger, 0);
+        state.update(panel);
+        assert!(!state.decisions[0].gate);
+    }
+
+    #[test]
+    fn fractional_internal_steps_hold_ties_until_the_next_step() {
+        let mut state = State::with_bank(Bank::blank());
+        let mut panel = PanelState::new();
+        panel.knobs.set_normalized(KnobId::Bpm, 1.0); // 31.25 ticks per step
+        state.bank.global.seq_division = 8;
+        state.bank.sequences[0].set_note(0, 60);
+        let mut tied = Step::note(61);
+        tied.set_tie(true);
+        for step in 1..=4 {
+            state.bank.sequences[0].set(step, tied);
+        }
+        state.sequencer.playing = true;
+
+        for _ in 0..200 {
+            state.update(panel);
+            if (1..=5).contains(&state.sequencer.counter) {
+                assert!(
+                    state.decisions[0].gate,
+                    "the gate dropped between tied steps"
+                );
+                assert_eq!(state.decisions[0].note, 60);
+                assert_eq!(state.decisions[0].trigger, 1);
+            }
+        }
+        assert_eq!(state.sequencer.counter, 6);
+        assert!(!state.decisions[0].gate, "the rest ends the tie");
+    }
+
+    #[test]
     fn repeated_notes_retrigger_but_ties_do_not() {
         let mut state = State::with_bank(Bank::blank());
         let panel = PanelState::new();
@@ -1169,14 +1321,12 @@ mod tests {
         assert!(first.gate);
         assert_eq!(first.note, 60);
 
-        // Advance to one tick before the edge. This is the exact firmware
-        // boundary: the tied edge must arrive before tick() decays that gate.
-        for _ in 0..(ticks_per_step - 2) {
+        // The next edge is a little late; the previous period is only an
+        // estimate and must not cause a gap before the tie.
+        for _ in 0..(ticks_per_step + 2) {
             state.tick(panel, 0.001);
-            assert!(state.sequencer.gates[0], "gate closed before the tie");
             assert!(state.decisions[0].gate, "voice closed before the tie");
         }
-        assert_eq!(state.sequencer.gate_ticks[0], 1);
 
         state.external_sync(1, 0, ticks_per_step);
         state.tick(panel, 0.001);
@@ -1185,6 +1335,34 @@ mod tests {
         assert_eq!(
             state.decisions[0].trigger, first.trigger,
             "the tie retriggered"
+        );
+    }
+
+    #[test]
+    fn an_external_tie_releases_when_the_clock_times_out() {
+        let mut state = State::with_bank(Bank::blank());
+        let panel = PanelState::new();
+        state.bank.sequences[0].set_note(0, 60);
+        let mut tied = Step::note(61);
+        tied.set_tie(true);
+        state.bank.sequences[0].set(1, tied);
+        state.sequencer.playing = true;
+
+        state.external_sync(1, 0, 10);
+        for _ in 1..EXTERNAL_TIMEOUT_TICKS {
+            state.update(panel);
+            assert!(state.decisions[0].gate);
+        }
+        state.update(panel);
+        assert!(!state.decisions[0].gate);
+        assert_eq!(state.sequencer.counter, 1);
+
+        state.external_sync(1, 0, 10);
+        state.update(panel);
+        assert!(state.decisions[0].gate);
+        assert_eq!(
+            state.decisions[0].note, 61,
+            "the expired note must not carry over"
         );
     }
 

@@ -1,12 +1,15 @@
 //! ADSR envelope with branchless per-sample smoothing.
 //!
 //! Stage changes and coefficient selection happen at the 1 kHz control rate
-//! ([`Adsr::update`]); the 48 kHz path ([`Adsr::tick`]) is a single
-//! multiply-accumulate. That is the same structure an analog ADSR has — a target
-//! voltage and an RC time constant — and it avoids per-sample switches while
-//! still giving the classic exponential attack/decay/release shape.
+//! ([`Adsr::update`]); the 48 kHz path ([`Adsr::tick`]) smooths the ADSR and
+//! VCA gate targets separately. That is the same structure an analog ADSR
+//! has — a target voltage and an RC time constant — and it avoids per-sample
+//! switches while still giving the classic exponential attack/decay/release shape.
 
 use super::{SAMPLE_RATE, clamp01, one_pole};
+
+/// Backward-Euler smoothing coefficient for a 1.5 ms gate time constant.
+const GATE_COEFF: f32 = 1.0 / (1.0 + 0.0015 * SAMPLE_RATE);
 
 /// Envelope segment, used for control-rate logic only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -30,8 +33,8 @@ pub struct Adsr {
     target: f32,
     /// Current per-sample smoothing coefficient.
     coeff: f32,
-    /// Gate as last seen at control rate.
-    gate_in: bool,
+    /// Gate as last seen at control rate, `0.0` or `1.0`.
+    gate_target: f32,
     stage: Stage,
     /// Coefficients derived from the four knobs.
     a_coeff: f32,
@@ -51,7 +54,7 @@ impl Default for Adsr {
             gate: 0.0,
             target: 0.0,
             coeff: 0.0,
-            gate_in: false,
+            gate_target: 0.0,
             stage: Stage::Idle,
             a_coeff: 1.0,
             d_coeff: 0.001,
@@ -103,7 +106,8 @@ impl Adsr {
 
         // A new gate always starts the attack. In GATE+TRIG a new note while
         // legato also restarts it; in GATE it does not.
-        let start = (!self.gate_in && gate)
+        let gate_was_on = self.gate_target != 0.0;
+        let start = (!gate_was_on && gate)
             || (gate && retrigger && mode == 0)
             || (gate && mode == 2 && self.lfo_wrapped);
         self.lfo_wrapped = false;
@@ -114,12 +118,12 @@ impl Adsr {
             self.coeff = self.a_coeff.max(1e-5);
         }
 
-        if !gate && self.gate_in {
+        if !gate && gate_was_on {
             self.stage = Stage::Release;
             self.target = 0.0;
             self.coeff = self.r_coeff.max(1e-5);
         }
-        self.gate_in = gate;
+        self.gate_target = if gate { 1.0 } else { 0.0 };
 
         // Stage transitions are checked at 1 kHz; the audio path only sees a
         // target and a coefficient.
@@ -145,15 +149,13 @@ impl Adsr {
             }
             _ => {}
         }
-
-        // Gate smoothing for the VCA's GATE mode (and for click-free note on).
-        self.gate += (if gate { 1.0 } else { 0.0 } - self.gate) * 0.02;
     }
 
     /// One 48 kHz sample. Branchless.
     #[inline(always)]
     pub fn tick(&mut self) {
         self.level += (self.target - self.level) * self.coeff;
+        self.gate += (self.gate_target - self.gate) * GATE_COEFF;
     }
 
     /// The current gate value, `0.0..=1.0`.
@@ -208,6 +210,38 @@ mod tests {
         let after = settle(&mut env, false, 0, 48_000);
         assert!(after < 0.001, "after release {after}");
         assert_eq!(env.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn gate_smooths_at_audio_rate_between_control_updates() {
+        use crate::dsp::CONTROL_RATE;
+
+        let mut env = Adsr::default();
+        let block_samples = (SAMPLE_RATE / CONTROL_RATE) as usize;
+        for gate in [true, false] {
+            let remaining = |level: f32| if gate { 1.0 - level } else { level };
+            for block in 0..4 {
+                let before = env.gate_level();
+                env.update(gate, 0, 1);
+                assert_eq!(env.gate_level(), before, "update must not step the gate");
+
+                for sample in 0..block_samples {
+                    let before = remaining(env.gate_level());
+                    env.tick();
+                    let step = before - remaining(env.gate_level());
+                    assert!(step > 0.0 && step < 0.03, "gate {gate}: step {step}");
+                    if block == 0 && sample == 0 {
+                        assert!(step > 0.005, "gate {gate}: first step {step}");
+                    }
+                }
+                let left = remaining(env.gate_level());
+                if block == 2 {
+                    assert!(left > 0.1, "gate {gate}: too fast, {left} left at 3 ms");
+                } else if block == 3 {
+                    assert!(left < 0.1, "gate {gate}: too slow, {left} left at 4 ms");
+                }
+            }
+        }
     }
 
     #[test]

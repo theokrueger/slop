@@ -195,8 +195,8 @@ mod tests {
         assert_eq!(x.map(|v| v.to_bits()), y.map(|v| v.to_bits()));
     }
 
-    /// A rough host throughput check: the RP2350 runs the same scalar code at
-    /// 200 MHz, so leaving a large margin here is the budget proof.
+    /// A rough host throughput check. The Pico 2's CPU and I/O budget must
+    /// be measured separately on the board.
     #[test]
     fn renders_far_faster_than_real_time() {
         use std::time::Instant;
@@ -216,8 +216,7 @@ mod tests {
         }
         let elapsed = start.elapsed().as_secs_f32();
         let realtime = seconds / elapsed;
-        // The host is not the target; this is deliberately loose. A 200 MHz
-        // M33 needs well under 20 % of one core for the same work.
+        // A deliberately loose guard against a host-side throughput regression.
         assert!(realtime > 50.0, "only {realtime:.1}x real time");
         std::println!("engine throughput: {realtime:.0}x real time on this host");
     }

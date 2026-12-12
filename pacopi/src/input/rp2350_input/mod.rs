@@ -28,10 +28,11 @@
 //! * **Sync** — the top-left 3.5 mm jack is buffered to GP21 (clock) and GP22
 //!   (reset). One clock edge is one step; a reset edge returns to step 0.
 //!
-//! Nothing here debounces or maps notes: it reports one [`PanelState`] per poll
+//! This backend debounces buttons but does not map notes: it reports one [`PanelState`] per poll
 //! and latches the performance switches from their buttons, exactly like
 //! the simulator's `SimInput`. All musical logic lives in [`crate::state`].
 
+use fugit::HertzU32;
 use rp235x_hal as hal;
 
 use hal::adc::{Adc, AdcPin};
@@ -148,6 +149,7 @@ pub struct Rp2350Input {
     adc_a: AdcAPin,
     adc_b: AdcBPin,
     adc_master: AdcCPin,
+    cycles_per_us: u32,
     /// Debounced matrix state.
     stable: u64,
     /// Debounce counters, one per button.
@@ -169,6 +171,7 @@ impl Rp2350Input {
         adc_a: AdcAPin,
         adc_b: AdcBPin,
         adc_master: AdcCPin,
+        sys_freq: HertzU32,
     ) -> Self {
         Self {
             pins,
@@ -176,6 +179,7 @@ impl Rp2350Input {
             adc_a,
             adc_b,
             adc_master,
+            cycles_per_us: sys_freq.to_Hz().div_ceil(1_000_000),
             stable: 0,
             counters: [0; ButtonId::COUNT],
             switches: SwitchState::EMPTY,
@@ -196,7 +200,7 @@ impl Rp2350Input {
                 gpio_write(*pin, row & (1 << bit) != 0);
             }
             // 74HC138 + 10 k pull-ups + cable capacitance: 3 µs is ample.
-            cortex_m::asm::delay(600);
+            cortex_m::asm::delay(3 * self.cycles_per_us);
             let inputs = gpio_in();
             for (col, pin) in self.pins.cols.iter().enumerate() {
                 if inputs & (1u32 << pin) == 0 {
@@ -205,7 +209,7 @@ impl Rp2350Input {
             }
         }
 
-        // 3-of-3 debounce at the 1 kHz poll rate.
+        // Saturating debounce integrator at the 1 kHz poll rate.
         for index in 0..ButtonId::COUNT {
             let pressed = raw & (1u64 << index) != 0;
             let counter = &mut self.counters[index];
@@ -214,8 +218,8 @@ impl Rp2350Input {
             } else {
                 *counter = counter.saturating_sub(1);
             }
-            // Change state only after three equal samples. Between the two
-            // thresholds, retain the previous debounced state through bounce.
+            // Between the thresholds, retain the previous debounced state
+            // through bounce.
             if *counter == 3 {
                 self.stable |= 1u64 << index;
             } else if *counter == 0 {
@@ -242,7 +246,7 @@ impl Rp2350Input {
         // Bank A enable is active low; bank B gets the inverse through U9.
         gpio_write(self.pins.enable, bank != 0);
         // 10 k pot + mux Ron + 100 pF at the ADC: 2 µs is ample.
-        cortex_m::asm::delay(400);
+        cortex_m::asm::delay(2 * self.cycles_per_us);
         let mut sum = 0u32;
         for _ in 0..4 {
             let sample = if bank == 0 {
@@ -265,7 +269,7 @@ impl Rp2350Input {
         // C2's push switch is open when released, so its 100 k pull-up must
         // charge the shared 100 pF ADC capacitor (tau = 10 us). The other aux
         // channels are low-impedance pots and only need the normal 2 us.
-        cortex_m::asm::delay(if channel == 2 { 4_000 } else { 400 });
+        cortex_m::asm::delay(if channel == 2 { 24 } else { 2 } * self.cycles_per_us);
         let mut sum = 0u32;
         for _ in 0..4 {
             sum += u32::from(self.adc.read(&mut self.adc_master).unwrap_or(2048));
@@ -327,9 +331,14 @@ impl Rp2350Input {
             },
         );
         // C2 carries the bender push switch with a 100 k pull-up: 0 V pressed.
-        self.bend_push = self.read_aux(2) < 2048;
-        // Park the A/B muxes; bank C's enable is tied low on the board.
-        gpio_write(self.pins.enable, true);
+        // Use hysteresis to avoid a spurious press if the high-impedance
+        // pull-up is still settling near midscale.
+        let bend = self.read_aux(2);
+        if bend < 1536 {
+            self.bend_push = true;
+        } else if bend > 2560 {
+            self.bend_push = false;
+        }
     }
 }
 

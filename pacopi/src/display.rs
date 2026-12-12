@@ -1,10 +1,9 @@
 //! SSD1306 128x64 I²C status display.
 //!
-//! The display shares I²C0 with the two TLC59116s at 0x3C. It shows the
+//! The display at 0x3C shares I²C0 with the two TLC59116s. It shows the
 //! performance values a player cannot infer from a slider's position: BPM,
 //! master volume, cutoff, resonance, VCO tune, pulse width and LFO rate. The
-//! frame is rebuilt at 5 Hz, which is plenty for text and keeps the control
-//! loop's I²C budget small.
+//! frame is sampled at 5 Hz; changed frames are sent in FIFO-sized chunks.
 //!
 //! The driver only writes; the SSD1306 is never read back. The RAM layout is
 //! 8 pages of 128 bytes, bit 0 of each byte at the top of the page.
@@ -13,17 +12,19 @@
 //! ties `DS1` pad 1 to +3V3 and pad 2 to GND. Nothing here depends on the pin
 //! order — the bus is I²C — but the docs and the fab silk do.
 
-use embedded_hal::i2c::I2c;
-
-use crate::leds::LedI2c;
 use crate::output::OutputState;
+use crate::panel_i2c::{Delay, FIFO_DEPTH, PanelClient, PanelWrite};
 use crate::params::ParamId;
 use crate::state::State;
 
-const ADDR: u8 = 0x3C;
+pub(crate) const ADDR: u8 = 0x3C;
 const WIDTH: usize = 128;
 const HEIGHT: usize = 64;
 const PAGES: usize = HEIGHT / 8;
+const FRAME_LEN: usize = WIDTH * PAGES;
+const CHUNK_LEN: usize = FIFO_DEPTH - 1; // one byte for the 0x40 prefix
+const RETRY_US: u32 = 100_000;
+const WINDOW: &[u8] = &[0x00, 0x21, 0, WIDTH as u8 - 1, 0x22, 0, PAGES as u8 - 1];
 
 /// SSD1306 initialisation, with the 0x00 command-stream control byte first.
 const INIT: &[u8] = &[
@@ -46,36 +47,93 @@ const INIT: &[u8] = &[
     0xAF, // display on
 ];
 
-pub struct Ssd1306 {
-    frame: [u8; WIDTH * PAGES],
-    initialised: bool,
+#[derive(Clone, Copy)]
+enum DisplayPhase {
+    Init,
+    Window,
+    Data(usize),
+    Idle,
 }
 
-impl Default for Ssd1306 {
-    fn default() -> Self {
-        Self::new()
-    }
+pub(crate) struct Ssd1306 {
+    frame: Frame,
+    phase: DisplayPhase,
+    delay: Delay,
 }
 
 impl Ssd1306 {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            frame: [0; WIDTH * PAGES],
-            initialised: false,
+            frame: Frame([0; FRAME_LEN]),
+            phase: DisplayPhase::Init,
+            delay: Delay::new(),
         }
     }
 
-    /// Rebuild and push the seven status lines.
-    pub fn update(&mut self, i2c: &mut LedI2c, state: &State, out: &OutputState) {
-        if !self.initialised {
-            if i2c.write(ADDR, INIT).is_err() {
-                // Retry on the next 5 Hz update after a transient NACK.
-                return;
-            }
-            self.initialised = true;
+    /// Leave a frame unchanged once its data writes have started.
+    pub(crate) fn sample(&mut self, state: &State, out: &OutputState) -> bool {
+        if matches!(self.phase, DisplayPhase::Data(_)) {
+            return false;
         }
+        let frame = Frame::render(state, out);
+        if self.frame.0 != frame.0 {
+            self.frame = frame;
+            if matches!(self.phase, DisplayPhase::Idle) {
+                self.phase = DisplayPhase::Window;
+            }
+        }
+        true
+    }
 
-        self.frame.fill(0);
+    pub(crate) fn next_write(&mut self, now: u32) -> Option<PanelWrite> {
+        if !self.delay.ready(now) {
+            return None;
+        }
+        let client = PanelClient::Display;
+        match self.phase {
+            DisplayPhase::Init => Some(PanelWrite::new(client, INIT, &[])),
+            DisplayPhase::Window => Some(PanelWrite::new(client, WINDOW, &[])),
+            // In horizontal addressing mode the column/page pointer carries
+            // over between writes, including chunks crossing a page boundary.
+            DisplayPhase::Data(offset) => Some(PanelWrite::new(
+                client,
+                &[0x40],
+                &self.frame.0[offset..(offset + CHUNK_LEN).min(FRAME_LEN)],
+            )),
+            DisplayPhase::Idle => None,
+        }
+    }
+
+    pub(crate) fn complete(&mut self, now: u32, write: &PanelWrite, ok: bool) {
+        if !ok {
+            // A partial write may have advanced the RAM pointer by an unknown
+            // amount, or the display may have reset. Re-init and resend the
+            // window and whole frame rather than retrying the same chunk.
+            self.phase = DisplayPhase::Init;
+            self.delay.wait(now, RETRY_US);
+            return;
+        }
+        self.phase = match self.phase {
+            DisplayPhase::Init => DisplayPhase::Window,
+            DisplayPhase::Window => DisplayPhase::Data(0),
+            DisplayPhase::Data(offset) => {
+                let next = offset + write.bytes().len() - 1;
+                if next == FRAME_LEN {
+                    DisplayPhase::Idle
+                } else {
+                    DisplayPhase::Data(next)
+                }
+            }
+            DisplayPhase::Idle => unreachable!(),
+        };
+    }
+}
+
+struct Frame([u8; FRAME_LEN]);
+
+impl Frame {
+    fn render(state: &State, out: &OutputState) -> Self {
+        let mut frame = Self([0; FRAME_LEN]);
         let bpm = state.bank.global.bpm.max(0.0) as u32;
         let master = (out.master_volume * 100.0).clamp(0.0, 100.0) as u32;
         let cutoff = out.patch.mapped(ParamId::Cutoff);
@@ -86,29 +144,20 @@ impl Ssd1306 {
 
         let mut value = [0u8; 10];
         let (line, len) = line_with_u32("BPM", bpm, &mut value);
-        self.draw_line(0, 0, &line[..len]);
+        frame.draw_line(0, 0, &line[..len]);
         let (line, len) = line_with_percent("MASTER", master, &mut value);
-        self.draw_line(0, 8, &line[..len]);
+        frame.draw_line(0, 8, &line[..len]);
         let (line, len) = line_with_cutoff("CUTOFF", cutoff, &mut value);
-        self.draw_line(0, 16, &line[..len]);
+        frame.draw_line(0, 16, &line[..len]);
         let (line, len) = line_with_percent("RES", resonance, &mut value);
-        self.draw_line(0, 24, &line[..len]);
+        frame.draw_line(0, 24, &line[..len]);
         let (line, len) = line_with_tune("TUNE", tune, &mut value);
-        self.draw_line(0, 32, &line[..len]);
+        frame.draw_line(0, 32, &line[..len]);
         let (line, len) = line_with_percent("PW", pulse, &mut value);
-        self.draw_line(0, 40, &line[..len]);
+        frame.draw_line(0, 40, &line[..len]);
         let (line, len) = line_with_lfo("LFO", lfo, &mut value);
-        self.draw_line(0, 48, &line[..len]);
-
-        // Horizontal addressing covers the whole panel in one command pair;
-        // then one 0x40 control byte per page carries 128 pixels.
-        let _ = i2c.write(ADDR, &[0x00, 0x21, 0, 127, 0x22, 0, 7]);
-        for page in 0..PAGES {
-            let mut buf = [0u8; 129];
-            buf[0] = 0x40;
-            buf[1..].copy_from_slice(&self.frame[page * WIDTH..(page + 1) * WIDTH]);
-            let _ = i2c.write(ADDR, &buf);
-        }
+        frame.draw_line(0, 48, &line[..len]);
+        frame
     }
 
     fn draw_line(&mut self, x: usize, y: usize, text: &[u8]) {
@@ -131,7 +180,7 @@ impl Ssd1306 {
 
     fn pixel(&mut self, x: usize, y: usize) {
         if x < WIDTH && y < HEIGHT {
-            self.frame[(y / 8) * WIDTH + x] |= 1 << (y % 8);
+            self.0[(y / 8) * WIDTH + x] |= 1 << (y % 8);
         }
     }
 }
@@ -292,6 +341,35 @@ mod tests {
         for ch in b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ%+-. " {
             assert_eq!(glyph(*ch).len(), 5);
         }
+    }
+
+    #[test]
+    fn panel_oled_chunks_cover_ram_and_retry_from_the_start() {
+        let mut display = Ssd1306::new();
+        display.frame.0 = core::array::from_fn(|i| i as u8);
+        let init = display.next_write(0).unwrap();
+        assert_eq!(init.bytes(), INIT);
+        display.complete(1, &init, true);
+        let window = display.next_write(1).unwrap();
+        assert_eq!(window.bytes(), &[0x00, 0x21, 0, 127, 0x22, 0, 7]);
+        display.complete(2, &window, true);
+        let chunk = display.next_write(2).unwrap();
+        display.complete(3, &chunk, false);
+        assert!(display.next_write(3 + RETRY_US - 1).is_none());
+        let now = 3 + RETRY_US;
+        for expected in [INIT, WINDOW] {
+            let write = display.next_write(now).unwrap();
+            assert_eq!(write.bytes(), expected);
+            display.complete(now, &write, true);
+        }
+        let frame = display.frame.0;
+        for expected in frame.chunks(CHUNK_LEN) {
+            let write = display.next_write(now).unwrap();
+            assert_eq!(write.bytes()[0], 0x40);
+            assert_eq!(&write.bytes()[1..], expected);
+            display.complete(now, &write, true);
+        }
+        assert!(display.next_write(now).is_none());
     }
 
     #[test]
