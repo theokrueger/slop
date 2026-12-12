@@ -1,0 +1,55 @@
+use std::fs;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+/// Edit prompt text in a temporary Markdown file, mirroring pi's external
+/// editor behavior. The caller is responsible for suspending the terminal UI.
+pub fn edit(command: &str, content: &str) -> Result<String> {
+    let parts = shell_words::split(command).context("invalid editor command")?;
+    let (program, arguments) = parts.split_first().context("editor must not be empty")?;
+
+    let directory = tempfile::tempdir().context("failed to create editor temp directory")?;
+    let path = directory.path().join("prompt.md");
+    fs::write(&path, content).context("failed to write prompt temp file")?;
+
+    println!("Launching external editor: {command}\nqw will resume when the editor exits.\n");
+    let status = Command::new(program)
+        .args(arguments)
+        .arg(&path)
+        .status()
+        .with_context(|| format!("failed to launch external editor: {command}"))?;
+    if !status.success() {
+        bail!("external editor exited with {status}; prompt unchanged");
+    }
+
+    let edited = fs::read_to_string(&path).context("failed to read edited prompt")?;
+    Ok(clean_edited_text(&edited).to_owned())
+}
+
+fn clean_edited_text(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_bom_and_one_final_newline() {
+        assert_eq!(clean_edited_text("\u{feff}hello\n"), "hello");
+        assert_eq!(clean_edited_text("hello\n\n"), "hello\n");
+        assert_eq!(clean_edited_text("hello\r\n"), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_editor_replaces_content_and_failure_is_an_error() {
+        let edited = edit("sh -c 'printf \"edited\\n\" > \"$1\"' _", "original").unwrap();
+        assert_eq!(edited, "edited");
+        assert!(edit("sh -c 'exit 1'", "original").is_err());
+    }
+}
