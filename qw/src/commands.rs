@@ -99,6 +99,7 @@ const HELP_MARKDOWN: &str = r#"| Key | Action |
 | Shift+Tab | Cycle thinking level |
 | /help | Show this table |
 | /tree | Browse and jump between user queries |
+| @ | Fuzzy-search and mention a project file |
 "#;
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::Print;
@@ -18,6 +19,8 @@ use ratatui::backend::CrosstermBackend;
 use crate::app::{App, AppAction};
 use crate::external_editor;
 use crate::theme::Theme;
+
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub fn run(app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
     TerminalSession::new()?.run(app, theme, editor_command)
@@ -50,6 +53,7 @@ impl TerminalSession {
             EnterAlternateScreen,
             EnableBracketedPaste,
             EnableMouseCapture,
+            EnableFocusChange,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
         ) {
             let _ = disable_raw_mode();
@@ -57,6 +61,7 @@ impl TerminalSession {
                 self.terminal.backend_mut(),
                 DisableMouseCapture,
                 DisableBracketedPaste,
+                DisableFocusChange,
                 PopKeyboardEnhancementFlags,
                 LeaveAlternateScreen,
             );
@@ -84,6 +89,7 @@ impl TerminalSession {
             self.terminal.backend_mut(),
             DisableMouseCapture,
             DisableBracketedPaste,
+            DisableFocusChange,
             PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
         )
@@ -103,7 +109,10 @@ impl TerminalSession {
     }
 
     fn run(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
+        let mut blink = true;
+        let mut last_blink = Instant::now();
         while !app.should_quit() {
+            app.set_cursor_blink(blink);
             self.draw(app, theme)?;
             if event::poll(Duration::from_millis(100)).context("failed to poll terminal input")? {
                 app.handle_event(event::read().context("failed to read terminal input")?);
@@ -120,6 +129,10 @@ impl TerminalSession {
                         }
                     }
                 }
+            }
+            if last_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
+                blink = !blink;
+                last_blink = Instant::now();
             }
         }
         Ok(())

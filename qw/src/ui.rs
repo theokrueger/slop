@@ -9,15 +9,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::chat::{ChatItem, ChatLog, ChatSelection, Timing};
-use crate::commands::SlashCommand;
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::Status;
+use crate::menu::Menu;
 use crate::theme::Theme;
 
 const MAX_PROMPT_HEIGHT: u16 = 7;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
-    app.sync_command_state();
+    app.sync_menu();
     let area = frame.area();
     if area.is_empty() {
         return;
@@ -44,20 +44,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         .max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
     let status_height = 1;
-    let commands = app.command_candidates();
-    let completion_height = if commands.is_empty() {
-        0
-    } else {
-        (commands.len().min(5) + 1) as u16
-    };
-    let reserved_height = status_height + 1 + completion_height;
+    let menu = app.menu().cloned();
+    let menu_height = menu
+        .as_ref()
+        .map_or(0, |menu| (menu.items.len().min(5) + 1) as u16);
+    let reserved_height = status_height + 1 + menu_height;
     let max_prompt_height = area.height.saturating_sub(reserved_height).max(1);
     let prompt_height =
         (wrapped.lines.len() as u16).clamp(1, max_prompt_height.min(MAX_PROMPT_HEIGHT));
 
     let mut constraints = vec![Constraint::Min(0)];
-    if completion_height > 0 {
-        constraints.push(Constraint::Length(completion_height));
+    if menu_height > 0 {
+        constraints.push(Constraint::Length(menu_height));
     }
     constraints.extend([
         Constraint::Length(status_height),
@@ -65,22 +63,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     ]);
     let areas = Layout::vertical(constraints).split(area);
     let chat_area = areas[0];
-    let completion_area = (completion_height > 0).then_some(areas[1]);
+    let menu_area = (menu_height > 0).then_some(areas[1]);
     let status_area = areas[areas.len() - 2];
     let prompt_area = areas[areas.len() - 1];
 
     draw_chat(frame, chat_area, app, theme);
-    if let Some(completion_area) = completion_area {
-        draw_commands(
-            frame,
-            completion_area,
-            &commands,
-            app.selected_command(),
-            theme,
-        );
+    if let (Some(menu_area), Some(menu)) = (menu_area, menu.as_ref()) {
+        draw_menu(frame, menu_area, menu, theme);
     }
     draw_status(frame, status_area, &app.status, theme);
-    draw_prompt(frame, prompt_area, &wrapped, theme, commands.is_empty());
+    draw_prompt(frame, prompt_area, &wrapped, theme, app.cursor_visible());
 }
 
 fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
@@ -145,7 +137,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
         let last = index + 1 == entries.len();
         let branch = if last { "└─ " } else { "├─ " };
         let style = if index == selected {
-            Style::default().fg(theme.bg).bg(theme.highlight)
+            Style::default().fg(theme.fg).bg(theme.cursor)
         } else {
             normal
         };
@@ -245,7 +237,7 @@ impl ChatLayout {
             width,
             show_thinking: app.show_thinking,
             show_tool_content: app.show_tool_content,
-            theme: Some(*theme),
+            theme: Some(theme.clone()),
             ..Self::default()
         }
     }
@@ -475,10 +467,10 @@ fn extend_chat_layout(
         let mut counter = None;
         match item {
             ChatItem::User(text) => {
-                item_lines.extend(crate::highlight::markdown_lines(text));
+                item_lines.extend(crate::highlight::markdown_lines(text, theme));
             }
             ChatItem::Assistant(text) => {
-                item_lines.extend(crate::highlight::markdown_lines(text));
+                item_lines.extend(crate::highlight::markdown_lines(text, theme));
             }
             ChatItem::Thinking(text) => {
                 item_lines.extend(text.split('\n').map(|text| {
@@ -677,7 +669,7 @@ fn apply_chat_selection(
         for column in from..end_column {
             if let Some(cell) = buffer.cell_mut((area.x + column as u16, screen_y)) {
                 selected_row.push_str(cell.symbol());
-                cell.fg = theme.bg;
+                cell.fg = theme.fg;
                 cell.bg = theme.highlight;
             }
         }
@@ -741,11 +733,14 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme
         return;
     }
 
-    let normal = Style::default().fg(theme.highlight).bg(theme.accent);
-    let project_style = Style::default()
-        .fg(theme.accent)
-        .bg(theme.highlight)
-        .add_modifier(Modifier::BOLD);
+    let normal = Style::default().fg(theme.fg).bg(theme.status_bg);
+    // Emacs' mode-line-buffer-id uses a red underline (and overline, which
+    // terminals cannot draw) around the buffer/project name.
+    let mut project_style = Style::default()
+        .fg(theme.fg)
+        .bg(theme.status_bg)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    project_style.underline_color = Some(theme.status_highlight);
     frame.render_widget(Block::default().style(normal), area);
 
     let session = format!("{} ", status.session_status);
@@ -784,38 +779,35 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme
     );
 }
 
-fn draw_commands(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    commands: &[&SlashCommand],
-    selected: usize,
-    theme: &Theme,
-) {
+fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     if area.is_empty() {
         return;
     }
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     frame.render_widget(
-        Paragraph::new("commands").style(Style::default().fg(theme.fg).bg(theme.accent)),
+        Paragraph::new(menu.kind.title()).style(Style::default().fg(theme.fg).bg(theme.status_bg)),
         Rect { height: 1, ..area },
     );
+    let selected = menu.selected_index();
     let visible = area.height.saturating_sub(1) as usize;
     let start = selected
         .saturating_sub(visible.saturating_sub(1))
-        .min(commands.len().saturating_sub(visible));
-    for (index, command) in commands.iter().enumerate().skip(start).take(visible) {
-        let style = if index == selected {
-            Style::default().fg(theme.bg).bg(theme.cursor)
+        .min(menu.items.len().saturating_sub(visible));
+    for (index, item) in menu.items.iter().enumerate().skip(start).take(visible) {
+        let background = if index == selected {
+            theme.menu_selection
         } else {
-            normal
+            theme.bg
         };
+        let style = Style::default().fg(theme.fg).bg(background);
+        let name_style = Style::default().fg(theme.menu_command).bg(background);
         let marker = if index == selected { "> " } else { "  " };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(marker, style),
-                Span::styled(format!("/{}", command.name), style),
-                Span::styled(format!("  {}", command.description), style),
+                Span::styled(item.label.clone(), name_style),
+                Span::styled(format!("  {}", item.description), style),
             ]))
             .style(style),
             Rect {
@@ -864,9 +856,18 @@ fn draw_prompt(
                     Style::default().fg(theme.fg).add_modifier(Modifier::DIM),
                 )
             };
+            let highlighted = wrapped.lines.len() > 1 && index == wrapped.cursor_row;
+            let text_background = if highlighted {
+                theme.line_highlight
+            } else {
+                theme.bg
+            };
             Line::from(vec![
                 Span::styled(prefix, style),
-                Span::styled(text.as_str(), Style::default().fg(theme.fg)),
+                Span::styled(
+                    text.as_str(),
+                    Style::default().fg(theme.fg).bg(text_background),
+                ),
             ])
         })
         .collect::<Vec<_>>();
@@ -880,7 +881,7 @@ fn draw_prompt(
         .min(area.x + area.width.saturating_sub(1));
     let cursor_y = area.y + wrapped.cursor_row.saturating_sub(first_row) as u16;
     if show_cursor && let Some(cell) = frame.buffer_mut().cell_mut((cursor_x, cursor_y)) {
-        cell.fg = theme.bg;
+        cell.fg = theme.fg;
         cell.bg = theme.cursor;
     }
 }
@@ -904,7 +905,7 @@ mod tests {
 
     #[test]
     fn status_uses_one_line_with_left_priority_and_model_on_the_right() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("slop/qw".into());
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -916,19 +917,21 @@ mod tests {
         assert!(status.starts_with("new slop/qw 42%/130k 42.8TPS $0.137 "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
         let project_cell = terminal.backend().buffer().cell((4, 4)).unwrap();
-        assert_eq!(project_cell.fg, theme.accent);
-        assert_eq!(project_cell.bg, theme.highlight);
+        assert_eq!(project_cell.fg, theme.fg);
+        assert_eq!(project_cell.bg, theme.status_bg);
+        assert!(project_cell.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(project_cell.underline_color, theme.status_highlight);
         let project_padding = terminal.backend().buffer().cell((11, 4)).unwrap();
-        assert_eq!(project_padding.bg, theme.accent);
-        assert_eq!(project_padding.fg, theme.highlight);
+        assert_eq!(project_padding.bg, theme.status_bg);
+        assert_eq!(project_padding.fg, theme.fg);
         let status_cell = terminal.backend().buffer().cell((0, 4)).unwrap();
-        assert_eq!(status_cell.fg, theme.highlight);
-        assert_eq!(status_cell.bg, theme.accent);
+        assert_eq!(status_cell.fg, theme.fg);
+        assert_eq!(status_cell.bg, theme.status_bg);
     }
 
     #[test]
     fn offscreen_user_prompt_sticks_until_the_next_turn() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         let response = (0..30)
             .map(|line| format!("response line {line}"))
@@ -963,7 +966,7 @@ mod tests {
 
     #[test]
     fn sticky_prompt_does_not_inherit_modifiers_from_covered_text() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::User("pinned prompt".into())]);
         app.extend_chat((0..20).map(|index| ChatItem::ToolCall {
@@ -1001,7 +1004,7 @@ mod tests {
 
     #[test]
     fn sticky_prompt_clips_with_a_light_ellipsis() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         let response = (0..30)
             .map(|line| format!("response line {line}"))
@@ -1049,7 +1052,7 @@ mod tests {
 
     #[test]
     fn repeated_draws_reuse_the_cached_layout() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::Assistant(
             (0..100)
@@ -1075,7 +1078,7 @@ mod tests {
 
     #[test]
     fn appending_items_only_lays_out_the_new_items() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::User("first".into()),
@@ -1103,7 +1106,7 @@ mod tests {
     #[test]
     #[ignore = "million-word performance smoke test"]
     fn million_word_chat_redraws_from_cache() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::Assistant(
@@ -1138,7 +1141,7 @@ mod tests {
 
     #[test]
     fn chat_scroll_is_clamped_to_available_content() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.chat_scroll.update_metrics(1_000, 6);
         app.chat_scroll.scroll_up(usize::MAX);
@@ -1165,7 +1168,7 @@ mod tests {
 
     #[test]
     fn mouse_selection_highlights_only_selected_text_cells() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::Assistant("select me".into())]);
         let mut selection = ChatSelection::new(ChatPosition { row: 0, column: 7 });
@@ -1181,7 +1184,7 @@ mod tests {
         assert_eq!(app.selected_text(), Some("lect "));
         for x in 2..7 {
             let cell = terminal.backend().buffer().cell((x, 0)).unwrap();
-            assert_eq!(cell.fg, theme.bg);
+            assert_eq!(cell.fg, theme.fg);
             assert_eq!(cell.bg, theme.highlight);
         }
         for x in [1, 7, 15] {
@@ -1194,7 +1197,7 @@ mod tests {
 
     #[test]
     fn selection_text_preserves_newlines_between_rows() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::Assistant("one\ntwo".into())]);
         let mut selection = ChatSelection::new(ChatPosition { row: 0, column: 1 });
@@ -1212,7 +1215,7 @@ mod tests {
 
     #[test]
     fn user_prompt_lines_have_full_width_backgrounds() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::User("hello".into())]);
         let backend = TestBackend::new(20, 8);
@@ -1240,7 +1243,7 @@ mod tests {
 
     #[test]
     fn tool_system_and_error_lines_have_full_width_backgrounds() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.show_tool_content = true;
         app.set_chat(vec![
@@ -1333,7 +1336,7 @@ mod tests {
 
     #[test]
     fn tool_and_system_counters_have_right_render_priority() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::ToolCall {
@@ -1379,7 +1382,7 @@ mod tests {
 
     #[test]
     fn collapsed_headers_ellipsize_and_expanded_tools_wrap_fully() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
             name: "bash".into(),
@@ -1419,7 +1422,7 @@ mod tests {
 
     #[test]
     fn tool_results_are_collapsed_by_default_and_expand_with_ctrl_o() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
             name: "bash".into(),
@@ -1451,7 +1454,7 @@ mod tests {
 
     #[test]
     fn expanding_tools_keeps_the_bottom_visible_line_in_place() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         let response = (0..30)
             .map(|line| format!("response line {line}"))
@@ -1487,7 +1490,7 @@ mod tests {
 
     #[test]
     fn wrapped_background_lines_cover_the_full_width() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::System {
             name: "session".into(),
@@ -1513,7 +1516,7 @@ mod tests {
 
     #[test]
     fn assistant_code_fences_render_as_highlighted_code() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::Assistant(
             "```rust\nfn main() {}\n```".into(),
@@ -1531,7 +1534,7 @@ mod tests {
 
     #[test]
     fn user_code_fences_are_highlighted_without_losing_user_styling() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::User(
             "```python\nprint('hello')\n```".into(),
@@ -1553,7 +1556,7 @@ mod tests {
 
     #[test]
     fn model_output_has_boundary_spacing_but_thinking_and_text_stay_together() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.show_thinking = true;
         app.set_chat(vec![
@@ -1582,7 +1585,7 @@ mod tests {
 
     #[test]
     fn hidden_thinking_traces_are_not_rendered() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::Thinking("secret reasoning".into())]);
         app.show_thinking = false;
@@ -1600,7 +1603,7 @@ mod tests {
 
     #[test]
     fn prompt_caps_at_seven_rows_and_shows_overflow_arrows() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         let text = (0..20)
             .map(|line| format!("line {line}"))
@@ -1623,7 +1626,7 @@ mod tests {
 
     #[test]
     fn tree_view_shows_queries_and_selected_entry() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::User("first prompt".into()),
@@ -1643,13 +1646,13 @@ mod tests {
         assert!(row(&terminal, 2).contains("Q2 second prompt"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 2)).unwrap().bg,
-            theme.highlight
+            theme.cursor
         );
     }
 
     #[test]
     fn slash_command_menu_appears_and_disappears_with_filter() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/h".into()));
         let backend = TestBackend::new(40, 12);
@@ -1661,16 +1664,28 @@ mod tests {
         assert_eq!(row(&terminal, 8).trim(), "commands");
         let commands_header = terminal.backend().buffer().cell((0, 8)).unwrap();
         assert_eq!(commands_header.fg, theme.fg);
-        assert_eq!(commands_header.bg, theme.accent);
+        assert_eq!(commands_header.bg, theme.status_bg);
         assert!(row(&terminal, 9).contains("/help"));
         assert!(row(&terminal, 9).contains("Show keybindings"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 9)).unwrap().bg,
-            theme.cursor
+            theme.menu_selection
+        );
+        assert_eq!(
+            terminal.backend().buffer().cell((2, 9)).unwrap().fg,
+            theme.menu_command
+        );
+        assert_eq!(
+            terminal.backend().buffer().cell((9, 9)).unwrap().fg,
+            theme.fg
         );
         assert_eq!(
             terminal.backend().buffer().cell((2, 11)).unwrap().bg,
             theme.bg
+        );
+        assert_eq!(
+            terminal.backend().buffer().cell((4, 11)).unwrap().bg,
+            theme.cursor
         );
 
         app.handle_event(Event::Paste("x".into()));
@@ -1681,8 +1696,31 @@ mod tests {
     }
 
     #[test]
+    fn at_mention_opens_the_file_menu() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "").unwrap();
+
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.completion_root = directory.path().to_owned();
+        app.handle_event(Event::Paste("@src/ma".into()));
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 8).trim(), "files");
+        assert!(row(&terminal, 9).contains("main.rs"));
+        let label = terminal.backend().buffer().cell((2, 9)).unwrap();
+        assert_eq!(label.fg, theme.menu_command);
+        assert_eq!(label.bg, theme.menu_selection);
+    }
+
+    #[test]
     fn command_menu_scrolls_to_keep_selection_visible() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/dummy".into()));
         for _ in 0..5 {
@@ -1699,13 +1737,94 @@ mod tests {
         assert!(!row(&terminal, 7).contains("/dummy1"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 11)).unwrap().bg,
+            theme.menu_selection
+        );
+    }
+
+    #[test]
+    fn multiline_prompt_highlights_the_cursor_line() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("first line\nsecond line".into()));
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 6).starts_with("> first"));
+        assert!(row(&terminal, 7).starts_with("  second"));
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 6)).unwrap().bg,
+            theme.bg
+        );
+        for x in 0..2 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.bg
+            );
+        }
+        for x in 2..13 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.line_highlight
+            );
+        }
+        for x in [14, 19] {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.bg
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_cursor_blinks_while_focused_and_is_solid_when_unfocused() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let backend = TestBackend::new(20, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        app.set_cursor_blink(false);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_ne!(
+            terminal.backend().buffer().cell((2, 5)).unwrap().bg,
+            theme.cursor
+        );
+
+        app.handle_event(Event::FocusLost);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer().cell((2, 5)).unwrap().bg,
+            theme.cursor
+        );
+
+        app.handle_event(Event::FocusGained);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_ne!(
+            terminal.backend().buffer().cell((2, 5)).unwrap().bg,
+            theme.cursor
+        );
+
+        app.set_cursor_blink(true);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer().cell((2, 5)).unwrap().bg,
             theme.cursor
         );
     }
 
     #[test]
     fn prompt_expands_when_input_wraps() {
-        let theme = Theme::from(&Config::default().theme);
+        let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Char('x'),

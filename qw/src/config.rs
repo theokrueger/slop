@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ pub const DEFAULT_CONFIG_TOML: &str = include_str!("../qw.toml");
 pub struct Config {
     pub general: GeneralConfig,
     pub theme: ThemeConfig,
+    pub syntax: SyntaxConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,22 +46,173 @@ pub struct ThemeConfig {
     pub user_bg: Rgb,
     pub sys_bg: Rgb,
     pub err_bg: Rgb,
+    pub status_bg: Rgb,
+    pub status_highlight: Rgb,
+    pub menu_selection: Rgb,
+    pub menu_command: Rgb,
+    pub line_highlight: Rgb,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            fg: Rgb::new(0xde, 0xde, 0xde),
-            bg: Rgb::new(0x22, 0x22, 0x22),
-            accent: Rgb::new(0xaa, 0x75, 0x9f),
-            cursor: Rgb::new(0xff, 0x66, 0xcc),
-            highlight: Rgb::new(0xff, 0xff, 0xff),
-            fg_light: Rgb::new(0x78, 0x78, 0x78),
-            tool_bg: Rgb::new(0x42, 0x49, 0x3c),
-            user_bg: Rgb::new(0x42, 0x4b, 0x56),
-            sys_bg: Rgb::new(0x4f, 0x41, 0x47),
-            err_bg: Rgb::new(0x53, 0x3f, 0x3f),
+            fg: Rgb::new(0x00, 0x00, 0x00),
+            bg: Rgb::new(0xad, 0xd8, 0xe6),
+            accent: Rgb::new(0x00, 0x00, 0xcd),
+            cursor: Rgb::new(0xff, 0x00, 0x00),
+            highlight: Rgb::new(0x66, 0xcd, 0xaa),
+            fg_light: Rgb::new(0x5f, 0x6b, 0x70),
+            tool_bg: Rgb::new(0xc0, 0xc0, 0xc0),
+            user_bg: Rgb::new(0xb1, 0xe2, 0xb1),
+            sys_bg: Rgb::new(0xce, 0xaf, 0xce),
+            err_bg: Rgb::new(0xed, 0xc8, 0xce),
+            status_bg: Rgb::new(0xee, 0xe8, 0xaa),
+            status_highlight: Rgb::new(0xff, 0x00, 0x00),
+            menu_selection: Rgb::new(0xb5, 0xff, 0xd1),
+            menu_command: Rgb::new(0xb3, 0x5c, 0xaf),
+            line_highlight: Rgb::new(0x00, 0xff, 0xff),
         }
+    }
+}
+
+/// Syntax-highlighting colors. `default` applies to every language and each
+/// `[syntax.languages.<name>]` table overrides only the fields it sets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyntaxConfig {
+    pub default: SyntaxColors,
+    pub languages: BTreeMap<String, SyntaxOverride>,
+}
+
+impl SyntaxConfig {
+    /// Resolve the palette for the first matching language name, falling back
+    /// to the default palette. Matching is case-insensitive.
+    pub fn colors_for<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> SyntaxColors {
+        let mut is_rust = false;
+        let mut overrides = None;
+        for candidate in candidates {
+            is_rust |= candidate.eq_ignore_ascii_case("rust");
+            if overrides.is_none()
+                && let Some((_, language)) = self
+                    .languages
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(candidate))
+            {
+                overrides = Some(language);
+            }
+        }
+
+        let mut colors = match overrides {
+            Some(overrides) => overrides.apply(&self.default),
+            None => self.default.clone(),
+        };
+        // Rust's TextMate grammar scopes `let` and primitive types as
+        // `storage.type`, while Emacs treats `let` as a keyword. An explicit
+        // `storage` override still wins.
+        if is_rust && overrides.is_none_or(|overrides| overrides.storage.is_none()) {
+            colors.storage = colors.keyword;
+        }
+        colors
+    }
+}
+
+/// A complete palette, with values drawn from Emacs' light theme defaults and
+/// the user's `lightblue` GUI theme overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyntaxColors {
+    pub comment: Rgb,
+    pub keyword: Rgb,
+    pub string: Rgb,
+    pub number: Rgb,
+    pub constant: Rgb,
+    pub function: Rgb,
+    pub builtin: Rgb,
+    #[serde(rename = "type")]
+    pub type_name: Rgb,
+    pub storage: Rgb,
+    pub variable: Rgb,
+    pub operator: Rgb,
+    pub preprocessor: Rgb,
+    pub tag: Rgb,
+    pub attribute: Rgb,
+    pub punctuation: Rgb,
+    pub invalid: Rgb,
+}
+
+impl Default for SyntaxColors {
+    fn default() -> Self {
+        Self {
+            comment: Rgb::new(0xb2, 0x22, 0x22),
+            keyword: Rgb::new(0x00, 0x00, 0xcd),
+            string: Rgb::new(0x8b, 0x00, 0x8b),
+            number: Rgb::new(0x00, 0x6e, 0x6e),
+            constant: Rgb::new(0x00, 0x6e, 0x6e),
+            function: Rgb::new(0xff, 0x00, 0x00),
+            builtin: Rgb::new(0xb3, 0x5c, 0xaf),
+            type_name: Rgb::new(0x22, 0x8b, 0x22),
+            storage: Rgb::new(0x22, 0x8b, 0x22),
+            variable: Rgb::new(0xa0, 0x52, 0x2d),
+            operator: Rgb::new(0x00, 0x00, 0xcd),
+            preprocessor: Rgb::new(0xb3, 0x5c, 0xaf),
+            tag: Rgb::new(0x00, 0x00, 0xcd),
+            attribute: Rgb::new(0xa0, 0x52, 0x2d),
+            punctuation: Rgb::new(0x00, 0x00, 0x00),
+            invalid: Rgb::new(0xff, 0x45, 0x00),
+        }
+    }
+}
+
+/// Optional per-language overrides; unset fields inherit `[syntax.default]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyntaxOverride {
+    pub comment: Option<Rgb>,
+    pub keyword: Option<Rgb>,
+    pub string: Option<Rgb>,
+    pub number: Option<Rgb>,
+    pub constant: Option<Rgb>,
+    pub function: Option<Rgb>,
+    pub builtin: Option<Rgb>,
+    #[serde(rename = "type")]
+    pub type_name: Option<Rgb>,
+    pub storage: Option<Rgb>,
+    pub variable: Option<Rgb>,
+    pub operator: Option<Rgb>,
+    pub preprocessor: Option<Rgb>,
+    pub tag: Option<Rgb>,
+    pub attribute: Option<Rgb>,
+    pub punctuation: Option<Rgb>,
+    pub invalid: Option<Rgb>,
+}
+
+impl SyntaxOverride {
+    fn apply(&self, base: &SyntaxColors) -> SyntaxColors {
+        let mut colors = base.clone();
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(color) = self.$field { colors.$field = color; })+
+            };
+        }
+        apply!(
+            comment,
+            keyword,
+            string,
+            number,
+            constant,
+            function,
+            builtin,
+            type_name,
+            storage,
+            variable,
+            operator,
+            preprocessor,
+            tag,
+            attribute,
+            punctuation,
+            invalid,
+        );
+        colors
     }
 }
 
@@ -235,9 +388,32 @@ mod tests {
     }
 
     #[test]
+    fn syntax_overrides_merge_with_defaults_case_insensitively() {
+        let config = Config::from_toml(
+            "[syntax.default]\nkeyword = \"#010203\"\n[syntax.languages.rust]\nstring = \"#040506\"\n",
+        )
+        .unwrap();
+        let defaults = SyntaxColors::default();
+        assert_eq!(config.syntax.default.keyword, Rgb::new(1, 2, 3));
+
+        let rust = config.syntax.colors_for(["RUST"]);
+        assert_eq!(rust.keyword, Rgb::new(1, 2, 3));
+        assert_eq!(rust.string, Rgb::new(4, 5, 6));
+        assert_eq!(rust.function, defaults.function);
+        // Rust maps storage types to the keyword color unless overridden.
+        assert_eq!(rust.storage, Rgb::new(1, 2, 3));
+
+        let python = config.syntax.colors_for(["python"]);
+        assert_eq!(python.string, defaults.string);
+        assert_eq!(python.storage, defaults.storage);
+    }
+
+    #[test]
     fn invalid_colors_and_unknown_fields_are_errors() {
         assert!(Config::from_toml("[theme]\nfg = \"red\"\n").is_err());
         assert!(Config::from_toml("[theme]\nunknown = true\n").is_err());
+        assert!(Config::from_toml("[syntax.default]\nunknown = \"#000000\"\n").is_err());
+        assert!(Config::from_toml("[syntax.languages.rust]\nunknown = \"#000000\"\n").is_err());
         assert!(Config::from_toml("[general]\neditor = \"\"").is_err());
         assert!(Config::from_toml("[general]\neditor = \"'unclosed\"").is_err());
     }

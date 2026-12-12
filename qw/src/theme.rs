@@ -4,7 +4,7 @@ use std::str::FromStr;
 use ratatui::style::Color;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::config::ThemeConfig;
+use crate::config::{Config, SyntaxConfig, ThemeConfig};
 
 /// An RGB color serialized as a six-digit hexadecimal string in TOML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl<'de> Deserialize<'de> for Rgb {
 }
 
 /// Runtime ratatui colors derived from the user configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub fg: Color,
     pub bg: Color,
@@ -85,21 +85,34 @@ pub struct Theme {
     pub user_bg: Color,
     pub sys_bg: Color,
     pub err_bg: Color,
+    pub status_bg: Color,
+    pub status_highlight: Color,
+    pub menu_selection: Color,
+    pub menu_command: Color,
+    pub line_highlight: Color,
+    pub syntax: SyntaxConfig,
 }
 
-impl From<&ThemeConfig> for Theme {
-    fn from(config: &ThemeConfig) -> Self {
+impl From<&Config> for Theme {
+    fn from(config: &Config) -> Self {
+        let theme: &ThemeConfig = &config.theme;
         Self {
-            fg: config.fg.to_ratatui(),
-            bg: config.bg.to_ratatui(),
-            accent: config.accent.to_ratatui(),
-            cursor: config.cursor.to_ratatui(),
-            highlight: config.highlight.to_ratatui(),
-            fg_light: config.fg_light.to_ratatui(),
-            tool_bg: config.tool_bg.to_ratatui(),
-            user_bg: config.user_bg.to_ratatui(),
-            sys_bg: config.sys_bg.to_ratatui(),
-            err_bg: config.err_bg.to_ratatui(),
+            fg: theme.fg.to_ratatui(),
+            bg: theme.bg.to_ratatui(),
+            accent: theme.accent.to_ratatui(),
+            cursor: theme.cursor.to_ratatui(),
+            highlight: theme.highlight.to_ratatui(),
+            fg_light: theme.fg_light.to_ratatui(),
+            tool_bg: theme.tool_bg.to_ratatui(),
+            user_bg: theme.user_bg.to_ratatui(),
+            sys_bg: theme.sys_bg.to_ratatui(),
+            err_bg: theme.err_bg.to_ratatui(),
+            status_bg: theme.status_bg.to_ratatui(),
+            status_highlight: theme.status_highlight.to_ratatui(),
+            menu_selection: theme.menu_selection.to_ratatui(),
+            menu_command: theme.menu_command.to_ratatui(),
+            line_highlight: theme.line_highlight.to_ratatui(),
+            syntax: config.syntax.clone(),
         }
     }
 }

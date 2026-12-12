@@ -12,6 +12,12 @@ cargo run
 Start a prompt with `/` to show filtered slash commands. Use Up/Down to select and
 Enter to run. `/help` renders the keybindings as a Markdown table. `/tree` opens a
 full-screen query tree with arrow navigation, Enter to jump, and Escape to close.
+Left/Right still move through the prompt while the command menu is open, and the
+prompt cursor stays visible.
+
+Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
+project files and directories with `fd` (falling back to a directory walk),
+then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
 ## Keys
 
@@ -37,7 +43,10 @@ full-screen query tree with arrow navigation, Enter to jump, and Escape to close
 
 Arrow keys, Backspace/Delete, and bracketed paste are supported. The
 prompt grows with wrapped and explicit lines up to seven rows, with `^` / `v`
-indicators for hidden content above or below. Shift+Enter requires a terminal
+indicators for hidden content above or below. Multiline prompts highlight the
+current line's text, hl-line-style, without filling the trailing blank space.
+The prompt cursor blinks while the terminal window has focus and is solid
+otherwise; terminals that do not report focus events always blink. Shift+Enter requires a terminal
 that supports the kitty keyboard protocol; other terminals may report it as a
 plain Enter.
 
@@ -59,17 +68,60 @@ Omitted settings use the built-in defaults.
 editor = "emacs -nw"
 
 [theme]
-fg = "#dedede"
-bg = "#222222"
-accent = "#aa759f"
-cursor = "#ff66cc"
-highlight = "#ffffff"
-fg_light = "#787878"
-tool_bg = "#42493c"
-user_bg = "#424b56"
-sys_bg = "#4f4147"
-err_bg = "#533f3f"
+fg = "#000000"
+bg = "#add8e6"
+accent = "#0000cd"
+cursor = "#ff0000"
+highlight = "#66cdaa"
+fg_light = "#5f6b70"
+tool_bg = "#c0c0c0"
+user_bg = "#b1e2b1"
+sys_bg = "#ceafce"
+err_bg = "#edc8ce"
+status_bg = "#eee8aa"
+status_highlight = "#ff0000"
+menu_selection = "#b5ffd1"
+menu_command = "#b35caf"
+line_highlight = "#00ffff"
+
+[syntax.default]
+comment = "#b22222"
+keyword = "#0000cd"
+string = "#8b008b"
+number = "#006e6e"
+constant = "#006e6e"
+function = "#ff0000"
+builtin = "#b35caf"
+type = "#228b22"
+storage = "#228b22"
+variable = "#a0522d"
+operator = "#0000cd"
+preprocessor = "#b35caf"
+tag = "#0000cd"
+attribute = "#a0522d"
+punctuation = "#000000"
+invalid = "#ff4500"
+
+# Any subset of the keys above, for one language.
+[syntax.languages.rust]
+keyword = "#800080"
+string = "#8b2252"
 ```
+
+The default theme and syntax palette mirror the Emacs `lightblue` GUI
+theme: LightBlue background, black text, red cursor, MediumAquamarine
+selection, a PaleGoldenrod status bar whose project name is bold with a red
+Emacs-style underline, Helm-style command menu with green selection and pink
+command names, a cyan hl-line-style prompt line highlight, Blue3 keywords, Magenta4 strings, red functions,
+`#b35caf` builtins, and teal constants. Inline code,
+headings, links, list markers, and muted text follow the same palette.
+
+Syntax colors are resolved per language. Fence labels, syntax names, and file
+extensions are matched case-insensitively; a `[syntax.languages.<name>]` table
+only overrides the keys it sets and inherits everything else from
+`[syntax.default]`. Rust's grammar scopes `let` and primitive types as
+`storage.type`, so Rust uses the keyword color for `storage` by default; an
+explicit `storage` override wins.
 
 The editor command supports shell-style quoting but is not evaluated by a
 shell. Ctrl+G suspends the TUI, opens a temporary `prompt.md`, and resumes with
@@ -82,12 +134,14 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
 - `harness`: replaceable `Harness` trait plus the dummy implementation
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
+- `menu`: shared slash-command and `@` file-mention completion menu
 - `runtime`: terminal lifecycle, event dispatch, and external-editor resume
 - `ui`: cached Ratatui rendering; stable frames use visible rows and appends are incremental
 - `config` / `theme`: validated TOML configuration and color conversion
 
 Highlighting uses [syntect](https://github.com/trishume/syntect) with
-[bat's two-face grammars](https://github.com/CosmicHorrorDev/two-face), using the Solarized Dark palette.
+[bat's two-face grammars](https://github.com/CosmicHorrorDev/two-face) and the
+configurable palette described above.
 
 User prompt blocks and sticky prompts use two cells of horizontal content padding.
 

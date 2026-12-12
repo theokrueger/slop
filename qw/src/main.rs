@@ -35,7 +35,7 @@ fn main() -> Result<()> {
     }
 
     let config = Config::load()?;
-    let theme = Theme::from(&config.theme);
+    let theme = Theme::from(&config);
     let mut app = App::new(project_directory());
     qw::runtime::run(&mut app, &theme, &config.general.editor)
 }

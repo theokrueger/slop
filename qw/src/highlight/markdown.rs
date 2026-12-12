@@ -1,14 +1,12 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-const BLUE: Color = Color::Rgb(0x26, 0x8b, 0xd2);
-const YELLOW: Color = Color::Rgb(0xb5, 0x89, 0x00);
-const MUTED: Color = Color::Rgb(0x93, 0xa1, 0xa1);
+use crate::theme::Theme;
 
-pub fn markdown_lines(text: &str) -> Vec<Line<'static>> {
-    let mut renderer = Renderer::default();
+pub fn markdown_lines(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let mut renderer = Renderer::new(theme);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     for event in Parser::new_ext(text, options) {
@@ -17,8 +15,8 @@ pub fn markdown_lines(text: &str) -> Vec<Line<'static>> {
     renderer.finish()
 }
 
-#[derive(Default)]
-struct Renderer {
+struct Renderer<'a> {
+    theme: &'a Theme,
     output: Vec<Line<'static>>,
     spans: Vec<Span<'static>>,
     style: Style,
@@ -32,7 +30,24 @@ struct Renderer {
     table: Option<Table>,
 }
 
-impl Renderer {
+impl<'a> Renderer<'a> {
+    fn new(theme: &'a Theme) -> Self {
+        Self {
+            theme,
+            output: Vec::new(),
+            spans: Vec::new(),
+            style: Style::default(),
+            style_stack: Vec::new(),
+            prefix: String::new(),
+            continuation_prefix: String::new(),
+            prefix_style: Style::default(),
+            list_stack: Vec::new(),
+            quote_depth: 0,
+            code: None,
+            table: None,
+        }
+    }
+
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Start(tag) => self.start(tag),
@@ -44,7 +59,11 @@ impl Renderer {
                     self.text(&text);
                 }
             }
-            Event::Code(code) => self.span(code, self.style.fg(YELLOW)),
+            Event::Code(code) => {
+                let markdown = self.theme.syntax.colors_for(["markdown"]);
+                let style = self.style.fg(markdown.string.to_ratatui());
+                self.span(code, style);
+            }
             Event::InlineHtml(html) | Event::Html(html) => self.text(&html),
             Event::SoftBreak => self.span(" ", self.style),
             Event::HardBreak => self.finish_line(),
@@ -52,7 +71,7 @@ impl Renderer {
                 self.finish_line();
                 self.output.push(Line::from(Span::styled(
                     "────────────────────────────────────────",
-                    Style::default().fg(MUTED),
+                    Style::default().fg(self.theme.fg_light),
                 )));
                 self.blank();
             }
@@ -90,7 +109,9 @@ impl Renderer {
             }
             Tag::Heading { level, .. } => {
                 self.finish_line();
-                let mut style = Style::default().fg(BLUE).add_modifier(Modifier::BOLD);
+                let mut style = Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD);
                 if level == HeadingLevel::H1 {
                     style = style.add_modifier(Modifier::UNDERLINED);
                 }
@@ -112,7 +133,7 @@ impl Renderer {
                 self.code = Some((language, String::new()));
                 self.output.push(Line::from(Span::styled(
                     format!("```{}", self.code.as_ref().unwrap().0),
-                    Style::default().fg(MUTED),
+                    Style::default().fg(self.theme.fg_light),
                 )));
             }
             Tag::List(start) => {
@@ -132,12 +153,16 @@ impl Renderer {
                 };
                 self.prefix = format!("{}{marker}", "  ".repeat(depth));
                 self.continuation_prefix = " ".repeat(self.prefix.width());
-                self.prefix_style = Style::default().fg(BLUE);
+                self.prefix_style = Style::default().fg(self.theme.accent);
             }
             Tag::BlockQuote(_) => {
                 self.finish_line();
                 self.quote_depth += 1;
-                self.push_style(Style::default().fg(MUTED).add_modifier(Modifier::ITALIC));
+                self.push_style(
+                    Style::default()
+                        .fg(self.theme.fg_light)
+                        .add_modifier(Modifier::ITALIC),
+                );
                 self.prefix = self.quote_prefix();
                 self.continuation_prefix = self.prefix.clone();
                 self.prefix_style = self.style;
@@ -148,7 +173,8 @@ impl Renderer {
                 self.push_style(self.style.add_modifier(Modifier::CROSSED_OUT));
             }
             Tag::Link { .. } | Tag::Image { .. } => {
-                self.push_style(self.style.fg(BLUE).add_modifier(Modifier::UNDERLINED));
+                let style = self.style.fg(self.theme.accent);
+                self.push_style(style.add_modifier(Modifier::UNDERLINED));
             }
             _ => {}
         }
@@ -263,18 +289,24 @@ impl Renderer {
             return;
         };
         if language.eq_ignore_ascii_case("mermaid") {
-            if let Some(lines) = super::mermaid::render(&body) {
+            if let Some(lines) = super::mermaid::render(&body, self.theme) {
                 self.output.extend(lines);
             } else {
                 self.output.extend(body.split('\n').map(|line| {
-                    Line::from(Span::styled(line.to_owned(), Style::default().fg(MUTED)))
+                    Line::from(Span::styled(
+                        line.to_owned(),
+                        Style::default().fg(self.theme.fg_light),
+                    ))
                 }));
             }
         } else {
-            self.output.extend(super::highlight_code(&language, &body));
+            self.output
+                .extend(super::highlight_code(&language, &body, self.theme));
         }
-        self.output
-            .push(Line::from(Span::styled("```", Style::default().fg(MUTED))));
+        self.output.push(Line::from(Span::styled(
+            "```",
+            Style::default().fg(self.theme.fg_light),
+        )));
         self.blank();
     }
 
@@ -309,9 +341,15 @@ mod tests {
             .collect()
     }
 
+    fn render(text: &str) -> (Theme, Vec<Line<'static>>) {
+        let theme = Theme::from(&crate::config::Config::default());
+        let lines = markdown_lines(text, &theme);
+        (theme, lines)
+    }
+
     #[test]
     fn markdown_constructs_use_pi_style_presentation() {
-        let lines = markdown_lines(
+        let (theme, lines) = render(
             "# Title\n\n**bold** *italic* `code` [link](https://example.com)\n\n- one\n- two\n\n> quote\n\n---",
         );
         let title = lines.iter().find(|line| text(line) == "Title").unwrap();
@@ -331,12 +369,8 @@ mod tests {
         assert!(inline.spans.iter().any(|span| {
             span.content == "italic" && span.style.add_modifier.contains(Modifier::ITALIC)
         }));
-        assert!(
-            inline
-                .spans
-                .iter()
-                .any(|span| span.content == "code" && span.style.fg == Some(YELLOW))
-        );
+        assert!(inline.spans.iter().any(|span| span.content == "code"
+            && span.style.fg == Some(theme.syntax.default.string.to_ratatui())));
         assert!(inline.spans.iter().any(|span| {
             span.content == "link" && span.style.add_modifier.contains(Modifier::UNDERLINED)
         }));
@@ -355,8 +389,7 @@ mod tests {
 
     #[test]
     fn tables_are_aligned_with_markdown_column_rules() {
-        let lines =
-            markdown_lines("| Name | Count |\n|:-----|------:|\n| foo | 1 |\n| longer | 22 |");
+        let (_, lines) = render("| Name | Count |\n|:-----|------:|\n| foo | 1 |\n| longer | 22 |");
         assert!(lines.iter().any(|line| text(line).starts_with("| Name")));
         assert!(lines.iter().any(|line| text(line).contains("-:")));
         assert!(lines.iter().any(|line| text(line).contains("22")));
@@ -366,7 +399,7 @@ mod tests {
 
     #[test]
     fn softbreaks_become_spaces_and_third_level_headings_keep_hashes() {
-        let lines = markdown_lines("one\ntwo\n\n### Third");
+        let (_, lines) = render("one\ntwo\n\n### Third");
         assert_eq!(text(&lines[0]), "one two");
         assert!(lines.iter().any(|line| text(line) == "### Third"));
     }

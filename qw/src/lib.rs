@@ -8,6 +8,7 @@ pub mod editor;
 pub mod external_editor;
 pub mod harness;
 pub mod highlight;
+pub mod menu;
 pub mod runtime;
 pub mod theme;
 pub mod tree;

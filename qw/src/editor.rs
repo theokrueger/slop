@@ -28,6 +28,24 @@ impl Editor {
         self.text.is_empty()
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Replace the text between `start` and the cursor, leaving the cursor at
+    /// the end of the replacement.
+    pub fn replace_before_cursor(&mut self, start: usize, replacement: &str) {
+        self.text.replace_range(start..self.cursor, replacement);
+        self.cursor = start + replacement.len();
+    }
+
+    pub fn set_cursor(&mut self, cursor: usize) {
+        self.cursor = cursor.min(self.text.len());
+        while !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+    }
+
     pub fn set_text(&mut self, text: &str) {
         self.text.clear();
         self.cursor = 0;

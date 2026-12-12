@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -9,6 +10,7 @@ use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection};
 use crate::commands::{self, SlashCommand};
 use crate::editor::Editor;
 use crate::harness::{self, DummyHarness, Harness, Status};
+use crate::menu::{Menu, MenuAction};
 
 const MOUSE_SCROLL_LINES: usize = 1;
 
@@ -34,10 +36,13 @@ pub struct App {
     pub(crate) selected_text: Option<String>,
     harness: Box<dyn Harness>,
     pending_actions: VecDeque<AppAction>,
-    command_filter: String,
-    command_index: usize,
+    menu: Option<Menu>,
+    menu_key: Option<(String, usize)>,
+    pub(crate) completion_root: PathBuf,
     pub(crate) tree_selection: Option<usize>,
     pub(crate) tree_scroll: usize,
+    focused: bool,
+    cursor_blink: bool,
     should_quit: bool,
 }
 
@@ -62,10 +67,13 @@ impl App {
             selected_text: None,
             harness,
             pending_actions: VecDeque::new(),
-            command_filter: String::new(),
-            command_index: 0,
+            menu: None,
+            menu_key: None,
+            completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             tree_selection: None,
             tree_scroll: 0,
+            focused: true,
+            cursor_blink: true,
             should_quit: false,
         }
     }
@@ -80,6 +88,17 @@ impl App {
 
     pub fn should_quit(&self) -> bool {
         self.should_quit
+    }
+
+    /// The prompt cursor blinks while the terminal has focus and stays solid
+    /// when it does not. Terminals that do not report focus events are always
+    /// treated as focused.
+    pub(crate) fn cursor_visible(&self) -> bool {
+        !self.focused || self.cursor_blink
+    }
+
+    pub(crate) fn set_cursor_blink(&mut self, visible: bool) {
+        self.cursor_blink = visible;
     }
 
     /// Add a runtime-produced item. ChatScroll preserves the current anchor
@@ -105,10 +124,6 @@ impl App {
         self.pending_actions.pop_front()
     }
 
-    pub fn command_candidates(&self) -> Vec<&'static SlashCommand> {
-        commands::candidates(self.editor.text())
-    }
-
     pub fn tree_entries(&self) -> Vec<crate::tree::TreeEntry> {
         crate::tree::entries(&self.chat, &self.user_prompt_rows)
     }
@@ -117,25 +132,30 @@ impl App {
         self.tree_selection
     }
 
-    pub fn selected_command(&self) -> usize {
-        self.command_index
+    pub fn menu(&self) -> Option<&Menu> {
+        self.menu.as_ref()
     }
 
-    pub(crate) fn sync_command_state(&mut self) {
-        if self.command_filter != self.editor.text() {
-            self.command_filter = self.editor.text().to_owned();
-            self.command_index = 0;
+    pub(crate) fn sync_menu(&mut self) {
+        let key = (self.editor.text().to_owned(), self.editor.cursor());
+        if self.menu_key.as_ref() == Some(&key) {
+            return;
         }
-        let count = self.command_candidates().len();
-        self.command_index = if count == 0 {
-            0
-        } else {
-            self.command_index.min(count - 1)
-        };
+        self.menu = Menu::build(
+            self.editor.text(),
+            self.editor.cursor(),
+            &self.completion_root,
+        );
+        self.menu_key = Some(key);
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.menu_key = Some((self.editor.text().to_owned(), self.editor.cursor()));
     }
 
     pub fn handle_event(&mut self, event: Event) {
-        self.sync_command_state();
+        self.sync_menu();
         if self.tree_selection.is_some() && matches!(event, Event::Mouse(_)) {
             return;
         }
@@ -146,6 +166,8 @@ impl App {
             Event::Paste(text) => self.editor.insert_str(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Resize(_, _) => self.clear_selection(),
+            Event::FocusGained => self.focused = true,
+            Event::FocusLost => self.focused = false,
             _ => {}
         }
     }
@@ -156,7 +178,11 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc {
-            self.should_quit = true;
+            if self.menu.is_some() {
+                self.close_menu();
+            } else {
+                self.should_quit = true;
+            }
             return;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -199,17 +225,17 @@ impl App {
             KeyCode::PageDown => {
                 self.scroll_chat_down(self.chat_scroll.viewport_height().max(1));
             }
-            KeyCode::Up if !self.command_candidates().is_empty() => {
-                self.select_command(false);
+            KeyCode::Up if self.menu.is_some() => {
+                self.select_menu(false);
             }
-            KeyCode::Down if !self.command_candidates().is_empty() => {
-                self.select_command(true);
+            KeyCode::Down if self.menu.is_some() => {
+                self.select_menu(true);
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.editor.newline();
             }
-            KeyCode::Enter if !self.command_candidates().is_empty() => {
-                self.execute_command();
+            KeyCode::Enter if self.menu.is_some() => {
+                self.accept_menu();
             }
             KeyCode::Enter => self.submit(),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -224,10 +250,18 @@ impl App {
             KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.editor.move_end();
             }
-            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Left
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.editor.move_word_left();
             }
-            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.editor.move_word_right();
             }
             KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -404,25 +438,44 @@ impl App {
         }
     }
 
-    fn select_command(&mut self, forward: bool) {
-        let count = self.command_candidates().len();
-        if count == 0 {
-            return;
+    fn select_menu(&mut self, forward: bool) {
+        if let Some(menu) = &mut self.menu {
+            menu.select(forward);
         }
-        self.command_index = if forward {
-            (self.command_index + 1) % count
-        } else {
-            self.command_index.checked_sub(1).unwrap_or(count - 1)
-        };
     }
 
-    fn execute_command(&mut self) {
-        let Some(command) = self.command_candidates().get(self.command_index).copied() else {
+    fn accept_menu(&mut self) {
+        let Some(action) = self
+            .menu
+            .as_ref()
+            .and_then(Menu::selected_item)
+            .map(|item| item.action.clone())
+        else {
             return;
         };
+        match action {
+            MenuAction::Command(command) => self.execute_command(command),
+            MenuAction::InsertFile {
+                start,
+                value,
+                append_space,
+                cursor_back,
+            } => {
+                let mut insertion = value;
+                if append_space {
+                    insertion.push(' ');
+                }
+                let cursor = start + insertion.len().saturating_sub(cursor_back);
+                self.editor.replace_before_cursor(start, &insertion);
+                self.editor.set_cursor(cursor);
+                self.close_menu();
+            }
+        }
+    }
+
+    fn execute_command(&mut self, command: &'static SlashCommand) {
         self.editor.clear();
-        self.command_filter.clear();
-        self.command_index = 0;
+        self.close_menu();
         if command.name == "tree" {
             let count = self.tree_entries().len();
             self.tree_selection = Some(count.saturating_sub(1));
@@ -634,12 +687,15 @@ mod tests {
     fn slash_commands_filter_and_execute_help() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/h".into()));
-        assert_eq!(app.command_candidates()[0].name, "help");
+        app.sync_menu();
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items[0].label, "/help");
+        assert_eq!(menu.selected_index(), 0);
         app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.selected_command(), 0);
+        assert_eq!(app.menu().unwrap().selected_index(), 0);
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.editor.is_empty());
-        assert!(app.command_candidates().is_empty());
+        assert!(app.menu().is_none());
         let ChatItem::Assistant(help) = app.chat.last().unwrap() else {
             panic!("expected help response");
         };
@@ -724,14 +780,50 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_arrows_and_alt_backspace_edit_words() {
+    fn arrows_move_the_prompt_cursor_while_the_command_menu_is_open() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/h".into()));
+        app.sync_menu();
+        assert!(app.menu().is_some());
+        app.handle_event(key(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.editor.wrapped(80).cursor_column, 1);
+        assert!(app.menu().is_some());
+        app.handle_event(key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.editor.wrapped(80).cursor_column, 2);
+    }
+
+    #[test]
+    fn at_mentions_open_a_file_menu_and_insert_the_path() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "").unwrap();
+
+        let mut app = App::new("qw".into());
+        app.completion_root = directory.path().to_owned();
+        app.handle_event(Event::Paste("look at @src/ma".into()));
+        app.sync_menu();
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.kind, crate::menu::MenuKind::Files);
+        assert!(menu.items.iter().any(|item| item.label == "main.rs"));
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "look at @src/main.rs ");
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn ctrl_and_alt_arrows_move_by_words() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("one two".into()));
         app.handle_event(key(KeyCode::Left, KeyModifiers::CONTROL));
         assert_eq!(app.editor.wrapped(80).cursor_column, 4);
         app.handle_event(key(KeyCode::Right, KeyModifiers::CONTROL));
         assert_eq!(app.editor.wrapped(80).cursor_column, 7);
-        app.handle_event(key(KeyCode::Right, KeyModifiers::CONTROL));
+        app.handle_event(key(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.editor.wrapped(80).cursor_column, 4);
+        app.handle_event(key(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.editor.wrapped(80).cursor_column, 7);
+        app.handle_event(key(KeyCode::Right, KeyModifiers::ALT));
         app.handle_event(key(KeyCode::Backspace, KeyModifiers::ALT));
         assert_eq!(app.editor.text(), "one ");
     }
