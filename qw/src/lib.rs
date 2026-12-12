@@ -6,6 +6,7 @@ pub mod config;
 pub mod editor;
 pub mod external_editor;
 pub mod harness;
+pub mod highlight;
 pub mod runtime;
 pub mod theme;
 pub mod ui;

@@ -64,6 +64,9 @@ impl TerminalSession {
             return Err(error).context("failed to configure terminal");
         }
         self.active = true;
+        self.terminal
+            .hide_cursor()
+            .context("failed to hide terminal cursor")?;
         Ok(())
     }
 

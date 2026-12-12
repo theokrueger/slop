@@ -1,3 +1,20 @@
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub current: Duration,
+    pub total: Duration,
+}
+
+impl Timing {
+    pub const fn new(current_ms: u64, total_ms: u64) -> Self {
+        Self {
+            current: Duration::from_millis(current_ms),
+            total: Duration::from_millis(total_ms),
+        }
+    }
+}
+
 /// Presentation-only chat items. The future harness can map its event stream
 /// onto these variants without changing the renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +26,7 @@ pub enum ChatItem {
         name: String,
         params: String,
         body: String,
+        timing: Timing,
     },
     Error {
         source: String,
@@ -18,6 +36,7 @@ pub enum ChatItem {
         name: String,
         arguments: String,
         result: String,
+        timing: Timing,
     },
 }
 
@@ -26,19 +45,29 @@ pub enum ChatItem {
 pub struct ChatLog {
     items: Vec<ChatItem>,
     revision: u64,
+    epoch: u64,
 }
 
 impl ChatLog {
     pub fn from_items(items: Vec<ChatItem>) -> Self {
-        Self { items, revision: 1 }
+        Self {
+            items,
+            revision: 1,
+            epoch: 1,
+        }
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn replace(&mut self, items: Vec<ChatItem>) {
         self.items = items;
+        self.epoch = self.epoch.wrapping_add(1);
         self.bump();
     }
 
@@ -134,6 +163,16 @@ impl ChatScroll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_keeps_epoch_but_replacement_changes_it() {
+        let mut log = ChatLog::from_items(vec![ChatItem::Assistant("one".into())]);
+        let epoch = log.epoch();
+        log.push(ChatItem::Assistant("two".into()));
+        assert_eq!(log.epoch(), epoch);
+        log.replace(vec![ChatItem::Assistant("new".into())]);
+        assert_ne!(log.epoch(), epoch);
+    }
 
     #[test]
     fn scrolling_is_bounded_and_bottom_follows_output() {

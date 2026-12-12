@@ -30,7 +30,8 @@ cargo run
 - **Ctrl+K**: delete the current prompt line
 
 Arrow keys, Backspace/Delete, and bracketed paste are supported. The
-prompt grows with wrapped and explicit lines. Shift+Enter requires a terminal
+prompt grows with wrapped and explicit lines up to seven rows, with `^` / `v`
+indicators for hidden content above or below. Shift+Enter requires a terminal
 that supports the kitty keyboard protocol; other terminals may report it as a
 plain Enter.
 
@@ -73,9 +74,18 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `chat`: chat event types and anchored scrolling
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
 - `harness`: replaceable `Harness` trait plus the dummy implementation
+- `highlight`: cached syntect/two-face highlighting for fenced assistant code blocks
 - `runtime`: terminal lifecycle, event dispatch, and external-editor resume
-- `ui`: cached Ratatui rendering; stable frames use binary search and visible rows only
+- `ui`: cached Ratatui rendering; stable frames use visible rows and appends are incremental
 - `config` / `theme`: validated TOML configuration and color conversion
+
+Highlighting uses [syntect](https://github.com/trishume/syntect) with
+[bat's two-face grammars](https://github.com/CosmicHorrorDev/two-face).
+
+User prompt blocks and sticky prompts use two cells of horizontal content padding.
+
+Assistant code fences support Python, Rust, Lua, SystemVerilog, Markdown, C/C++,
+Bash, TOML, JSON, YAML, TypeScript, and other bundled bat grammars.
 
 Configuration resets use a same-directory temporary file and atomic rename.
 Automatic creation uses exclusive file creation so concurrent launches cannot

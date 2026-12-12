@@ -234,11 +234,12 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll_chat_down(MOUSE_SCROLL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selected_text = None;
-                self.chat_selection = self
-                    .chat_contains(mouse.column, mouse.row)
-                    .then(|| self.position_from_mouse(mouse.column, mouse.row))
-                    .flatten()
-                    .map(ChatSelection::new);
+                self.chat_selection = if self.chat_contains(mouse.column, mouse.row) {
+                    self.position_from_mouse(mouse.column, mouse.row)
+                        .map(ChatSelection::new)
+                } else {
+                    None
+                };
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(position) = self.position_from_mouse(mouse.column, mouse.row)

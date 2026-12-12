@@ -3,7 +3,7 @@
 
 use std::fmt::Debug;
 
-use crate::chat::ChatItem;
+use crate::chat::{ChatItem, Timing};
 
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -91,6 +91,7 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "session".into(),
             params: "mode=demo".into(),
             body: "Harness not connected; displaying dummy conversation data.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::User("Inspect the project and explain how the interface is organized.".into()),
         ChatItem::Thinking(
@@ -101,6 +102,7 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "read".into(),
             arguments: "src/main.rs".into(),
             result: "Read 42 lines · the terminal session starts the event loop.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "The interface is split into chat, a one-line status area, and an expandable prompt. Configuration is loaded before the terminal enters raw mode."
@@ -110,6 +112,7 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "bash".into(),
             arguments: "cargo test".into(),
             result: "✓ all tests passed".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "This conversation is dummy data. Model streaming and real tools will be connected later."
@@ -126,11 +129,13 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "edit".into(),
             arguments: "src/editor.rs".into(),
             result: "Added multiline wrapping and UTF-8 cursor regression tests.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::ToolCall {
             name: "bash".into(),
             arguments: "cargo test && cargo clippy --all-targets -- -D warnings".into(),
             result: "✓ tests passed · lint clean".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "Multiline input is covered. The prompt grows with wrapped text and the cursor remains on the correct visual row."
@@ -157,6 +162,7 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "grep".into(),
             arguments: "draw_chat|ChatScroll|sticky_user_line src".into(),
             result: "Found the renderer, anchored scroll state, and active-turn prompt tracking.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "Each logical chat line is wrapped independently so its background can fill every visual row. The layout pass records item ranges before clipping anything to the viewport.\nWhen the width changes, wrapped heights are recomputed. If you are reading older output, ChatScroll adjusts its offset to keep the same content anchored instead of jumping to the bottom. At the bottom, new output continues to follow automatically.\nIf the active user prompt has moved above the viewport, only its first line is overlaid at the top. The overlay changes when the next turn becomes active."
@@ -174,6 +180,7 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "read".into(),
             arguments: "src/ui.rs:50-260".into(),
             result: "Read chat layout, full-width backgrounds, sticky prompt selection, and viewport rendering.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "The important invariant is that scrolling never changes the underlying conversation. It only changes which rendered rows are visible. Padding and sticky overlays are derived during rendering, so toggling thinking or resizing the terminal does not mutate chat items.\nKeyboard paging uses the current chat viewport height. Mouse scrolling moves exactly one row. Both operations are clamped to the available content, and a very large scroll request cannot overflow the offset.\nThis final paragraph is intentionally long to provide more material for visual inspection, wrapping checks, color checks, and sticky prompt behavior near the end of the dummy session."
@@ -183,14 +190,63 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             name: "checkpoint".into(),
             params: "stage=rendering".into(),
             body: "Dummy checkpoint: rendering, scrolling, editing, configuration, and external-editor resume are all represented in this session.".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::ToolCall {
             name: "bash".into(),
             arguments: "cargo test --quiet".into(),
             result: "✓ unit tests passed · rendering regressions covered · ready for manual inspection".into(),
+            timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
             "You can now page through several turns, resize the terminal, toggle thinking with Ctrl+T, and watch the active user prompt remain available while its response is offscreen."
+                .into(),
+        ),
+        ChatItem::Assistant(
+            r#"The same renderer also handles fenced source blocks with embedded grammars:
+```rust
+fn main() {
+    println!("hello from Rust");
+}
+```
+```systemverilog
+module counter(input logic clk);
+  logic [7:0] count;
+  always_ff @(posedge clk) count <= count + 1;
+endmodule
+```"#
+                .into(),
+        ),
+        ChatItem::Assistant(
+            r#"Additional language samples:
+```python
+def greet(name: str) -> str:
+    return f"Hello, {name}"
+```
+```lua
+local function greet(name)
+  return "Hello, " .. name
+end
+```
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cargo test --quiet
+```
+```cpp
+#include <iostream>
+int main() {
+  std::cout << "Hello from C++" << std::endl;
+}
+```
+```toml
+[package]
+name = "qw"
+version = "0.1.0"
+```
+```json
+{"answer": 42, "languages": ["TOML", "JSON", "Python", "Lua"]}
+```"#
                 .into(),
         ),
         ChatItem::Error {

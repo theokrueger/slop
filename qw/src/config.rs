@@ -86,14 +86,11 @@ impl Config {
         } else {
             InitConfigStatus::Created
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
         let parent = path
             .parent()
             .context("configuration path must have a parent directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
             format!("failed to create temporary config in {}", parent.display())
         })?;
