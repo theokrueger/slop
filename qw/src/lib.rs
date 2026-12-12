@@ -1,8 +1,11 @@
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod chat;
 pub mod config;
 pub mod editor;
 pub mod external_editor;
 pub mod harness;
+pub mod runtime;
 pub mod theme;
 pub mod ui;

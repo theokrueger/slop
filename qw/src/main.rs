@@ -1,23 +1,12 @@
-use std::io::{self, Stdout};
-use std::path::Path;
-use std::time::Duration;
+#![forbid(unsafe_code)]
 
-use anyhow::{Context, Result};
+use std::path::Path;
+
+use anyhow::Result;
 use clap::Parser;
-use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use qw::app::{App, AppAction};
+use qw::app::App;
 use qw::config::{Config, InitConfigStatus};
-use qw::external_editor;
 use qw::theme::Theme;
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 
 #[derive(Debug, Parser)]
 #[command(name = "qw", version, about = "A minimal terminal coding harness")]
@@ -39,7 +28,7 @@ fn main() -> Result<()> {
                 println!("Replaced configuration at {}", path.display());
             }
             InitConfigStatus::AlreadyExists => {
-                unreachable!("explicit init replaces existing files")
+                println!("Configuration already exists at {}", path.display());
             }
         }
         return Ok(());
@@ -47,113 +36,39 @@ fn main() -> Result<()> {
 
     let config = Config::load()?;
     let theme = Theme::from(&config.theme);
-    let mut app = App::new(directory_basename());
-    let mut session = TerminalSession::new()?;
-    session.run(&mut app, &theme, &config.editor)
+    let mut app = App::new(project_directory());
+    qw::runtime::run(&mut app, &theme, &config.general.editor)
 }
 
-fn directory_basename() -> String {
-    let Ok(directory) = std::env::current_dir() else {
-        return "unknown".into();
-    };
+fn project_directory() -> String {
+    std::env::current_dir()
+        .map(|directory| project_directory_from(&directory))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn project_directory_from(directory: &Path) -> String {
     if directory == Path::new("/") {
         return "/".into();
     }
-    directory
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| directory.display().to_string())
-}
-
-struct TerminalSession {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
-}
-
-impl TerminalSession {
-    fn new() -> Result<Self> {
-        let backend = CrosstermBackend::new(io::stdout());
-        let terminal = Terminal::new(backend).context("failed to initialize terminal")?;
-        let mut session = Self { terminal };
-        session.enter_terminal()?;
-        Ok(session)
-    }
-
-    fn enter_terminal(&mut self) -> Result<()> {
-        enable_raw_mode().context("failed to enable terminal raw mode")?;
-        if let Err(error) = execute!(
-            self.terminal.backend_mut(),
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-        ) {
-            let _ = disable_raw_mode();
-            let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-            return Err(error).context("failed to configure terminal");
-        }
-        Ok(())
-    }
-
-    fn leave_terminal(&mut self) -> Result<()> {
-        disable_raw_mode().context("failed to disable terminal raw mode")?;
-        execute!(
-            self.terminal.backend_mut(),
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            PopKeyboardEnhancementFlags,
-            LeaveAlternateScreen,
-        )
-        .context("failed to restore terminal")?;
-        self.terminal
-            .show_cursor()
-            .context("failed to restore cursor")?;
-        Ok(())
-    }
-
-    fn run(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
-        while !app.should_quit() {
-            self.terminal
-                .draw(|frame| qw::ui::draw(frame, app, theme))
-                .context("failed to draw interface")?;
-
-            if event::poll(Duration::from_millis(100)).context("failed to poll terminal input")? {
-                app.handle_event(event::read().context("failed to read terminal input")?);
-                if app.take_action() == Some(AppAction::OpenExternalEditor) {
-                    self.edit_input(app, editor_command)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn edit_input(&mut self, app: &mut App, editor_command: &str) -> Result<()> {
-        self.leave_terminal()?;
-        let result = external_editor::edit(editor_command, app.editor.text());
-        // Always resume the TUI, including when launching or reading the
-        // editor failed. The original prompt is replaced only on success.
-        self.enter_terminal()?;
-        // Leaving the alternate screen invalidates Ratatui's previous-buffer
-        // diff. Clear and reset it so the next draw repaints every cell.
-        self.terminal
-            .clear()
-            .context("failed to clear terminal after external editor")?;
-        match result {
-            Ok(content) => app.editor.set_text(&content),
-            Err(error) => app.show_error(format!("External editor failed: {error:#}")),
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        let _ = self.leave_terminal();
-    }
+    let components = directory.components().collect::<Vec<_>>();
+    components[components.len().saturating_sub(2)..]
+        .iter()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_label_uses_the_last_two_directory_components() {
+        assert_eq!(
+            project_directory_from(Path::new("/home/me/code/slop/qw")),
+            "slop/qw"
+        );
+    }
 
     #[test]
     fn parses_init_config_flag() {

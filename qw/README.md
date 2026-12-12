@@ -15,15 +15,21 @@ cargo run
 - **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
 - **Esc**: quit
 - **PageUp / PageDown**: scroll chat by one page
+- **Home / End**: jump to the top / bottom of chat
+- **Ctrl+PageUp / Ctrl+PageDown**: jump to the previous / next user prompt
 - **Mouse wheel**: scroll chat
+- **Left mouse drag**: select chat text; click without dragging to clear selection
+- **Ctrl+X**: copy the selected text using OSC 52 clipboard integration
 - **Ctrl+Left / Ctrl+Right**: move by one word
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle thinking level
 - **Ctrl+T**: toggle display of thinking traces
+- **Ctrl+O**: expand / collapse tool results (collapsed by default)
 - **Ctrl+A / Ctrl+E**: beginning / end of the current line
 - **Ctrl+U**: clear the prompt
+- **Ctrl+K**: delete the current prompt line
 
-Arrow keys, Home/End, Backspace/Delete, and bracketed paste are supported. The
+Arrow keys, Backspace/Delete, and bracketed paste are supported. The
 prompt grows with wrapped and explicit lines. Shift+Enter requires a terminal
 that supports the kitty keyboard protocol; other terminals may report it as a
 plain Enter.
@@ -42,19 +48,35 @@ Running `qw --init-config` explicitly resets the file to the bundled defaults.
 Omitted settings use the built-in defaults.
 
 ```toml
+[general]
 editor = "emacs -nw"
 
 [theme]
-fg = "#ffffff"
-bg = "#000000"
+fg = "#dedede"
+bg = "#222222"
 accent = "#aa759f"
 highlight = "#ffffff"
-tool_bg = "#a3be8c"
-user_bg = "#62748a"
-sys_bg = "#d8a1b6"
-err_bg = "#e69898"
+fg_light = "#787878"
+tool_bg = "#42493c"
+user_bg = "#424b56"
+sys_bg = "#4f4147"
+err_bg = "#533f3f"
 ```
 
 The editor command supports shell-style quoting but is not evaluated by a
 shell. Ctrl+G suspends the TUI, opens a temporary `prompt.md`, and resumes with
 the edited text after a successful exit. Failures leave the prompt unchanged.
+
+## Architecture
+
+- `app`: input state, keybindings, cancellation, and app actions
+- `chat`: chat event types and anchored scrolling
+- `editor`: Unicode-grapheme-safe multiline editing and wrapping
+- `harness`: replaceable `Harness` trait plus the dummy implementation
+- `runtime`: terminal lifecycle, event dispatch, and external-editor resume
+- `ui`: cached Ratatui rendering; stable frames use binary search and visible rows only
+- `config` / `theme`: validated TOML configuration and color conversion
+
+Configuration resets use a same-directory temporary file and atomic rename.
+Automatic creation uses exclusive file creation so concurrent launches cannot
+overwrite user changes. No unsafe Rust is used in qw itself.

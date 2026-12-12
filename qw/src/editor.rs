@@ -1,4 +1,5 @@
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub const PROMPT_PREFIX: &str = "> ";
 pub const CONTINUATION_PREFIX: &str = "  ";
@@ -53,6 +54,26 @@ impl Editor {
 
     pub fn newline(&mut self) {
         self.insert('\n');
+    }
+
+    pub fn delete_current_line(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+
+        let start = self.line_start(self.cursor);
+        let end = self.text[start..]
+            .find('\n')
+            .map_or(self.text.len(), |offset| start + offset);
+        if end < self.text.len() {
+            self.text.replace_range(start..=end, "");
+            self.cursor = start;
+        } else if start > 0 {
+            self.text.replace_range(start - 1..end, "");
+            self.cursor = start - 1;
+        } else {
+            self.clear();
+        }
     }
 
     pub fn backspace_word(&mut self) {
@@ -121,7 +142,7 @@ impl Editor {
             return;
         }
 
-        let column = self.text[start..self.cursor].chars().count();
+        let column = self.text[start..self.cursor].graphemes(true).count();
         let previous_end = start - 1;
         let previous_start = self.line_start(previous_end);
         self.cursor = byte_at_column(
@@ -133,7 +154,7 @@ impl Editor {
 
     pub fn move_down(&mut self) {
         let start = self.line_start(self.cursor);
-        let column = self.text[start..self.cursor].chars().count();
+        let column = self.text[start..self.cursor].graphemes(true).count();
         let Some(next_line_offset) = self.text[start..].find('\n') else {
             self.cursor = self.text.len();
             return;
@@ -155,8 +176,8 @@ impl Editor {
         let mut column = 0;
         let mut cursor = None;
 
-        for (index, character) in self.text.char_indices() {
-            if character == '\n' {
+        for (index, grapheme) in self.text.grapheme_indices(true) {
+            if grapheme == "\n" {
                 if self.cursor == index {
                     cursor = Some((row, column.min(width.saturating_sub(1))));
                 }
@@ -166,7 +187,7 @@ impl Editor {
                 continue;
             }
 
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+            let character_width = UnicodeWidthStr::width(grapheme);
             if column > 0 && column + character_width > width {
                 lines.push(String::new());
                 row += 1;
@@ -175,7 +196,7 @@ impl Editor {
             if self.cursor == index {
                 cursor = Some((row, column));
             }
-            lines[row].push(character);
+            lines[row].push_str(grapheme);
             column += character_width;
         }
 
@@ -252,14 +273,14 @@ impl Editor {
 
     fn previous_boundary(&self, cursor: usize) -> Option<usize> {
         self.text[..cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map(|(index, _)| index)
     }
 
     fn next_boundary(&self, cursor: usize) -> Option<usize> {
         self.text[cursor..]
-            .char_indices()
+            .grapheme_indices(true)
             .nth(1)
             .map(|(index, _)| cursor + index)
             .or((cursor < self.text.len()).then_some(self.text.len()))
@@ -271,7 +292,7 @@ impl Editor {
 }
 
 fn byte_at_column(line: &str, line_start: usize, column: usize) -> usize {
-    line.char_indices()
+    line.grapheme_indices(true)
         .nth(column)
         .map_or(line_start + line.len(), |(index, _)| line_start + index)
 }
@@ -322,6 +343,45 @@ mod tests {
         assert_eq!(input.text(), "🦀");
         input.insert('c');
         assert_eq!(input.text(), "🦀c");
+    }
+
+    #[test]
+    fn deletes_the_current_logical_line_and_its_separator() {
+        let mut input = editor("one\ntwo\nthree", 5);
+        input.delete_current_line();
+        assert_eq!(input.text(), "one\nthree");
+        assert_eq!(input.cursor, 4);
+
+        input.delete_current_line();
+        assert_eq!(input.text(), "one");
+        assert_eq!(input.cursor, 3);
+
+        input.delete_current_line();
+        assert!(input.text().is_empty());
+        assert_eq!(input.cursor, 0);
+
+        input.insert_str("first\nsecond");
+        input.move_home();
+        input.move_up();
+        input.delete_current_line();
+        assert_eq!(input.text(), "second");
+        assert_eq!(input.cursor, 0);
+    }
+
+    #[test]
+    fn editing_does_not_split_grapheme_clusters() {
+        let mut input = Editor::default();
+        input.insert_str("e\u{301}👨‍👩‍👧‍👦x");
+        input.backspace();
+        assert_eq!(input.text(), "e\u{301}👨‍👩‍👧‍👦");
+        input.backspace();
+        assert_eq!(input.text(), "e\u{301}");
+        input.backspace();
+        assert_eq!(input.text(), "");
+
+        input.insert_str("e\u{301}x");
+        let wrapped = input.wrapped(1);
+        assert_eq!(wrapped.lines, ["e\u{301}", "x", ""]);
     }
 
     #[test]

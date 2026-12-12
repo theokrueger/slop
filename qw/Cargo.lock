@@ -1130,6 +1130,7 @@ name = "qw"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "crossterm",
  "directories",
@@ -1138,6 +1139,7 @@ dependencies = [
  "shell-words",
  "tempfile",
  "toml",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

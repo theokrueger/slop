@@ -1,4 +1,5 @@
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -6,7 +7,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::chat::ChatItem;
+use crate::chat::{ChatItem, ChatSelection};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::Status;
 use crate::theme::Theme;
@@ -22,6 +23,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         area,
     );
     if area.height == 1 {
+        app.chat_area = Rect::ZERO;
+        app.chat_visible_start = 0;
         draw_status(frame, area, &app.status, theme);
         return;
     }
@@ -31,12 +34,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         .saturating_sub(PROMPT_PREFIX.width() as u16)
         .max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
-    let max_prompt_height = area.height.saturating_sub(2).max(1);
+    let status_height = 1;
+    let max_prompt_height = area.height.saturating_sub(status_height + 1).max(1);
     let prompt_height = (wrapped.lines.len() as u16).clamp(1, max_prompt_height);
 
     let [chat_area, status_area, prompt_area] = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(status_height),
         Constraint::Length(prompt_height),
     ])
     .areas(area);
@@ -46,119 +50,232 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     draw_prompt(frame, prompt_area, &wrapped, theme);
 }
 
-struct ChatLine<'a> {
-    line: Line<'a>,
+struct ChatLine {
+    line: Line<'static>,
     background: Option<Color>,
+    owner: Option<usize>,
+    user_first_line: Option<String>,
+}
+
+#[derive(Debug)]
+struct ItemRange {
+    owner: usize,
+    start: usize,
+    end: usize,
+    user_first_line: Option<String>,
+}
+
+#[derive(Debug)]
+struct CachedChatLine {
+    paragraph: Paragraph<'static>,
+    background: Option<Color>,
+    start: usize,
+    height: usize,
+}
+
+impl CachedChatLine {
+    fn end(&self) -> usize {
+        self.start + self.height
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ChatLayout {
+    revision: u64,
+    width: u16,
+    show_thinking: bool,
+    show_tool_content: bool,
+    theme: Option<Theme>,
+    lines: Vec<CachedChatLine>,
+    user_prompts: Vec<ItemRange>,
+    total_height: usize,
+}
+
+impl ChatLayout {
+    fn is_stale(&self, app: &App, width: u16, theme: &Theme) -> bool {
+        self.revision != app.chat.revision()
+            || self.width != width
+            || self.show_thinking != app.show_thinking
+            || self.show_tool_content != app.show_tool_content
+            || self.theme.as_ref() != Some(theme)
+    }
+}
+
+fn styled_heading(label: &str, details: &str, theme: &Theme) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        label.to_owned(),
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+    )];
+    let details = details.trim();
+    if !details.is_empty() {
+        spans.push(Span::styled(
+            format!(" {details}"),
+            Style::default().fg(theme.fg),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
-    app.chat_view_height = area.height as usize;
+    app.chat_area = area;
     if area.is_empty() {
-        app.chat_scroll = 0;
+        app.chat_visible_start = 0;
+        app.user_prompt_rows.clear();
+        app.chat_scroll.update_metrics(0, 0);
         return;
     }
 
+    if app.chat_layout.is_stale(app, area.width, theme) {
+        app.chat_layout = build_chat_layout(app, area.width, theme);
+        app.user_prompt_rows = app
+            .chat_layout
+            .user_prompts
+            .iter()
+            .map(|range| range.start)
+            .collect();
+    }
+
+    app.chat_scroll
+        .update_metrics(app.chat_layout.total_height, area.height as usize);
+    let visible_start = app.chat_scroll.top();
+    app.chat_visible_start = visible_start;
+    let visible_end = visible_start + area.height as usize;
+
+    let first = app
+        .chat_layout
+        .lines
+        .partition_point(|line| line.end() <= visible_start);
+    for line in &app.chat_layout.lines[first..] {
+        if line.start >= visible_end {
+            break;
+        }
+        let top = line.start.max(visible_start);
+        let bottom = line.end().min(visible_end);
+        let target = Rect {
+            x: area.x,
+            y: area.y + (top - visible_start) as u16,
+            width: area.width,
+            height: (bottom - top) as u16,
+        };
+        if let Some(background) = line.background {
+            frame.render_widget(
+                Block::default().style(Style::default().fg(theme.fg).bg(background)),
+                target,
+            );
+        }
+        let skip = (top - line.start).min(u16::MAX as usize) as u16;
+        frame.render_widget(line.paragraph.clone().scroll((skip, 0)), target);
+    }
+
+    app.selected_text = app.chat_selection.and_then(|selection| {
+        apply_chat_selection(frame.buffer_mut(), area, visible_start, &selection, theme)
+    });
+
+    if let Some(first_line) = sticky_user_line(&app.chat_layout.user_prompts, visible_start) {
+        let sticky = Rect { height: 1, ..area };
+        let style = Style::default()
+            .fg(theme.fg)
+            .bg(theme.user_bg)
+            .add_modifier(Modifier::ITALIC);
+        // Blocks patch existing cells rather than erasing them. Reset symbols
+        // and styles so neither long text nor modifiers can leak through.
+        for x in sticky.x..sticky.x + sticky.width {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, sticky.y)) {
+                cell.reset();
+            }
+        }
+        frame.render_widget(Block::default().style(style), sticky);
+        frame.render_widget(Paragraph::new(first_line).style(style), sticky);
+    }
+}
+
+fn build_chat_layout(app: &App, width: u16, theme: &Theme) -> ChatLayout {
     let mut lines = Vec::new();
-    for item in &app.chat {
+    let mut previous_was_model = None;
+    for (item_index, item) in app.chat.iter().enumerate() {
         if !app.show_thinking && matches!(item, ChatItem::Thinking(_)) {
             continue;
         }
 
+        let is_model = matches!(item, ChatItem::Thinking(_) | ChatItem::Assistant(_));
+        if previous_was_model.is_some_and(|previous| previous != is_model) {
+            lines.push(ChatLine {
+                line: Line::default(),
+                background: None,
+                owner: None,
+                user_first_line: None,
+            });
+        }
+        previous_was_model = Some(is_model);
+
+        let user_first_line = match item {
+            ChatItem::User(text) => text.split('\n').next().map(str::to_owned),
+            _ => None,
+        };
         let background = match item {
             ChatItem::User(_) => Some(theme.user_bg),
             ChatItem::ToolCall { .. } => Some(theme.tool_bg),
-            ChatItem::System(_) => Some(theme.sys_bg),
-            ChatItem::Error(_) => Some(theme.err_bg),
+            ChatItem::System { .. } => Some(theme.sys_bg),
+            ChatItem::Error { .. } => Some(theme.err_bg),
             _ => None,
         };
         let mut item_lines = Vec::new();
         match item {
-            ChatItem::User(text) => {
-                item_lines.push(Line::from(Span::styled(
-                    "you",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                item_lines.extend(text.split('\n').map(Line::from));
-            }
-            ChatItem::Assistant(text) => {
-                item_lines.push(Line::from(Span::styled(
-                    "qw",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                item_lines.extend(text.split('\n').map(Line::from));
+            ChatItem::User(text) | ChatItem::Assistant(text) => {
+                item_lines.extend(text.split('\n').map(|text| Line::from(text.to_owned())));
             }
             ChatItem::Thinking(text) => {
-                item_lines.push(Line::from(Span::styled(
-                    "thinking",
-                    Style::default()
-                        .fg(theme.fg)
-                        .add_modifier(Modifier::DIM | Modifier::ITALIC),
-                )));
                 item_lines.extend(text.split('\n').map(|text| {
                     Line::from(Span::styled(
-                        text,
-                        Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC),
+                        text.to_owned(),
+                        Style::default()
+                            .fg(theme.fg_light)
+                            .add_modifier(Modifier::ITALIC),
                     ))
                 }));
             }
-            ChatItem::System(text) => {
-                item_lines.push(Line::from(Span::styled(
-                    "system",
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                )));
-                item_lines.extend(
-                    text.split('\n')
-                        .map(|text| Line::from(Span::styled(text, Style::default().fg(theme.fg)))),
-                );
+            ChatItem::System { name, params, body } => {
+                item_lines.push(styled_heading(name, params, theme));
+                item_lines.extend(body.split('\n').map(|text| {
+                    Line::from(Span::styled(
+                        text.to_owned(),
+                        Style::default().fg(theme.fg_light),
+                    ))
+                }));
             }
-            ChatItem::Error(text) => {
-                item_lines.push(Line::from(Span::styled(
-                    "error",
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                )));
-                item_lines.extend(
-                    text.split('\n')
-                        .map(|text| Line::from(Span::styled(text, Style::default().fg(theme.fg)))),
-                );
+            ChatItem::Error { source, body } => {
+                item_lines.push(styled_heading("error", source, theme));
+                item_lines.extend(body.split('\n').map(|text| {
+                    Line::from(Span::styled(
+                        text.to_owned(),
+                        Style::default().fg(theme.fg_light),
+                    ))
+                }));
             }
             ChatItem::ToolCall {
                 name,
                 arguments,
                 result,
             } => {
-                item_lines.push(Line::from(vec![
-                    Span::styled("● ", Style::default().fg(theme.fg)),
-                    Span::styled(
-                        name.as_str(),
-                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(arguments.as_str(), Style::default().fg(theme.fg)),
-                ]));
-                item_lines.push(Line::from(Span::styled(
-                    format!("  {result}"),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::DIM),
-                )));
+                item_lines.push(styled_heading(name, arguments, theme));
+                if app.show_tool_content {
+                    item_lines.push(Line::from(Span::styled(
+                        result.clone(),
+                        Style::default().fg(theme.fg_light),
+                    )));
+                }
             }
         }
-        lines.extend(
-            item_lines
-                .into_iter()
-                .map(|line| ChatLine { line, background }),
-        );
-        lines.push(ChatLine {
-            line: Line::default(),
+        lines.extend(item_lines.into_iter().map(|line| ChatLine {
+            line,
             background,
-        });
+            owner: Some(item_index),
+            user_first_line: user_first_line.clone(),
+        }));
     }
 
-    // Wrap each logical line separately so its background can cover the whole
-    // terminal row, including cells after the text and every continuation row.
-    let mut wrapped = Vec::new();
+    let mut cached_lines = Vec::with_capacity(lines.len());
+    let mut user_prompts: Vec<ItemRange> = Vec::new();
     let mut total_height = 0_usize;
     for item in lines {
         let style = Style::default()
@@ -167,45 +284,101 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
         let paragraph = Paragraph::new(item.line)
             .style(style)
             .wrap(Wrap { trim: false });
-        let height = paragraph.line_count(area.width).max(1);
+        let height = paragraph.line_count(width).max(1);
+        let start = total_height;
         total_height = total_height.saturating_add(height);
-        wrapped.push((paragraph, height, item.background));
+        if let Some(first_line) = item.user_first_line {
+            let owner = item.owner.unwrap();
+            if user_prompts
+                .last()
+                .is_some_and(|range| range.owner == owner)
+            {
+                user_prompts.last_mut().unwrap().end = total_height;
+            } else {
+                user_prompts.push(ItemRange {
+                    owner,
+                    start,
+                    end: total_height,
+                    user_first_line: Some(first_line),
+                });
+            }
+        }
+        cached_lines.push(CachedChatLine {
+            paragraph,
+            background: item.background,
+            start,
+            height,
+        });
     }
 
-    let max_scroll = total_height.saturating_sub(area.height as usize);
-    app.chat_scroll = app.chat_scroll.min(max_scroll);
-    let visible_start = max_scroll - app.chat_scroll;
+    ChatLayout {
+        revision: app.chat.revision(),
+        width,
+        show_thinking: app.show_thinking,
+        show_tool_content: app.show_tool_content,
+        theme: Some(*theme),
+        lines: cached_lines,
+        user_prompts,
+        total_height,
+    }
+}
+
+fn apply_chat_selection(
+    buffer: &mut Buffer,
+    area: Rect,
+    visible_start: usize,
+    selection: &ChatSelection,
+    theme: &Theme,
+) -> Option<String> {
+    let (start, end) = selection.ordered();
+    if start == end {
+        return None;
+    }
     let visible_end = visible_start + area.height as usize;
-    let mut line_start = 0_usize;
+    let first_row = start.row.max(visible_start);
+    let last_row = end.row.min(visible_end.saturating_sub(1));
 
-    for (paragraph, height, background) in wrapped {
-        let line_end = line_start + height;
-        if line_end <= visible_start {
-            line_start = line_end;
-            continue;
-        }
-        if line_start >= visible_end {
-            break;
-        }
-
-        let top = line_start.max(visible_start);
-        let bottom = line_end.min(visible_end);
-        let target = Rect {
-            x: area.x,
-            y: area.y + (top - visible_start) as u16,
-            width: area.width,
-            height: (bottom - top) as u16,
+    let mut selected_rows = Vec::new();
+    for row in first_row..=last_row {
+        let screen_y = area.y + (row - visible_start) as u16;
+        let text_width = (0..area.width)
+            .rev()
+            .find(|x| {
+                buffer
+                    .cell((area.x + x, screen_y))
+                    .is_some_and(|cell| !cell.symbol().trim().is_empty())
+            })
+            .map_or(0, |x| x as usize + 1);
+        let from = if row == start.row { start.column } else { 0 };
+        let to = if row == end.row {
+            end.column
+        } else {
+            area.width as usize
         };
-        if let Some(background) = background {
-            frame.render_widget(
-                Block::default().style(Style::default().fg(theme.fg).bg(background)),
-                target,
-            );
+
+        let end_column = to.min(text_width);
+        let mut selected_row = String::new();
+        for column in from..end_column {
+            if let Some(cell) = buffer.cell_mut((area.x + column as u16, screen_y)) {
+                selected_row.push_str(cell.symbol());
+                cell.fg = theme.bg;
+                cell.bg = theme.highlight;
+            }
         }
-        let skip = (top - line_start).min(u16::MAX as usize) as u16;
-        frame.render_widget(paragraph.scroll((skip, 0)), target);
-        line_start = line_end;
+        selected_rows.push(selected_row);
     }
+    let selected = selected_rows.join("\n");
+    (!selected.is_empty()).then_some(selected)
+}
+
+fn sticky_user_line(ranges: &[ItemRange], visible_start: usize) -> Option<&str> {
+    let next = ranges.partition_point(|range| range.end <= visible_start);
+    if next < ranges.len() && ranges[next].start <= visible_start {
+        // This prompt is already visible, so an overlay would duplicate it.
+        return None;
+    }
+    next.checked_sub(1)
+        .and_then(|index| ranges[index].user_first_line.as_deref())
 }
 
 fn format_tps(value: f64) -> String {
@@ -218,7 +391,14 @@ fn format_tps(value: f64) -> String {
         trim_decimal_zeros(&format!("{value:.3e}"))
     } else {
         let decimal_places = (3 - exponent).max(0) as usize;
-        trim_decimal_zeros(&format!("{value:.decimal_places$}"))
+        let formatted = trim_decimal_zeros(&format!("{value:.decimal_places$}"));
+        // Rounding at a decade boundary can add a digit (for example,
+        // 9999.9 becoming 10000), so switch to scientific notation.
+        if !formatted.contains('.') && formatted.len() > 4 {
+            trim_decimal_zeros(&format!("{value:.3e}"))
+        } else {
+            formatted
+        }
     };
     format!("{formatted}TPS")
 }
@@ -246,42 +426,41 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme
     }
 
     let normal = Style::default().fg(theme.highlight).bg(theme.accent);
-    let directory_style = Style::default()
+    let project_style = Style::default()
         .fg(theme.accent)
         .bg(theme.highlight)
         .add_modifier(Modifier::BOLD);
     frame.render_widget(Block::default().style(normal), area);
 
-    let speed = format!("{} ", format_tps(status.tokens_per_second));
-    let directory = format!(" {} ", status.directory);
-    let usage = format!(
-        " {}%/{}  ${:.3}",
+    let session = format!("{} ", status.session_status);
+    let project = format!("{} ", status.directory);
+    let context = format!(
+        "{}%/{} ",
         status.context_percent(),
-        status.formatted_context_limit(),
-        status.cost_usd
+        status.formatted_context_limit()
     );
-    let left_width = speed.width() + directory.width() + usage.width();
+    let speed = format!("{} ", format_tps(status.tokens_per_second));
+    let cost = format!("${:.3} ", status.cost_usd);
+    let left_width =
+        session.width() + project.width() + context.width() + speed.width() + cost.width();
     let left = Paragraph::new(Line::from(vec![
+        Span::styled(session, normal),
+        Span::styled(project, project_style),
+        Span::styled(context, normal),
         Span::styled(speed, normal),
-        Span::styled(directory, directory_style),
-        Span::styled(usage, normal),
+        Span::styled(cost, normal),
     ]))
     .style(normal);
 
-    // Give the left side every cell it needs. Model information is rendered
-    // only from the remaining width, so it can never push usage off screen.
     if left_width >= area.width as usize {
         frame.render_widget(left, area);
         return;
     }
-
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Length(left_width as u16), Constraint::Min(0)]).areas(area);
     frame.render_widget(left, left_area);
-
-    let right = format!(" {} · {}", status.model, status.thinking_level);
     frame.render_widget(
-        Paragraph::new(right)
+        Paragraph::new(format!("{} ({}) ", status.model, status.thinking_level))
             .style(normal)
             .alignment(Alignment::Right),
         right_area,
@@ -343,6 +522,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::chat::ChatPosition;
     use crate::config::Config;
 
     fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
@@ -353,41 +533,178 @@ mod tests {
     }
 
     #[test]
-    fn status_prioritizes_left_side_on_narrow_screens() {
+    fn status_uses_one_line_with_left_priority_and_model_on_the_right() {
         let theme = Theme::from(&Config::default().theme);
-        let mut app = App::new("qw".into());
-        let backend = TestBackend::new(32, 6);
+        let mut app = App::new("slop/qw".into());
+        let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
         let status = row(&terminal, 4);
-        assert!(status.starts_with("42.8TPS "));
-        assert!(status.contains("qw"));
-        assert!(!status.contains("claude"));
+        assert!(status.starts_with("new slop/qw 42%/130k 42.8TPS $0.137 "));
+        assert!(status.contains("claude-sonnet-4.5 (high)"));
+        let project_cell = terminal.backend().buffer().cell((4, 4)).unwrap();
+        assert_eq!(project_cell.fg, theme.accent);
+        assert_eq!(project_cell.bg, theme.highlight);
         let status_cell = terminal.backend().buffer().cell((0, 4)).unwrap();
         assert_eq!(status_cell.fg, theme.highlight);
         assert_eq!(status_cell.bg, theme.accent);
-        let directory_cell = terminal.backend().buffer().cell((8, 4)).unwrap();
-        assert_eq!(directory_cell.fg, theme.accent);
-        assert_eq!(directory_cell.bg, theme.highlight);
+    }
+
+    #[test]
+    fn offscreen_user_prompt_sticks_until_the_next_turn() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        let response = (0..30)
+            .map(|line| format!("response line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_chat(vec![
+            ChatItem::User("first prompt\ncontinued prompt".into()),
+            ChatItem::Assistant(response.clone()),
+        ]);
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("first prompt"));
+        assert!(!row(&terminal, 0).contains("continued prompt"));
+        assert_eq!(
+            terminal.backend().buffer().cell((39, 0)).unwrap().bg,
+            theme.user_bg
+        );
+
+        app.extend_chat([
+            ChatItem::User("second prompt".into()),
+            ChatItem::Assistant(response),
+        ]);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 0).starts_with("second prompt"));
+    }
+
+    #[test]
+    fn sticky_prompt_does_not_inherit_modifiers_from_covered_text() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::User("pinned prompt".into())]);
+        app.extend_chat((0..20).map(|index| ChatItem::ToolCall {
+            name: format!("tool{index}"),
+            arguments: "argument".into(),
+            result: "result".into(),
+        }));
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "pinned prompt");
+        for x in 0..40 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 0)).unwrap().modifier,
+                Modifier::ITALIC
+            );
+        }
+    }
+
+    #[test]
+    fn visible_or_upcoming_prompt_replaces_the_sticky_prompt() {
+        let ranges = vec![
+            ItemRange {
+                owner: 0,
+                start: 0,
+                end: 2,
+                user_first_line: Some("first".to_owned()),
+            },
+            ItemRange {
+                owner: 2,
+                start: 6,
+                end: 7,
+                user_first_line: Some("second".to_owned()),
+            },
+        ];
+        assert_eq!(sticky_user_line(&ranges, 2), Some("first"));
+        assert_eq!(sticky_user_line(&ranges, 5), Some("first"));
+        assert_eq!(sticky_user_line(&ranges, 6), None);
+        assert_eq!(sticky_user_line(&ranges, 7), Some("second"));
+        assert_eq!(sticky_user_line(&ranges, 1), None);
+    }
+
+    #[test]
+    fn repeated_draws_reuse_the_cached_layout() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant(
+            (0..100)
+                .map(|line| format!("line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )]);
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let lines = app.chat_layout.lines.as_ptr();
+        let ranges = app.chat_layout.user_prompts.as_ptr();
+
+        app.chat_scroll.scroll_up(1);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(app.chat_layout.lines.as_ptr(), lines);
+        assert_eq!(app.chat_layout.user_prompts.as_ptr(), ranges);
+    }
+
+    #[test]
+    #[ignore = "million-word performance smoke test"]
+    fn million_word_chat_redraws_from_cache() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::Assistant(
+                "one two three four five six seven eight nine ten".into()
+            );
+            100_000
+        ]);
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let started = std::time::Instant::now();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        eprintln!("initial million-word layout: {:?}", started.elapsed());
+
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            terminal
+                .draw(|frame| draw(frame, &mut app, &theme))
+                .unwrap();
+        }
+        eprintln!("100 cached million-word redraws: {:?}", started.elapsed());
     }
 
     #[test]
     fn chat_scroll_is_clamped_to_available_content() {
         let theme = Theme::from(&Config::default().theme);
         let mut app = App::new("qw".into());
-        app.chat_scroll = usize::MAX;
+        app.chat_scroll.update_metrics(1_000, 6);
+        app.chat_scroll.scroll_up(usize::MAX);
         let backend = TestBackend::new(40, 8);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(app.chat_scroll > 0);
-        assert_ne!(app.chat_scroll, usize::MAX);
-        assert_eq!(app.chat_view_height, 6);
+        assert!(app.chat_scroll.offset() > 0);
+        assert_ne!(app.chat_scroll.offset(), usize::MAX);
+        assert_eq!(app.chat_scroll.viewport_height(), 6);
     }
 
     #[test]
@@ -396,30 +713,80 @@ mod tests {
         assert_eq!(format_tps(1_234.56), "1235TPS");
         assert_eq!(format_tps(0.123_456), "0.1235TPS");
         assert_eq!(format_tps(12_345.6), "1.235e4TPS");
+        assert_eq!(format_tps(9_999.9), "1e4TPS");
         assert_eq!(format_tps(0.0), "0TPS");
     }
 
     #[test]
-    fn user_prompt_lines_have_full_width_backgrounds() {
+    fn mouse_selection_highlights_only_selected_text_cells() {
         let theme = Theme::from(&Config::default().theme);
         let mut app = App::new("qw".into());
-        app.chat = vec![ChatItem::User("hello".into())];
+        app.set_chat(vec![ChatItem::Assistant("select me".into())]);
+        let mut selection = ChatSelection::new(ChatPosition { row: 0, column: 7 });
+        selection.update_focus(ChatPosition { row: 0, column: 2 });
+        selection.finish();
+        app.chat_selection = Some(selection);
         let backend = TestBackend::new(20, 8);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        for y in 0..3 {
-            for x in 0..20 {
-                assert_eq!(
-                    terminal.backend().buffer().cell((x, y)).unwrap().bg,
-                    theme.user_bg
-                );
-            }
+        assert_eq!(app.selected_text(), Some("lect "));
+        for x in 2..7 {
+            let cell = terminal.backend().buffer().cell((x, 0)).unwrap();
+            assert_eq!(cell.fg, theme.bg);
+            assert_eq!(cell.bg, theme.highlight);
+        }
+        for x in [1, 7, 15] {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 0)).unwrap().bg,
+                theme.bg
+            );
+        }
+    }
+
+    #[test]
+    fn selection_text_preserves_newlines_between_rows() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant("one\ntwo".into())]);
+        let mut selection = ChatSelection::new(ChatPosition { row: 0, column: 1 });
+        selection.update_focus(ChatPosition { row: 1, column: 2 });
+        selection.finish();
+        app.chat_selection = Some(selection);
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(app.selected_text(), Some("ne\ntw"));
+    }
+
+    #[test]
+    fn user_prompt_lines_have_full_width_backgrounds() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::User("hello".into())]);
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        for x in 0..20 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 0)).unwrap().bg,
+                theme.user_bg
+            );
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 1)).unwrap().bg,
+                theme.bg
+            );
         }
         assert_eq!(
-            terminal.backend().buffer().cell((0, 1)).unwrap().fg,
+            terminal.backend().buffer().cell((0, 0)).unwrap().fg,
             theme.fg
         );
     }
@@ -428,31 +795,57 @@ mod tests {
     fn tool_system_and_error_lines_have_full_width_backgrounds() {
         let theme = Theme::from(&Config::default().theme);
         let mut app = App::new("qw".into());
-        app.chat = vec![
+        app.show_tool_content = true;
+        app.set_chat(vec![
             ChatItem::ToolCall {
                 name: "read".into(),
                 arguments: "src/main.rs".into(),
                 result: "done".into(),
             },
-            ChatItem::System("system message".into()),
-            ChatItem::Error("error message".into()),
-        ];
+            ChatItem::System {
+                name: "session".into(),
+                params: "demo".into(),
+                body: "system message".into(),
+            },
+            ChatItem::Error {
+                source: "test".into(),
+                body: "error message".into(),
+            },
+        ]);
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
+        assert!(row(&terminal, 0).starts_with("read src/main.rs"));
+        assert!(row(&terminal, 2).starts_with("session demo"));
+        assert!(row(&terminal, 4).starts_with("error test"));
+        for (name_end, arguments, y) in [(4, 5, 0), (7, 8, 2), (5, 6, 4)] {
+            let buffer = terminal.backend().buffer();
+            assert!(
+                buffer
+                    .cell((name_end - 1, y))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::BOLD)
+            );
+            assert!(
+                !buffer
+                    .cell((arguments, y))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::BOLD)
+            );
+        }
         for (y, background) in [
             (0, theme.tool_bg),
             (1, theme.tool_bg),
-            (2, theme.tool_bg),
+            (2, theme.sys_bg),
             (3, theme.sys_bg),
-            (4, theme.sys_bg),
-            (5, theme.sys_bg),
-            (6, theme.err_bg),
-            (7, theme.err_bg),
-            (8, theme.err_bg),
+            (4, theme.err_bg),
+            (5, theme.err_bg),
+            (6, theme.bg),
         ] {
             assert_eq!(
                 terminal.backend().buffer().cell((0, y)).unwrap().bg,
@@ -464,26 +857,100 @@ mod tests {
             );
         }
         assert_eq!(
-            terminal.backend().buffer().cell((2, 0)).unwrap().fg,
+            terminal.backend().buffer().cell((0, 0)).unwrap().fg,
             theme.fg
         );
         assert_eq!(
-            terminal.backend().buffer().cell((0, 3)).unwrap().fg,
+            terminal.backend().buffer().cell((0, 2)).unwrap().fg,
             theme.fg
         );
         assert_eq!(
-            terminal.backend().buffer().cell((0, 6)).unwrap().fg,
+            terminal.backend().buffer().cell((0, 4)).unwrap().fg,
             theme.fg
         );
+        for position in [(0, 1), (0, 3), (0, 5)] {
+            assert_eq!(
+                terminal.backend().buffer().cell(position).unwrap().fg,
+                theme.fg_light
+            );
+        }
+    }
+
+    #[test]
+    fn tool_results_are_collapsed_by_default_and_expand_with_ctrl_o() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            name: "bash".into(),
+            arguments: "cargo test".into(),
+            result: "all tests passed".into(),
+        }]);
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 0).starts_with("bash cargo test"));
+        assert!(!row(&terminal, 1).contains("all tests passed"));
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 1).starts_with("all tests passed"));
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 1)).unwrap().fg,
+            theme.fg_light
+        );
+    }
+
+    #[test]
+    fn expanding_tools_keeps_the_bottom_visible_line_in_place() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        let response = (0..30)
+            .map(|line| format!("response line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_chat(vec![
+            ChatItem::User("question".into()),
+            ChatItem::ToolCall {
+                name: "bash".into(),
+                arguments: "cargo test".into(),
+                result: "expanded tool result".into(),
+            },
+            ChatItem::Assistant(response),
+        ]);
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        app.chat_scroll.scroll_up(5);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let bottom_before = row(&terminal, 8);
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 8), bottom_before);
     }
 
     #[test]
     fn wrapped_background_lines_cover_the_full_width() {
         let theme = Theme::from(&Config::default().theme);
         let mut app = App::new("qw".into());
-        app.chat = vec![ChatItem::System(
-            "a system message long enough to wrap more than once".into(),
-        )];
+        app.set_chat(vec![ChatItem::System {
+            name: "session".into(),
+            params: "wrap-test".into(),
+            body: "a system message long enough to wrap more than once".into(),
+        }]);
         let backend = TestBackend::new(10, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -501,10 +968,38 @@ mod tests {
     }
 
     #[test]
+    fn model_output_has_boundary_spacing_but_thinking_and_text_stay_together() {
+        let theme = Theme::from(&Config::default().theme);
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::User("question".into()),
+            ChatItem::Thinking("reasoning".into()),
+            ChatItem::Assistant("answer".into()),
+            ChatItem::User("follow up".into()),
+        ]);
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("question"));
+        assert!(row(&terminal, 1).trim().is_empty());
+        assert!(row(&terminal, 2).starts_with("reasoning"));
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 2)).unwrap().fg,
+            theme.fg_light
+        );
+        assert!(row(&terminal, 3).starts_with("answer"));
+        assert!(row(&terminal, 4).trim().is_empty());
+        assert!(row(&terminal, 5).starts_with("follow up"));
+    }
+
+    #[test]
     fn hidden_thinking_traces_are_not_rendered() {
         let theme = Theme::from(&Config::default().theme);
         let mut app = App::new("qw".into());
-        app.chat = vec![ChatItem::Thinking("secret reasoning".into())];
+        app.set_chat(vec![ChatItem::Thinking("secret reasoning".into())]);
         app.show_thinking = false;
         let backend = TestBackend::new(40, 6);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -515,7 +1010,7 @@ mod tests {
         for y in 0..4 {
             assert!(!row(&terminal, y).contains("secret reasoning"));
         }
-        assert_eq!(app.chat_scroll, 0);
+        assert_eq!(app.chat_scroll.offset(), 0);
     }
 
     #[test]

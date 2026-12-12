@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,9 @@ pub fn edit(command: &str, content: &str) -> Result<String> {
     fs::write(&path, content).context("failed to write prompt temp file")?;
 
     println!("Launching external editor: {command}\nqw will resume when the editor exits.\n");
+    io::stdout()
+        .flush()
+        .context("failed to display external editor message")?;
     let status = Command::new(program)
         .args(arguments)
         .arg(&path)

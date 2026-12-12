@@ -1,0 +1,163 @@
+use std::io::{self, Stdout};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::style::Print;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::app::{App, AppAction};
+use crate::external_editor;
+use crate::theme::Theme;
+
+pub fn run(app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
+    TerminalSession::new()?.run(app, theme, editor_command)
+}
+
+struct TerminalSession {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    active: bool,
+}
+
+impl TerminalSession {
+    fn new() -> Result<Self> {
+        let backend = CrosstermBackend::new(io::stdout());
+        let terminal = Terminal::new(backend).context("failed to initialize terminal")?;
+        let mut session = Self {
+            terminal,
+            active: false,
+        };
+        session.enter_terminal()?;
+        Ok(session)
+    }
+
+    fn enter_terminal(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        enable_raw_mode().context("failed to enable terminal raw mode")?;
+        if let Err(error) = execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        ) {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                self.terminal.backend_mut(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                PopKeyboardEnhancementFlags,
+                LeaveAlternateScreen,
+            );
+            let _ = self.terminal.show_cursor();
+            return Err(error).context("failed to configure terminal");
+        }
+        self.active = true;
+        Ok(())
+    }
+
+    fn leave_terminal(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        // Mark inactive before cleanup so Drop and error paths are idempotent.
+        self.active = false;
+
+        // Evaluate all operations even if an earlier one fails. Leaving a
+        // terminal in raw mode or hiding its cursor makes recovery painful.
+        let raw = disable_raw_mode().context("failed to disable terminal raw mode");
+        let commands = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            PopKeyboardEnhancementFlags,
+            LeaveAlternateScreen,
+        )
+        .context("failed to restore terminal");
+        let cursor = self
+            .terminal
+            .show_cursor()
+            .context("failed to restore cursor");
+        raw.and(commands).and(cursor)
+    }
+
+    fn draw(&mut self, app: &mut App, theme: &Theme) -> Result<()> {
+        self.terminal
+            .draw(|frame| crate::ui::draw(frame, app, theme))
+            .context("failed to draw interface")?;
+        Ok(())
+    }
+
+    fn run(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
+        while !app.should_quit() {
+            self.draw(app, theme)?;
+            if event::poll(Duration::from_millis(100)).context("failed to poll terminal input")? {
+                app.handle_event(event::read().context("failed to read terminal input")?);
+                while let Some(action) = app.take_action() {
+                    match action {
+                        AppAction::OpenExternalEditor => {
+                            self.edit_input(app, theme, editor_command)?;
+                        }
+                        AppAction::CopySelection => {
+                            if let Some(text) = app.selected_text() {
+                                execute!(self.terminal.backend_mut(), Print(osc52(text)))
+                                    .context("failed to copy selection to clipboard")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_input(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
+        self.leave_terminal()?;
+        let result = external_editor::edit(editor_command, app.editor.text());
+        // Always resume the TUI, including when launching or reading the
+        // editor failed. The original prompt is replaced only on success.
+        self.enter_terminal()?;
+        // Leaving the alternate screen invalidates Ratatui's previous-buffer
+        // diff. Clear and reset it so the next draw repaints every cell.
+        self.terminal
+            .clear()
+            .context("failed to clear terminal after external editor")?;
+        match result {
+            Ok(content) => app.editor.set_text(&content),
+            Err(error) => app.show_error(format!("External editor failed: {error:#}")),
+        }
+        self.draw(app, theme)
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.leave_terminal();
+    }
+}
+
+fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", BASE64.encode(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_sequence_uses_base64_osc52() {
+        assert_eq!(osc52("hello"), "\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(osc52("two\nlines"), "\x1b]52;c;dHdvCmxpbmVz\x07");
+    }
+}

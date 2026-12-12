@@ -1,12 +1,13 @@
-# Default qw configuration. Written to ~/.config/qw.toml on first launch.
+[general]
 editor = "emacs -nw"
 
 [theme]
-fg = "#ffffff"
+fg = "#dedede"
+fg_light = "#787878"
 bg = "#222222"
 accent = "#aa759f"
 highlight = "#ffffff"
-tool_bg = "#627057"
-user_bg = "#62748a"
-sys_bg = "#7d616c"
-err_bg = "#845d5d"
+tool_bg = "#42493c"
+user_bg = "#424b56"
+sys_bg = "#4f4147"
+err_bg = "#533f3f"

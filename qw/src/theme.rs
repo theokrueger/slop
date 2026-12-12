@@ -73,12 +73,13 @@ impl<'de> Deserialize<'de> for Rgb {
 }
 
 /// Runtime ratatui colors derived from the user configuration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub fg: Color,
     pub bg: Color,
     pub accent: Color,
     pub highlight: Color,
+    pub fg_light: Color,
     pub tool_bg: Color,
     pub user_bg: Color,
     pub sys_bg: Color,
@@ -92,6 +93,7 @@ impl From<&ThemeConfig> for Theme {
             bg: config.bg.to_ratatui(),
             accent: config.accent.to_ratatui(),
             highlight: config.highlight.to_ratatui(),
+            fg_light: config.fg_light.to_ratatui(),
             tool_bg: config.tool_bg.to_ratatui(),
             user_bg: config.user_bg.to_ratatui(),
             sys_bg: config.sys_bg.to_ratatui(),
