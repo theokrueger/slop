@@ -1,4 +1,4 @@
-//! Built-in model tools. The first tool is a pi-style bash runner.
+//! The bash tool.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -11,40 +11,23 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use crate::providers::{ToolCall, ToolSpec};
+use super::{Tool, ToolEnvironment, ToolResult};
+use crate::providers::ToolCall;
 
-const MAX_LINES: usize = 2_000;
-const MAX_BYTES: usize = 50 * 1024;
-const MAX_TIMEOUT_MILLISECONDS: f64 = 2_147_483_647.0;
-const MAX_TIMEOUT_SECONDS: f64 = MAX_TIMEOUT_MILLISECONDS / 1_000.0;
-/// After the shell exits, keep reading while output still arrives, then let an
-/// idle inherited stdout/stderr handle release us (pi does the same with 100ms).
-const OUTPUT_IDLE_GRACE: Duration = Duration::from_millis(100);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const READ_BUFFER_BYTES: usize = 8 * 1024;
+#[derive(Debug)]
+pub struct Bash;
 
-static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+impl Tool for Bash {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
 
-pub struct ToolResult {
-    pub output: String,
-    pub is_error: bool,
-}
+    fn description(&self) -> &'static str {
+        "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+    }
 
-pub struct ToolEnvironment<'a> {
-    pub cwd: &'a Path,
-    pub data_dir: &'a Path,
-    pub session_id: &'a str,
-    pub session_file: Option<&'a Path>,
-    pub provider: &'a str,
-    pub model: &'a str,
-    pub thinking_level: &'a str,
-}
-
-pub fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: "bash",
-        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-        parameters: json!({
+    fn parameters(&self) -> serde_json::Value {
+        json!({
             "type": "object",
             "properties": {
                 "command": {
@@ -57,46 +40,31 @@ pub fn specs() -> Vec<ToolSpec> {
                 }
             },
             "required": ["command"]
-        }),
-    }]
-}
+        })
+    }
 
-pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
-    execute_inner(call, environment, None, None)
-}
-
-#[cfg(test)]
-pub(crate) fn execute_cancellable(
-    call: &ToolCall,
-    environment: &ToolEnvironment<'_>,
-    cancelled: &AtomicBool,
-) -> ToolResult {
-    execute_inner(call, environment, Some(cancelled), None)
-}
-
-pub(crate) fn execute_cancellable_streaming(
-    call: &ToolCall,
-    environment: &ToolEnvironment<'_>,
-    cancelled: &AtomicBool,
-    on_output: &mut dyn FnMut(&str),
-) -> ToolResult {
-    execute_inner(call, environment, Some(cancelled), Some(on_output))
-}
-
-fn execute_inner(
-    call: &ToolCall,
-    environment: &ToolEnvironment<'_>,
-    cancelled: Option<&AtomicBool>,
-    on_output: Option<&mut dyn FnMut(&str)>,
-) -> ToolResult {
-    match call.name.as_str() {
-        "bash" => bash(call, environment, cancelled, on_output),
-        other => ToolResult {
-            output: format!("Unknown tool: {other}"),
-            is_error: true,
-        },
+    fn execute(
+        &self,
+        call: &ToolCall,
+        environment: &ToolEnvironment<'_>,
+        cancelled: Option<&AtomicBool>,
+        on_output: Option<&mut dyn FnMut(&str)>,
+    ) -> ToolResult {
+        bash(call, environment, cancelled, on_output)
     }
 }
+
+const MAX_LINES: usize = 2_000;
+const MAX_BYTES: usize = 50 * 1024;
+const MAX_TIMEOUT_MILLISECONDS: f64 = 2_147_483_647.0;
+const MAX_TIMEOUT_SECONDS: f64 = MAX_TIMEOUT_MILLISECONDS / 1_000.0;
+/// After the shell exits, keep reading while output still arrives, then let an
+/// idle inherited stdout/stderr handle release us (pi does the same with 100ms).
+const OUTPUT_IDLE_GRACE: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const READ_BUFFER_BYTES: usize = 8 * 1024;
+
+static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 struct Timeout {
@@ -377,7 +345,7 @@ fn run(
     let text = format_output(&snapshot, "(no output)");
     if exit.code != 0 {
         return ToolResult {
-            output: append_status(&text, &format!("Command exited with code {}", exit.code)),
+            output: append_status(&text, &format!("$?={}", exit.code)),
             is_error: true,
         };
     }
@@ -484,7 +452,7 @@ fn append_status(text: &str, status: &str) -> String {
     if text.is_empty() {
         status.to_owned()
     } else {
-        format!("{text}\n\n{status}")
+        format!("{text}\n{status}")
     }
 }
 
@@ -959,10 +927,11 @@ fn format_size(bytes: usize) -> String {
 
 fn format_output(snapshot: &Snapshot, empty_text: &str) -> String {
     let truncation = &snapshot.truncation;
-    let mut text = if snapshot.content.is_empty() {
+    let content = snapshot.content.trim_end_matches(['\n', '\r']);
+    let mut text = if content.is_empty() {
         empty_text.to_owned()
     } else {
-        snapshot.content.clone()
+        content.to_owned()
     };
     if !truncation.truncated {
         return text;
@@ -1035,6 +1004,7 @@ fn create_output_file(data_dir: &Path) -> Result<(PathBuf, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{execute, execute_cancellable, execute_cancellable_streaming};
 
     fn run_bash(directory: &Path, arguments: &str) -> ToolResult {
         let environment = ToolEnvironment {
@@ -1109,13 +1079,21 @@ mod tests {
     #[test]
     fn bash_reports_nonzero_exit_and_missing_arguments() {
         let directory = tempfile::tempdir().unwrap();
-        let failed = run_bash(directory.path(), r#"{"command":"exit 3"}"#);
+        let failed = run_bash(directory.path(), r#"{"command":"printf out; exit 3"}"#);
         assert!(failed.is_error);
-        assert!(failed.output.contains("Command exited with code 3"));
+        assert_eq!(failed.output, "out\n$?=3");
 
         let missing = run_bash(directory.path(), "{}");
         assert!(missing.is_error);
         assert!(missing.output.contains("missing required"));
+    }
+
+    #[test]
+    fn successful_output_drops_the_trailing_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = run_bash(directory.path(), r#"{"command":"printf 'hello\n'"}"#);
+        assert!(!result.is_error);
+        assert_eq!(result.output, "hello");
     }
 
     #[test]

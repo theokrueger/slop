@@ -22,7 +22,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
-    /// Command used by Ctrl+G. Arguments are shell-style quoted, not evaluated.
+    /// Command used by Ctrl+F. Arguments are shell-style quoted, not evaluated.
     pub editor: String,
 }
 

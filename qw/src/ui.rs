@@ -8,14 +8,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, BranchView, ProviderView, SessionView};
-use crate::chat::{ChatItem, ChatLog, ChatSelection, Timing};
+use crate::chat::{ChatItem, ChatLog, ChatSelection};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::{SPINNER_FRAMES, SessionState, Status};
 use crate::menu::Menu;
 use crate::theme::Theme;
 use crate::tree::{FlatTreeEntry, TreeEntryKind, TreeView};
 
-const MAX_TOOL_OUTPUT_LINES: usize = 15;
 const MAX_PROMPT_HEIGHT: u16 = 7;
 const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
@@ -695,21 +694,6 @@ pub(crate) fn tool_index_at_row(app: &App, row: usize) -> Option<usize> {
     matches!(app.chat.get(owner), Some(ChatItem::ToolCall { .. })).then_some(owner)
 }
 
-fn styled_heading(label: &str, details: &str, theme: &Theme) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        label.to_owned(),
-        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-    )];
-    let details = details.trim();
-    if !details.is_empty() {
-        spans.push(Span::styled(
-            format!(" {details}"),
-            Style::default().fg(theme.fg),
-        ));
-    }
-    Line::from(spans)
-}
-
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     app.chat_area = area;
     if area.is_empty() {
@@ -892,7 +876,8 @@ fn extend_chat_layout(
             continue;
         }
 
-        let is_model = matches!(item, ChatItem::Thinking(_) | ChatItem::Assistant(_));
+        let block = crate::blocks::block(item);
+        let is_model = block.is_model();
         if previous_was_model.is_some_and(|previous| previous != is_model) {
             lines.push(ChatLine {
                 line: Line::default(),
@@ -907,129 +892,26 @@ fn extend_chat_layout(
         }
         previous_was_model = Some(is_model);
 
-        let user_first_line = match item {
-            ChatItem::User(text) => text.split('\n').next().map(str::to_owned),
-            _ => None,
-        };
-        let background = match item {
-            ChatItem::User(_) => Some(theme.user_bg),
-            ChatItem::ToolCall { is_error, .. } => Some(if *is_error {
-                theme.err_bg
-            } else {
-                theme.tool_bg
-            }),
-            ChatItem::System { .. } => Some(theme.sys_bg),
-            ChatItem::Error { .. } => Some(theme.err_bg),
-            _ => None,
-        };
-        let mut item_lines = Vec::new();
-        let mut line_insets = Vec::new();
-        let mut counter = None;
-        match item {
-            ChatItem::User(text) => {
-                item_lines.extend(crate::highlight::user_markdown_lines(text, theme));
-            }
-            ChatItem::Assistant(text) => {
-                item_lines.extend(crate::highlight::markdown_lines(text, theme));
-            }
-            ChatItem::Thinking(thinking) => {
-                item_lines.extend(thinking.text.split('\n').map(|text| {
-                    Line::from(Span::styled(
-                        text.to_owned(),
-                        Style::default()
-                            .fg(theme.fg_light)
-                            .add_modifier(Modifier::ITALIC),
-                    ))
-                }));
-            }
-            ChatItem::System {
-                name,
-                params,
-                body,
-                timing,
-            } => {
-                counter = Some(format_timing(*timing));
-                item_lines.push(styled_heading(name, params, theme));
-                if !body.is_empty() {
-                    item_lines.extend(body.split('\n').map(|text| {
-                        Line::from(Span::styled(
-                            text.to_owned(),
-                            Style::default().fg(theme.fg_light),
-                        ))
-                    }));
-                }
-            }
-            ChatItem::Error {
-                source,
-                body,
-                timing,
-            } => {
-                counter = timed_counter(*timing);
-                item_lines.push(styled_heading("error", source, theme));
-                item_lines.extend(body.split('\n').map(|text| {
-                    Line::from(Span::styled(
-                        text.to_owned(),
-                        Style::default().fg(theme.fg_light),
-                    ))
-                }));
-            }
-            ChatItem::ToolCall {
-                id: _,
-                name,
-                arguments,
-                result,
-                is_error: _,
-                timing,
-            } => {
-                counter = Some(format_tool_timing(*timing, arguments));
-                if name == "bash" {
-                    item_lines.push(styled_heading("$", &bash_command(arguments), theme));
-                } else {
-                    item_lines.push(styled_heading(name, arguments, theme));
-                }
-                if show_tool_content && !result.is_empty() {
-                    let output = result.trim_end_matches(['\n', '\r']);
-                    let lines = output.split('\n').collect::<Vec<_>>();
-                    let omitted = lines.len().saturating_sub(MAX_TOOL_OUTPUT_LINES);
-                    if omitted > 0 {
-                        item_lines.push(Line::from(Span::styled(
-                            format!("... ({omitted} earlier lines)"),
-                            Style::default().fg(theme.fg_light),
-                        )));
-                    }
-                    item_lines.extend(lines[omitted..].iter().map(|text| {
-                        Line::from(Span::styled(
-                            text.trim_end_matches('\r').to_owned(),
-                            Style::default().fg(theme.fg_light),
-                        ))
-                    }));
-                }
-            }
-        }
-        let default_insets = if matches!(item, ChatItem::User(_)) {
-            (2, 2)
-        } else {
-            (0, 0)
-        };
-        if line_insets.is_empty() {
-            line_insets.resize(item_lines.len(), default_insets);
-        }
-        lines.extend(item_lines.into_iter().zip(line_insets).enumerate().map(
-            |(index, (line, (inset, right_inset)))| ChatLine {
-                line,
-                background,
-                owner: Some(item_index),
-                user_first_line: user_first_line.clone(),
-                inset,
-                right_inset,
-                counter: (index == 0).then(|| counter.clone()).flatten(),
-                single_line: match item {
-                    ChatItem::ToolCall { .. } => index == 0 && !show_tool_content,
-                    ChatItem::System { .. } | ChatItem::Error { .. } => index == 0,
-                    _ => false,
-                },
-            },
-        ));
+        let user_first_line = block.user_first_line();
+        let background = block.background(theme);
+        let item_lines = block.lines(theme, show_tool_content);
+        let default_insets = block.default_insets();
+        let counter = block.counter();
+        lines.extend(
+            item_lines
+                .into_iter()
+                .enumerate()
+                .map(|(index, line)| ChatLine {
+                    line,
+                    background,
+                    owner: Some(item_index),
+                    user_first_line: user_first_line.clone(),
+                    inset: default_insets.0,
+                    right_inset: default_insets.1,
+                    counter: (index == 0).then(|| counter.clone()).flatten(),
+                    single_line: block.single_line(index, show_tool_content),
+                }),
+        );
     }
 
     layout.lines.reserve(lines.len());
@@ -1093,51 +975,6 @@ fn extend_chat_layout(
     layout.last_update_item_count = chat.len() - start_index;
     layout.last_was_model = previous_was_model;
     layout.total_height = total_height;
-}
-
-fn bash_command(arguments: &str) -> String {
-    let value = serde_json::from_str::<serde_json::Value>(arguments).ok();
-    let command = value
-        .as_ref()
-        .and_then(|value| value["command"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| arguments.to_owned());
-    command.replace(['\n', '\r', '\t'], " ")
-}
-
-fn format_tool_timing(timing: Timing, arguments: &str) -> String {
-    let elapsed = format_duration(timing.current);
-    match serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|value| value["timeout"].as_f64())
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-    {
-        Some(timeout) => format!("{elapsed}/{timeout}s"),
-        None => elapsed,
-    }
-}
-
-fn timed_counter(timing: Timing) -> Option<String> {
-    (timing.current > std::time::Duration::ZERO || timing.total > std::time::Duration::ZERO)
-        .then(|| format_timing(timing))
-}
-
-fn format_timing(timing: Timing) -> String {
-    format!(
-        "{}/{}",
-        format_duration(timing.current),
-        format_duration(timing.total)
-    )
-}
-
-fn format_duration(duration: std::time::Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds < 60 {
-        format!("{:.1}s", duration.as_secs_f64().max(0.1))
-    } else if seconds < 3_600 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h{:02}m", seconds / 3_600, seconds % 3_600 / 60)
-    }
 }
 
 fn apply_chat_selection(
@@ -1347,7 +1184,8 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
         Rect { height: 1, ..area },
     );
     let model_menu = menu.kind == crate::menu::MenuKind::Models;
-    let model_name_width = if model_menu {
+    let command_menu = menu.kind == crate::menu::MenuKind::Commands;
+    let name_width = if model_menu || command_menu {
         menu.items
             .iter()
             .map(|item| item.label.width())
@@ -1372,10 +1210,10 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
         let style = Style::default().fg(theme.fg).bg(background);
         let name_style = Style::default().fg(theme.menu_command).bg(background);
         let marker = if index == selected { "> " } else { "  " };
-        let spans = if model_menu {
+        let spans = if model_menu || command_menu {
             vec![
                 Span::styled(marker, style),
-                Span::styled(model_name_cell(&item.label, model_name_width), name_style),
+                Span::styled(model_name_cell(&item.label, name_width), name_style),
                 Span::styled("  ", style),
                 Span::styled(item.description.clone(), style),
             ]
@@ -1491,6 +1329,19 @@ fn draw_prompt(
 
 #[cfg(test)]
 mod tests {
+    use crate::chat::Timing;
+
+    fn run_command(app: &mut App, input: &str) {
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT,
+        )));
+        app.handle_event(Event::Paste(input.into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+    }
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -2059,6 +1910,28 @@ mod tests {
     }
 
     #[test]
+    fn zero_system_timers_are_hidden() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::System {
+            name: "session".into(),
+            params: "branch".into(),
+            body: "Branched at: prompt".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let backend = TestBackend::new(50, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("session branch"));
+        assert!(row(&terminal, 1).contains("Branched at: prompt"));
+        assert!(!row(&terminal, 0).contains("0.1s"));
+        assert!(!row(&terminal, 1).contains("0.1s"));
+    }
+
+    #[test]
     fn tool_and_system_counters_have_right_render_priority() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -2135,18 +2008,24 @@ mod tests {
 
     #[test]
     fn duration_format_uses_tenths_seconds_minutes_and_hours() {
-        assert_eq!(format_duration(std::time::Duration::ZERO), "0.1s");
         assert_eq!(
-            format_duration(std::time::Duration::from_millis(1_234)),
+            crate::blocks::format_duration(std::time::Duration::ZERO),
+            "0.1s"
+        );
+        assert_eq!(
+            crate::blocks::format_duration(std::time::Duration::from_millis(1_234)),
             "1.2s"
         );
-        assert_eq!(format_duration(std::time::Duration::from_secs(61)), "1m01s");
         assert_eq!(
-            format_duration(std::time::Duration::from_secs(3_600)),
+            crate::blocks::format_duration(std::time::Duration::from_secs(61)),
+            "1m01s"
+        );
+        assert_eq!(
+            crate::blocks::format_duration(std::time::Duration::from_secs(3_600)),
             "1h00m"
         );
         assert_eq!(
-            format_duration(std::time::Duration::from_secs(7_380)),
+            crate::blocks::format_duration(std::time::Duration::from_secs(7_380)),
             "2h03m"
         );
     }
@@ -2557,11 +2436,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.install_session(session);
-        app.handle_event(Event::Paste("/branch".into()));
-        app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        run_command(&mut app, "branch");
         let backend = TestBackend::new(60, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2607,11 +2482,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
-        app.handle_event(Event::Paste("/providers".into()));
-        app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        run_command(&mut app, "providers");
 
         let backend = TestBackend::new(60, 10);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2659,11 +2530,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.install_session(session);
-        app.handle_event(Event::Paste("/tree".into()));
-        app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        run_command(&mut app, "tree");
         let backend = TestBackend::new(60, 8);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2722,11 +2589,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.install_session(session);
-        app.handle_event(Event::Paste("/tree".into()));
-        app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        run_command(&mut app, "tree");
         let backend = TestBackend::new(60, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2744,10 +2607,14 @@ third"
     }
 
     #[test]
-    fn slash_command_menu_appears_and_disappears_with_filter() {
+    fn command_menu_appears_and_disappears_with_filter() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/t".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT,
+        )));
+        app.handle_event(Event::Paste("tr".into()));
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2758,7 +2625,7 @@ third"
         let commands_header = terminal.backend().buffer().cell((0, 8)).unwrap();
         assert_eq!(commands_header.fg, theme.fg);
         assert_eq!(commands_header.bg, theme.status_bg);
-        assert!(row(&terminal, 9).contains("/tree"));
+        assert!(row(&terminal, 9).contains("tree"));
         assert!(row(&terminal, 9).contains("Browse the session tree"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 9)).unwrap().bg,
@@ -2789,10 +2656,37 @@ third"
     }
 
     #[test]
-    fn completion_menu_shows_up_to_ten_items() {
+    fn command_menu_aligns_names_and_descriptions_in_two_columns() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT,
+        )));
+        let backend = TestBackend::new(50, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let branch = row(&terminal, 4);
+        let clear = row(&terminal, 5);
+        assert!(branch.contains("branch"));
+        assert!(clear.contains("clear"));
+        assert_eq!(
+            branch.find("Branch at an earlier prompt"),
+            clear.find("Start a new root in this session")
+        );
+    }
+
+    #[test]
+    fn command_menu_shows_up_to_ten_items() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT,
+        )));
         let backend = TestBackend::new(40, 16);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2800,9 +2694,9 @@ third"
             .unwrap();
 
         assert_eq!(row(&terminal, 3).trim(), "commands");
-        assert!(row(&terminal, 4).contains("/tree"));
-        assert!(row(&terminal, 13).contains("/share"));
-        assert!(!row(&terminal, 14).contains("/providers"));
+        assert!(row(&terminal, 4).contains("branch"));
+        assert!(row(&terminal, 13).contains("retry"));
+        assert!(!row(&terminal, 14).contains("tree"));
     }
 
     #[test]

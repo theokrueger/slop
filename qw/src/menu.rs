@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::commands::{self, SlashCommand};
+use crate::commands;
 use crate::providers::{self, ModelChoice, ModelVisibility};
 
 const MAX_RESULTS: usize = 100;
@@ -32,7 +32,7 @@ impl MenuKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
-    Command(&'static SlashCommand),
+    Command(&'static str),
     InsertFile {
         start: usize,
         value: String,
@@ -63,27 +63,28 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// Build the menu that matches the prompt at `cursor`. File mentions win
-    /// over slash commands, matching pi's autocomplete ordering.
+    /// Build the file-mention menu for the prompt at `cursor`.
     pub fn build(text: &str, cursor: usize, root: &Path) -> Option<Self> {
-        if let Some(context) = file_context(text, cursor) {
-            let items = file_items(root, &context);
-            if items.is_empty() {
-                return None;
-            }
-            return Some(Self {
-                kind: MenuKind::Files,
-                items,
-                selected: 0,
-            });
+        let context = file_context(text, cursor)?;
+        let items = file_items(root, &context);
+        if items.is_empty() {
+            return None;
         }
+        Some(Self {
+            kind: MenuKind::Files,
+            items,
+            selected: 0,
+        })
+    }
 
+    /// Build the command menu for the filter text in the prompt.
+    pub fn commands(text: &str) -> Option<Self> {
         let items = commands::candidates(text)
             .into_iter()
             .map(|command| MenuItem {
-                label: format!("/{}", command.name),
-                description: command.description.to_owned(),
-                action: MenuAction::Command(command),
+                label: command.name().to_owned(),
+                description: command.description().to_owned(),
+                action: MenuAction::Command(command.name()),
             })
             .collect::<Vec<_>>();
         if items.is_empty() {
@@ -722,7 +723,7 @@ mod tests {
 
     #[test]
     fn page_selection_moves_five_items_and_clamps_to_ends() {
-        let mut menu = Menu::build("/", 1, Path::new(".")).unwrap();
+        let mut menu = Menu::commands("").unwrap();
         assert!(menu.items.len() > 5);
         menu.select_page(true, 5);
         assert_eq!(menu.selected_index(), 5);
@@ -736,8 +737,9 @@ mod tests {
 
     #[test]
     fn command_menu_is_used_when_no_file_context_is_active() {
-        let menu = Menu::build("/tr", 3, Path::new(".")).unwrap();
+        let menu = Menu::commands("tr").unwrap();
         assert_eq!(menu.kind, MenuKind::Commands);
-        assert_eq!(menu.items[0].label, "/tree");
+        assert_eq!(menu.items[0].label, "tree");
+        assert!(Menu::build("/tr", 3, Path::new(".")).is_none());
     }
 }

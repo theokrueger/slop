@@ -130,10 +130,6 @@ impl TerminalSession {
                                     .context("failed to copy selection to clipboard")?;
                             }
                         }
-                        AppAction::CopyText(text) => {
-                            execute!(self.terminal.backend_mut(), Print(osc52(&text)))
-                                .context("failed to copy text to clipboard")?;
-                        }
                     }
                 }
             }

@@ -9,8 +9,10 @@ cargo run
 
 ## Commands
 
-Start a prompt with `/` to show filtered slash commands. Use Up/Down to select
-and Enter to run. `/tree`
+Press **Alt+X** to open the command menu, then type to filter. Use Up/Down to
+select and Enter to run. If the prompt already contains text, opening the menu
+saves it as a draft, clears the prompt for the command filter, and restores the
+draft when the menu or a command's picker closes. `/tree`
 opens the full session tree with pi-style connectors, role labels, and an active
 path marker. Up/Down move, Space folds a branch, Tab toggles the no-tools view,
 and Enter navigates there. Thinking, usage, model, thinking-level, and session
@@ -39,7 +41,9 @@ Enter restores an archive before resuming it. `/new` starts a fresh session, and
 one. `/clear` resets the leaf so the next prompt becomes a new root in the same
 session. `/branch` continues from an earlier prompt in the same file.
 `/compact` summarizes older context into a checkpoint and also runs automatically
-near the model's context limit. Compaction follows pi: it cuts at a user or
+near the model's context limit. `/retry` retries only a failed or aborted
+request; after an abort it continues from the partial response instead of
+starting over. Compaction follows pi: it cuts at a user or
 assistant turn boundary in the already-compacted projection, retains roughly the
 last 20k estimated tokens, and summarizes only the messages that will be
 dropped. If the cut splits a turn, the request is summarized separately with a
@@ -48,7 +52,7 @@ re-summarized, thinking is omitted from the summarization transcript, tool
 results are truncated, and the checkpoint records read and modified files and
 the system-prompt state at the boundary.
 `/export` writes a Markdown transcript under the
-qw data directory; `/share` copies it to the clipboard. Left/Right still move
+qw data directory. Left/Right still move
 through the prompt while a command menu is open, and the prompt cursor remains
 visible.
 
@@ -60,10 +64,13 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
 - **Enter**: submit the prompt to the selected model
 - **Shift+Enter**: insert a newline
-- **Ctrl+G**: edit the prompt in the configured external editor
+- **Ctrl+F**: edit the prompt in the configured external editor
+- **Alt+X**: open or close the command menu
 - **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
-- **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
-- **Esc**: toggle the session tree (or close the active completion menu)
+- **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
+- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output); otherwise quit
+- **Esc**: toggle the session tree (or close the active menu or modal view)
+- **Ctrl+G**: close the active menu or modal view (same cancel behavior as Esc)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
 - **Home / End**: jump to the top / bottom of chat
 - **Ctrl+PageUp / Ctrl+PageDown**: jump to the previous / next user prompt
@@ -152,7 +159,8 @@ render as `$ <command>` and use the error
 background when the command exits nonzero; the loop runs up to 20 rounds. Tools expose
 `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
 `PI_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
-group as well as detaching the provider run.
+group as well as detaching the provider run, while keeping the partial output
+already streamed into the chat.
 
 ## Sessions
 
@@ -316,7 +324,7 @@ only overrides the keys it sets and inherits everything else from
 explicit `storage` override wins.
 
 The editor command supports shell-style quoting but is not evaluated by a
-shell. Ctrl+G suspends the TUI, opens a temporary `prompt.md`, and resumes with
+shell. Ctrl+F suspends the TUI, opens a temporary `prompt.md`, and resumes with
 the edited text after a successful exit. Failures leave the prompt unchanged.
 
 ## Architecture
@@ -326,7 +334,7 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
 - `harness`: replaceable `Harness` trait plus dummy and live implementations
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
-- `menu`: shared slash-command and `@` file-mention completion menu
+- `menu`: shared command and `@` file-mention completion menu
 - `providers`: provider registry and implementations, auth, visibility, and cached catalogs
 - `session`: append-only JSONL session storage, listing, continue, and resume
 - `system_prompt`: project/global system and append prompt discovery

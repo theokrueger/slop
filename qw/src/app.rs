@@ -9,7 +9,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
-use crate::commands::SlashCommand;
+use crate::commands;
 use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
 use crate::config::Config;
 use crate::editor::Editor;
@@ -27,7 +27,6 @@ const MOUSE_SCROLL_LINES: usize = 1;
 pub enum AppAction {
     OpenExternalEditor,
     CopySelection,
-    CopyText(String),
 }
 
 struct CompactionRun {
@@ -51,7 +50,7 @@ pub(crate) struct BranchView {
 }
 
 impl BranchView {
-    fn open(points: Vec<BranchPoint>) -> Self {
+    pub(crate) fn open(points: Vec<BranchPoint>) -> Self {
         Self {
             message: None,
             selected: points.len().saturating_sub(1),
@@ -150,7 +149,7 @@ pub(crate) struct ProviderView {
 }
 
 impl ProviderView {
-    fn open(data_dir: &Path) -> Self {
+    pub(crate) fn open(data_dir: &Path) -> Self {
         Self {
             statuses: providers::statuses(data_dir),
             selected: 0,
@@ -213,9 +212,11 @@ pub struct App {
     pub(crate) chat_selection: Option<ChatSelection>,
     pub(crate) selected_text: Option<String>,
     harness: Box<dyn Harness>,
-    pending_actions: VecDeque<AppAction>,
-    menu: Option<Menu>,
-    menu_key: Option<(String, usize)>,
+    pub(crate) pending_actions: VecDeque<AppAction>,
+    pub(crate) menu: Option<Menu>,
+    pub(crate) menu_key: Option<(String, usize)>,
+    command_menu: bool,
+    command_menu_draft: Option<(String, usize)>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<String>,
     pub(crate) completion_root: PathBuf,
@@ -226,9 +227,9 @@ pub struct App {
     pub(crate) session: SessionManager,
     pub(crate) config_path: PathBuf,
     default_model: Option<(String, String)>,
-    model_choices: Vec<ModelChoice>,
-    model_visibility: ModelVisibility,
-    show_hidden_models: bool,
+    pub(crate) model_choices: Vec<ModelChoice>,
+    pub(crate) model_visibility: ModelVisibility,
+    pub(crate) show_hidden_models: bool,
     pub(crate) current_model: Option<ModelChoice>,
     pub(crate) tree_view: Option<TreeView>,
     focused: bool,
@@ -270,6 +271,8 @@ impl App {
             pending_actions: VecDeque::new(),
             menu: None,
             menu_key: None,
+            command_menu: false,
+            command_menu_draft: None,
             prompt_history_index: None,
             prompt_history_draft: None,
             completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -603,7 +606,7 @@ impl App {
         }
     }
 
-    fn start_compaction(&mut self, manual: bool) -> bool {
+    pub(crate) fn start_compaction(&mut self, manual: bool) -> bool {
         if self.compaction.is_some() {
             if manual {
                 self.chat.push(ChatItem::System {
@@ -833,7 +836,7 @@ impl App {
         ));
     }
 
-    fn start_new_session(&mut self) {
+    pub(crate) fn start_new_session(&mut self) {
         let cwd = self.session.cwd().to_owned();
         let custom = self.session.custom_session_dir().map(Path::to_owned);
         let persist = self.session.is_persisted();
@@ -842,7 +845,7 @@ impl App {
         self.status.state = SessionState::New;
     }
 
-    fn push_chat(&mut self, item: ChatItem) {
+    pub(crate) fn push_chat(&mut self, item: ChatItem) {
         if let Err(error) = self.session.append_message(item.clone()) {
             self.chat.push(ChatItem::Error {
                 source: "session".into(),
@@ -1126,7 +1129,9 @@ impl App {
         }
         let text = self.editor.text();
         let cursor = self.editor.cursor();
-        self.menu = if let Some(query) = models_query(text, cursor) {
+        self.menu = if self.command_menu {
+            Menu::commands(text)
+        } else if let Some(query) = models_query(text, cursor) {
             Menu::models_with_visibility(
                 &self.model_choices,
                 query,
@@ -1141,8 +1146,42 @@ impl App {
     }
 
     fn close_menu(&mut self) {
+        let restore_draft = self.command_menu_draft.is_some()
+            && !self.command_menu
+            && self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.kind == MenuKind::Models);
         self.menu = None;
+        self.command_menu = false;
         self.menu_key = Some((self.editor.text().to_owned(), self.editor.cursor()));
+        if restore_draft {
+            self.restore_command_draft();
+        }
+    }
+
+    fn restore_command_draft(&mut self) {
+        if let Some((text, cursor)) = self.command_menu_draft.take() {
+            self.editor.set_text(&text);
+            self.editor.set_cursor(cursor);
+            self.menu_key = None;
+        }
+    }
+
+    fn toggle_command_menu(&mut self) {
+        if self.command_menu {
+            self.close_menu();
+            self.restore_command_draft();
+        } else {
+            if !self.editor.is_empty() {
+                self.command_menu_draft =
+                    Some((self.editor.text().to_owned(), self.editor.cursor()));
+                self.editor.clear();
+            }
+            self.command_menu = true;
+            self.menu_key = None;
+            self.sync_menu();
+        }
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -1191,6 +1230,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        let key = navigation_key(key);
         if self.tree_view.is_some() {
             self.handle_tree_key(key);
             return;
@@ -1208,15 +1248,33 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc {
-            if self.menu.is_some() {
+            if self.menu.is_some() || self.command_menu {
+                let was_command_menu = self.command_menu;
                 self.close_menu();
+                if was_command_menu {
+                    self.restore_command_draft();
+                }
             } else {
                 self.open_tree();
             }
             return;
         }
+        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.menu.is_some() || self.command_menu {
+                let was_command_menu = self.command_menu;
+                self.close_menu();
+                if was_command_menu {
+                    self.restore_command_draft();
+                }
+            }
+            return;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.cancel();
+            return;
+        }
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::ALT) {
+            self.toggle_command_menu();
             return;
         }
         if key.code == KeyCode::Char('h')
@@ -1246,7 +1304,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.pending_actions
                     .push_back(AppAction::OpenExternalEditor);
             }
@@ -1546,6 +1604,7 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => return,
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
             KeyCode::PageUp => {
@@ -1605,6 +1664,10 @@ impl App {
                     view.input = None;
                     view.rename_path = None;
                 }
+                KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.input = None;
+                    view.rename_path = None;
+                }
                 KeyCode::Enter => {
                     let name = std::mem::take(input);
                     let path = view.rename_path.take();
@@ -1643,6 +1706,7 @@ impl App {
 
         match key.code {
             KeyCode::Esc => return,
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
             KeyCode::PageUp => view.selected = view.selected.saturating_sub(5),
@@ -1770,6 +1834,10 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
+                self.provider_view = None;
+                return;
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.provider_view = None;
                 return;
             }
@@ -1910,6 +1978,14 @@ impl App {
                     view.base_url = None;
                     view.message = None;
                 }
+                KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.input = None;
+                    view.oauth_verifier = None;
+                    view.oauth_state = None;
+                    view.entering_base_url = false;
+                    view.base_url = None;
+                    view.message = None;
+                }
                 KeyCode::Enter => {
                     submit = Some(std::mem::take(input));
                 }
@@ -2001,8 +2077,36 @@ impl App {
         if !self.editor.is_empty() {
             self.editor.clear();
         } else if self.harness.is_running() {
+            let text = self.stream_text.clone();
+            let thinking = self.stream_thinking.clone();
+            let live_tool = self.live_tool_start.as_ref().and_then(|(id, _)| {
+                self.chat
+                    .iter()
+                    .find(|item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id))
+                    .cloned()
+            });
             self.harness.cancel();
             self.finish_streaming();
+            if let Some(tool) = live_tool
+                && let Err(error) = self.session.append_message(tool.clone())
+            {
+                self.chat.push(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Session save failed: {error:#}"),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            if !thinking.trim().is_empty() {
+                self.push_chat(ChatItem::Thinking(crate::chat::Thinking::new(thinking)));
+            }
+            if !text.trim().is_empty() {
+                self.push_chat(ChatItem::Assistant(text));
+            }
+            self.push_chat(ChatItem::Error {
+                source: "aborted".into(),
+                body: "Request aborted.".into(),
+                timing: Timing::new(0, 0),
+            });
             self.status.state = if self.chat.is_empty() {
                 SessionState::New
             } else {
@@ -2030,6 +2134,7 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => return,
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.move_selection(false),
             KeyCode::Down => view.move_selection(true),
@@ -2112,7 +2217,10 @@ impl App {
             return;
         };
         match action {
-            MenuAction::Command(command) => self.execute_command(command),
+            MenuAction::Command(command) => {
+                let full_text = command_invocation(command, self.editor.text());
+                self.execute_command(command, &full_text);
+            }
             MenuAction::InsertFile {
                 start,
                 value,
@@ -2168,7 +2276,7 @@ impl App {
         }
     }
 
-    fn open_tree(&mut self) {
+    pub(crate) fn open_tree(&mut self) {
         self.tree_view = TreeView::open(&self.session);
         if self.tree_view.is_none() {
             self.push_chat(ChatItem::System {
@@ -2180,121 +2288,16 @@ impl App {
         }
     }
 
-    fn execute_command(&mut self, command: &'static SlashCommand) {
-        let full_text = self.editor.text().to_owned();
+    fn execute_command(&mut self, name: &'static str, full_text: &str) {
         self.editor.clear();
         self.close_menu();
-        if command.name == "tree" {
-            self.open_tree();
-        } else if command.name == "resume" {
-            self.open_session_picker(false);
-        } else if command.name == "branch" {
-            let points = self.session.branch_points();
-            if points.is_empty() {
-                self.push_chat(ChatItem::System {
-                    name: "session".into(),
-                    params: command.name.into(),
-                    body: "No user prompts to branch from.".into(),
-                    timing: Timing::new(0, 0),
-                });
-            } else {
-                self.branch_view = Some(BranchView::open(points));
-            }
-        } else if command.name == "export" {
-            let markdown = self.session.markdown();
-            let path = self.session.export_path_in(&self.provider_data_dir);
-            let result = (|| -> std::io::Result<()> {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&path, markdown)
-            })();
-            match result {
-                Ok(()) => self.push_chat(ChatItem::System {
-                    name: "session".into(),
-                    params: "export".into(),
-                    body: format!("Session exported to {}.", path.display()),
-                    timing: Timing::new(0, 0),
-                }),
-                Err(error) => self.push_chat(ChatItem::Error {
-                    source: "session".into(),
-                    body: format!("Could not export session: {error}"),
-                    timing: Timing::new(0, 0),
-                }),
-            }
-        } else if command.name == "compact" {
-            self.start_compaction(true);
-        } else if command.name == "share" {
-            let markdown = self.session.markdown();
-            self.pending_actions
-                .push_back(AppAction::CopyText(markdown));
-            self.push_chat(ChatItem::System {
-                name: "session".into(),
-                params: "share".into(),
-                body: "Session Markdown copied to the clipboard.".into(),
-                timing: Timing::new(0, 0),
-            });
-        } else if command.name == "new" {
-            self.start_new_session();
-        } else if command.name == "clear" {
-            self.session.reset_leaf();
-            let session = self.session.clone();
-            self.install_session(session);
-            self.status.state = SessionState::New;
-        } else if command.name == "name" {
-            let name = full_text
-                .strip_prefix("/name")
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if name.is_empty() {
-                self.push_chat(ChatItem::System {
-                    name: "session".into(),
-                    params: "name".into(),
-                    body: "Usage: /name <session name>".into(),
-                    timing: Timing::new(0, 0),
-                });
-            } else {
-                match self.session.set_name(&name) {
-                    Ok(()) => self.push_chat(ChatItem::System {
-                        name: "session".into(),
-                        params: name.clone(),
-                        body: format!("Session named {name}."),
-                        timing: Timing::new(0, 0),
-                    }),
-                    Err(error) => self.push_chat(ChatItem::Error {
-                        source: "session".into(),
-                        body: format!("Could not name session: {error:#}"),
-                        timing: Timing::new(0, 0),
-                    }),
-                }
-            }
-        } else if command.name == "providers" {
-            self.provider_view = Some(ProviderView::open(&self.provider_data_dir));
-        } else if command.name == "models" {
-            let choices = providers::models(&self.provider_data_dir);
-            let visibility = providers::model_visibility(&self.provider_data_dir);
-            let has_available_models = choices
-                .iter()
-                .any(|model| !visibility.unavailable_providers.contains(&model.provider));
-            if choices.is_empty() || !has_available_models {
-                self.push_chat(ChatItem::System {
-                    name: "models".into(),
-                    params: "models".into(),
-                    body: "No available models. Log in and refresh a provider in /providers."
-                        .into(),
-                    timing: Timing::new(0, 0),
-                });
-                self.chat_scroll.scroll_to_bottom();
-            } else {
-                self.model_visibility = visibility;
-                self.show_hidden_models =
-                    providers::visible_models(&self.provider_data_dir).is_empty();
-                self.model_choices = choices;
-                self.editor.set_text("/models ");
-                self.menu = None;
-                self.menu_key = None;
-            }
+        if let Some(command) = commands::find(name) {
+            command.execute(self, full_text);
+        }
+        // /models leaves the model picker in the prompt box and restores the
+        // saved draft when that picker closes.
+        if name != "models" || self.editor.is_empty() {
+            self.restore_command_draft();
         }
     }
 
@@ -2326,6 +2329,10 @@ impl App {
         let prompt = self.editor.take();
         let prompt = prompt.trim_end().to_owned();
         self.push_chat(ChatItem::User(prompt.clone()));
+        self.dispatch_prompt(&prompt);
+    }
+
+    fn dispatch_prompt(&mut self, prompt: &str) {
         self.chat_scroll.scroll_to_bottom();
         self.status.state = SessionState::Working;
         let history = self.chat.to_vec();
@@ -2340,7 +2347,7 @@ impl App {
             .compaction_system_prompt()
             .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, model.as_ref()));
         let responses = self.harness.submit_with_context(HarnessContext {
-            prompt: &prompt,
+            prompt,
             history: &history,
             model: model.as_ref(),
             session_id: &session_id,
@@ -2365,16 +2372,102 @@ impl App {
             self.maybe_compact();
         }
     }
+
+    fn last_request_failed_or_aborted(&self) -> bool {
+        let Some(last_user) = self
+            .chat
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::User(_)))
+        else {
+            return false;
+        };
+        let trailing = self
+            .chat
+            .iter()
+            .skip(last_user + 1)
+            .filter(|item| !matches!(item, ChatItem::System { .. }))
+            .collect::<Vec<_>>();
+        match trailing.last() {
+            Some(ChatItem::Assistant(_)) => false,
+            Some(ChatItem::Error { source, .. }) if source == "aborted" => true,
+            Some(ChatItem::Error { source, .. }) if source.starts_with("provider") => true,
+            Some(ChatItem::Error { .. }) => !trailing
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. })),
+            Some(ChatItem::ToolCall { .. } | ChatItem::Thinking(_)) | None => true,
+            Some(ChatItem::User(_) | ChatItem::System { .. }) => false,
+        }
+    }
+
+    pub(crate) fn retry_last_request(&mut self) {
+        if self.harness.is_running() || self.compaction.is_some() {
+            return;
+        }
+        if !self.last_request_failed_or_aborted() {
+            return;
+        }
+        let Some(last_user) = self
+            .chat
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::User(_)))
+        else {
+            return;
+        };
+        let trailing = self.chat.iter().skip(last_user + 1).collect::<Vec<_>>();
+        let partial = trailing
+            .iter()
+            .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. }));
+        let aborted = matches!(
+            trailing.last(),
+            Some(ChatItem::Error { source, .. }) if source == "aborted"
+        );
+        let Some(prompt) = self.chat.get(last_user).and_then(|item| match item {
+            ChatItem::User(text) => Some(text.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        if aborted && partial {
+            // The partial response is already in the transcript. Continue from it
+            // instead of branching back to the user prompt.
+            self.dispatch_prompt(&prompt);
+            return;
+        }
+        let Some(point) = self.session.branch_points().last().cloned() else {
+            return;
+        };
+        if self.session.branch_at(&point.id).is_err() {
+            return;
+        }
+        let session = self.session.clone();
+        self.install_session(session);
+        self.dispatch_prompt(&prompt);
+    }
 }
 
 fn thinking_levels(model: &ModelChoice) -> Vec<String> {
-    if model.thinking_levels.is_empty() {
+    let mut levels = if model.thinking_levels.is_empty() {
         providers::DEFAULT_THINKING_LEVELS
             .iter()
             .map(|level| (*level).to_owned())
             .collect()
     } else {
         model.thinking_levels.clone()
+    };
+    levels.sort_by_key(|level| thinking_level_rank(level));
+    levels
+}
+
+fn thinking_level_rank(level: &str) -> usize {
+    match level {
+        "off" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => usize::MAX,
     }
 }
 
@@ -2396,6 +2489,30 @@ fn trim_live_tool_output(output: &mut String) {
             .map(|(index, _)| index + 1)
     {
         output.drain(..start);
+    }
+}
+
+fn navigation_key(key: KeyEvent) -> KeyEvent {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return key;
+    }
+    let code = match key.code {
+        KeyCode::Char('n') => KeyCode::Down,
+        KeyCode::Char('p') => KeyCode::Up,
+        _ => return key,
+    };
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn command_invocation(name: &str, input: &str) -> String {
+    let args = input
+        .split_once(char::is_whitespace)
+        .map(|(_, args)| args.trim_start())
+        .unwrap_or_default();
+    if args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {args}")
     }
 }
 
@@ -2446,6 +2563,55 @@ mod tests {
 
         fn take_metrics(&mut self) -> Option<RunMetrics> {
             self.metrics.take()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RetryHarness {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_first: bool,
+        histories: std::sync::Arc<std::sync::Mutex<Vec<Vec<ChatItem>>>>,
+    }
+
+    impl RetryHarness {
+        fn new(fail_first: bool) -> Self {
+            Self {
+                attempts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_first,
+                histories: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Harness for RetryHarness {
+        fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+            Vec::new()
+        }
+
+        fn submit_with_context(&mut self, context: HarnessContext<'_>) -> Vec<ChatItem> {
+            self.histories
+                .lock()
+                .unwrap()
+                .push(context.history.to_vec());
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if self.fail_first && attempt == 1 {
+                vec![ChatItem::Error {
+                    source: "provider returned 500".into(),
+                    body: "temporary failure".into(),
+                    timing: Timing::new(0, 0),
+                }]
+            } else {
+                vec![ChatItem::Assistant(format!("reply {attempt}"))]
+            }
+        }
+
+        fn cancel(&mut self) {}
+
+        fn is_running(&self) -> bool {
+            false
         }
     }
 
@@ -2525,6 +2691,12 @@ mod tests {
         Event::Key(KeyEvent::new(code, modifiers))
     }
 
+    fn run_command(app: &mut App, input: &str) {
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_event(Event::Paste(input.into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
     #[test]
     fn enter_submits_and_shift_enter_inserts_newline() {
         let mut app = App::new("qw".into());
@@ -2582,6 +2754,103 @@ mod tests {
     }
 
     #[test]
+    fn aborting_preserves_partial_streaming_text_and_thinking() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Thinking("plan".into()),
+                    StreamUpdate::Text("partial answer".into()),
+                ]),
+                done: None,
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hello".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Error { source, .. }) if source == "aborted"
+        ));
+        assert!(
+            app.chat.iter().any(
+                |item| matches!(item, ChatItem::Thinking(thinking) if thinking.text == "plan")
+            )
+        );
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "partial answer"))
+        );
+        assert!(
+            app.session.chat_items().iter().any(
+                |item| matches!(item, ChatItem::Thinking(thinking) if thinking.text == "plan")
+            )
+        );
+        assert!(
+            app.session
+                .chat_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "partial answer"))
+        );
+    }
+
+    #[test]
+    fn aborting_persists_partial_live_tool_output() {
+        let tool = |result: &str| ChatItem::ToolCall {
+            id: "call_live".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"printf partial"}"#.into(),
+            result: result.into(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::ToolStart(tool("")),
+                    StreamUpdate::ToolOutput {
+                        id: "call_live".into(),
+                        delta: "partial".into(),
+                    },
+                ]),
+                done: None,
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("run it".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(
+            app.chat.iter().any(
+                |item| matches!(item, ChatItem::ToolCall { result, .. } if result == "partial")
+            )
+        );
+        assert_eq!(
+            app.session
+                .chat_items()
+                .iter()
+                .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == "call_live"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Error { source, .. }) if source == "aborted"
+        ));
+    }
+
+    #[test]
     fn ctrl_c_clears_input_then_cancels_model_then_exits() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("draft".into()));
@@ -2593,6 +2862,10 @@ mod tests {
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!app.harness.is_running());
         assert!(!app.should_quit());
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Error { source, .. }) if source == "aborted"
+        ));
 
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit());
@@ -2712,12 +2985,121 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_filter_and_execute_tree() {
+    fn slash_does_not_open_the_command_menu() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/tr".into()));
-        app.sync_menu();
+        assert!(app.menu().is_none());
+        assert_eq!(app.editor.text(), "/tr");
+    }
+
+    #[test]
+    fn alt_x_toggles_the_command_menu() {
+        let mut app = App::new("qw".into());
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(
+            app.menu()
+                .is_some_and(|menu| menu.kind == MenuKind::Commands)
+        );
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn command_menu_saves_and_restores_the_prompt_draft() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("draft prompt".into()));
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.editor.is_empty());
+        assert!(
+            app.menu()
+                .is_some_and(|menu| menu.kind == MenuKind::Commands)
+        );
+
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "draft prompt");
+
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_event(Event::Paste("tr".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "draft prompt");
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_p_move_like_arrows() {
+        let mut app = App::new("qw".into());
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(app.menu().unwrap().selected_index(), 0);
+        app.handle_event(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu().unwrap().selected_index(), 1);
+        app.handle_event(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu().unwrap().selected_index(), 2);
+        app.handle_event(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu().unwrap().selected_index(), 1);
+        app.handle_event(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.menu().unwrap().selected_index(), 0);
+    }
+
+    #[test]
+    fn ctrl_g_closes_the_command_menu_and_restores_the_draft() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("draft prompt".into()));
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(app.menu().is_some());
+        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.menu().is_none());
+        assert_eq!(app.editor.text(), "draft prompt");
+    }
+
+    #[test]
+    fn ctrl_g_closes_modal_views() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("prompt".into()))
+            .unwrap();
+
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+        run_command(&mut app, "tree");
+        assert!(app.tree_view.is_some());
+        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.tree_view.is_none());
+
+        run_command(&mut app, "branch");
+        assert!(app.branch_view.is_some());
+        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.branch_view.is_none());
+
+        run_command(&mut app, "providers");
+        assert!(app.provider_view.is_some());
+        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.provider_view.is_none());
+    }
+
+    #[test]
+    fn command_menu_restores_the_draft_after_the_model_picker_closes() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.handle_event(Event::Paste("draft prompt".into()));
+        run_command(&mut app, "models");
+        assert_eq!(app.editor.text(), "/models ");
+        assert!(app.menu().is_some_and(|menu| menu.kind == MenuKind::Models));
+
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "draft prompt");
+    }
+
+    #[test]
+    fn alt_x_command_menu_filters_and_executes_tree() {
+        let mut app = App::new("qw".into());
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_event(Event::Paste("tr".into()));
         let menu = app.menu().unwrap();
-        assert_eq!(menu.items[0].label, "/tree");
+        assert_eq!(menu.items[0].label, "tree");
         assert_eq!(menu.selected_index(), 0);
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.editor.is_empty());
@@ -2726,6 +3108,115 @@ mod tests {
             app.chat.last(),
             Some(ChatItem::System { name, params, body, .. })
                 if name == "session" && params == "tree" && body.contains("No session entries")
+        ));
+    }
+
+    #[test]
+    fn retry_continues_from_partial_output_after_an_abort() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Thinking("plan".into()),
+                    StreamUpdate::Text("partial answer".into()),
+                ]),
+                done: None,
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hello".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        let harness = RetryHarness::new(false);
+        let attempts = std::sync::Arc::clone(&harness.attempts);
+        let histories = std::sync::Arc::clone(&harness.histories);
+        app.harness = Box::new(harness);
+        run_command(&mut app, "retry");
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::User(_)))
+                .count(),
+            1
+        );
+        let histories = histories.lock().unwrap();
+        let history = &histories[0];
+        assert!(
+            history
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "partial answer"))
+        );
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Assistant(text)) if text == "reply 1"
+        ));
+    }
+
+    #[test]
+    fn retry_resends_a_failed_request_without_duplicating_the_user_turn() {
+        let harness = RetryHarness::new(true);
+        let attempts = std::sync::Arc::clone(&harness.attempts);
+        let mut app = App::with_harness("qw".into(), Box::new(harness));
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hello".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Error { source, .. }) if source.starts_with("provider")
+        ));
+
+        run_command(&mut app, "retry");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Assistant(text)) if text == "reply 2"
+        ));
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::User(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn retry_does_nothing_after_a_successful_request() {
+        let harness = RetryHarness::new(false);
+        let attempts = std::sync::Arc::clone(&harness.attempts);
+        let mut app = App::with_harness("qw".into(), Box::new(harness));
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hello".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        run_command(&mut app, "retry");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn retry_handles_an_aborted_request() {
+        let harness = RetryHarness::new(false);
+        let attempts = std::sync::Arc::clone(&harness.attempts);
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        session
+            .append_message(ChatItem::User("aborted prompt".into()))
+            .unwrap();
+        let mut app = App::with_harness("qw".into(), Box::new(harness));
+        app.install_session(session);
+
+        run_command(&mut app, "retry");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Assistant(text)) if text == "reply 1"
         ));
     }
 
@@ -2950,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_export_and_share_commands_work() {
+    fn branch_and_export_commands_work() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
         let sessions = directory.path().join("sessions");
@@ -2959,8 +3450,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.clone();
         app.install_session(populated_session(&cwd, &sessions));
-        app.handle_event(Event::Paste("/branch".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "branch");
         assert!(app.branch_view.is_some());
         app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -2976,16 +3466,9 @@ mod tests {
                 .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
         );
 
-        app.handle_event(Event::Paste("/export".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "export");
         let exports = std::fs::read_dir(data.join("exports")).unwrap().count();
         assert_eq!(exports, 1);
-
-        app.handle_event(Event::Paste("/share".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(
-            matches!(app.take_action(), Some(AppAction::CopyText(text)) if text.contains("qw session"))
-        );
     }
 
     #[test]
@@ -3097,8 +3580,7 @@ mod tests {
                 .any(|item| { matches!(item, ChatItem::User(text) if text == "saved prompt") })
         );
 
-        app.handle_event(Event::Paste("/name renamed".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "name renamed");
         assert_eq!(app.session.name().as_deref(), Some("renamed"));
     }
 
@@ -3170,8 +3652,7 @@ mod tests {
         app.provider_data_dir = data.path().to_owned();
         app.config_path = config_path.clone();
 
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         assert_eq!(app.editor.text(), "/models ");
         app.sync_menu();
         assert_eq!(app.menu().unwrap().kind, MenuKind::Models);
@@ -3182,8 +3663,7 @@ mod tests {
         assert_eq!(app.status.context_limit, 128_000);
         assert!(app.editor.is_empty());
 
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         app.handle_event(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let saved = Config::from_toml(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(saved.model.reference(), Some(("opencode-go", "alpha")));
@@ -3201,8 +3681,7 @@ mod tests {
         );
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         assert_eq!(app.menu().unwrap().items.len(), 2);
 
         app.handle_event(Event::Paste("be".into()));
@@ -3227,8 +3706,7 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         app.sync_menu();
         assert_eq!(app.menu().unwrap().items.len(), 1);
 
@@ -3259,8 +3737,7 @@ mod tests {
         providers::set_provider_hidden(data.path(), "opencode-go", true).unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         assert!(app.show_hidden_models);
         assert_eq!(app.menu().unwrap().items.len(), 2);
 
@@ -3292,8 +3769,7 @@ mod tests {
         );
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.handle_event(Event::Paste("/models".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "models");
         assert_eq!(app.menu().unwrap().items.len(), 3);
 
         app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
@@ -3318,8 +3794,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
-        app.handle_event(Event::Paste("/providers".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "providers");
         assert!(app.provider_view.is_some());
         let selected = app
             .provider_view
@@ -3366,8 +3841,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
-        app.handle_event(Event::Paste("/providers".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "providers");
         app.provider_view.as_mut().unwrap().selected = 0;
 
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -3398,8 +3872,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
-        app.handle_event(Event::Paste("/providers".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "providers");
         app.provider_view.as_mut().unwrap().selected = 0;
 
         app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE));
@@ -3431,8 +3904,7 @@ mod tests {
 
         let mut app = App::new("qw".into());
         app.install_session(session);
-        app.handle_event(Event::Paste("/tree".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "tree");
         let view = app.tree_view.as_ref().unwrap();
         assert_eq!(view.entries.len(), 3);
         assert_eq!(view.selected, 2);
@@ -3466,8 +3938,7 @@ mod tests {
 
         let mut app = App::new("qw".into());
         app.install_session(session);
-        app.handle_event(Event::Paste("/clear".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        run_command(&mut app, "clear");
         app.handle_event(Event::Paste("new root".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -3606,7 +4077,7 @@ mod tests {
     #[test]
     fn external_editor_is_requested_and_thinking_cycles() {
         let mut app = App::new("qw".into());
-        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL));
         assert_eq!(app.take_action(), Some(AppAction::OpenExternalEditor));
         assert_eq!(app.take_action(), None);
 
@@ -3620,14 +4091,14 @@ mod tests {
     #[test]
     fn arrows_move_the_prompt_cursor_while_the_command_menu_is_open() {
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/t".into()));
-        app.sync_menu();
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_event(Event::Paste("t".into()));
         assert!(app.menu().is_some());
         app.handle_event(key(KeyCode::Left, KeyModifiers::NONE));
-        assert_eq!(app.editor.wrapped(80).cursor_column, 1);
+        assert_eq!(app.editor.wrapped(80).cursor_column, 0);
         assert!(app.menu().is_some());
         app.handle_event(key(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(app.editor.wrapped(80).cursor_column, 2);
+        assert_eq!(app.editor.wrapped(80).cursor_column, 1);
     }
 
     #[test]
@@ -3743,7 +4214,7 @@ mod tests {
             output_cost: 0.0,
             cache_read_cost: 0.0,
             cache_write_cost: 0.0,
-            thinking_levels: vec!["off".into(), "high".into(), "max".into()],
+            thinking_levels: vec!["max".into(), "high".into(), "off".into()],
             default_thinking_level: "high".into(),
             apis: std::collections::BTreeMap::new(),
         });
@@ -3758,6 +4229,32 @@ mod tests {
         assert_eq!(app.status.thinking_level, "off");
         app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.status.thinking_level, "high");
+    }
+
+    #[test]
+    fn shift_tab_cycles_thinking_levels_from_low_to_high() {
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: vec!["max".into(), "low".into(), "high".into(), "medium".into()],
+            default_thinking_level: "low".into(),
+            apis: std::collections::BTreeMap::new(),
+        });
+        app.status.thinking_level = "low".into();
+        for expected in ["medium", "high", "max", "low"] {
+            app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+            assert_eq!(app.status.thinking_level, expected);
+        }
     }
 
     #[test]

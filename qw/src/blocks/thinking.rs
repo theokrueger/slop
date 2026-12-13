@@ -1,0 +1,29 @@
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::ChatBlock;
+use crate::theme::Theme;
+
+pub(super) struct ThinkingBlock<'a> {
+    pub text: &'a str,
+}
+
+impl ChatBlock for ThinkingBlock<'_> {
+    fn is_model(&self) -> bool {
+        true
+    }
+
+    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
+        self.text
+            .split('\n')
+            .map(|text| {
+                Line::from(Span::styled(
+                    text.to_owned(),
+                    Style::default()
+                        .fg(theme.fg_light)
+                        .add_modifier(Modifier::ITALIC),
+                ))
+            })
+            .collect()
+    }
+}
