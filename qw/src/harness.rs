@@ -1,8 +1,9 @@
-//! Temporary harness/provider values. Replace these functions with real
-//! streaming, accounting, and tool execution when the backend is implemented.
+//! Model execution, streaming, usage accounting, and the UI/harness boundary.
 
 use std::fmt::Debug;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,26 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn new(directory: String) -> Self {
+        Self {
+            state: SessionState::New,
+            tokens_per_second: 0.0,
+            directory,
+            context_used: 0,
+            context_limit: 0,
+            cost_usd: 0.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_hit_rate: None,
+            cache_missed_tokens: 0,
+            cache_missed_cost: 0.0,
+            model: "no model".to_owned(),
+            thinking_level: "medium".to_owned(),
+        }
+    }
+
     pub fn context_percent(&self) -> u64 {
         if self.context_limit == 0 {
             return 0;
@@ -94,244 +115,6 @@ fn round_significant(value: u64, significant_digits: u32) -> u64 {
     let factor = 10_u128.pow(digits - significant_digits);
     let rounded = (u128::from(value) + factor / 2) / factor * factor;
     rounded.min(u128::from(u64::MAX)) as u64
-}
-
-pub fn dummy_status(directory: String) -> Status {
-    Status {
-        state: SessionState::New,
-        tokens_per_second: 42.8,
-        directory,
-        context_used: 54_000,
-        context_limit: 128_000,
-        cost_usd: 0.137,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        cache_hit_rate: None,
-        cache_missed_tokens: 0,
-        cache_missed_cost: 0.0,
-        model: "claude-sonnet-4.5".to_owned(),
-        thinking_level: "high".to_owned(),
-    }
-}
-
-pub fn dummy_conversation() -> Vec<ChatItem> {
-    vec![
-        ChatItem::System {
-            name: "session".into(),
-            params: "mode=demo".into(),
-            body: "Harness not connected; displaying dummy conversation data.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::User("Inspect the project and explain how the interface is organized.".into()),
-        ChatItem::Thinking(
-            "I'll look at the entry point first, then trace the UI and configuration modules."
-                .into(),
-        ),
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "read".into(),
-            arguments: "src/main.rs".into(),
-            result: "Read 42 lines - the terminal session starts the event loop.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "The interface is split into chat, a one-line status area, and an expandable prompt. Configuration is loaded before the terminal enters raw mode."
-                .into(),
-        ),
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "bash".into(),
-            arguments: "cargo test".into(),
-            result: "ok all tests passed".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "This conversation is dummy data. Model streaming and real tools will be connected later."
-                .into(),
-        ),
-        ChatItem::User(
-            "Add a regression test for multiline input and verify the tool output.".into(),
-        ),
-        ChatItem::Thinking(
-            "The editor tests should cover explicit newlines, wrapped lines, and cursor placement."
-                .into(),
-        ),
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "edit".into(),
-            arguments: "src/editor.rs".into(),
-            result: "Added multiline wrapping and UTF-8 cursor regression tests.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "bash".into(),
-            arguments: "cargo test && cargo clippy --all-targets -- -D warnings".into(),
-            result: "ok tests passed - lint clean".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "Multiline input is covered. The prompt grows with wrapped text and the cursor remains on the correct visual row."
-                .into(),
-        ),
-        ChatItem::User("Summarize the remaining work.".into()),
-        ChatItem::Thinking(
-            "Only the live provider and real tool execution remain; the presentation layer is ready."
-                .into(),
-        ),
-        ChatItem::Assistant(
-            "Next, connect the Harness trait to a provider, stream responses into ChatItem values, and replace dummy status accounting."
-                .into(),
-        ),
-        ChatItem::User(
-            "Can you walk through the rendering path in more detail? I want to understand what happens when a long response wraps across several rows and the terminal is resized."
-                .into(),
-        ),
-        ChatItem::Thinking(
-            "A useful explanation should follow one logical line from its ChatItem representation through width calculation, wrapping, viewport clipping, and finally the sticky prompt overlay."
-                .into(),
-        ),
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "grep".into(),
-            arguments: "draw_chat|ChatScroll|sticky_user_line src".into(),
-            result: "Found the renderer, anchored scroll state, and active-turn prompt tracking.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "Each logical chat line is wrapped independently so its background can fill every visual row. The layout pass records item ranges before clipping anything to the viewport.\nWhen the width changes, wrapped heights are recomputed. If you are reading older output, ChatScroll adjusts its offset to keep the same content anchored instead of jumping to the bottom. At the bottom, new output continues to follow automatically.\nIf the active user prompt has moved above the viewport, only its first line is overlaid at the top. The overlay changes when the next turn becomes active."
-                .into(),
-        ),
-        ChatItem::User(
-            "Show me a longer multiline prompt as well.\nThis second line should scroll naturally with the rest of the prompt.\nOnly the first line should remain pinned after the whole prompt moves offscreen."
-                .into(),
-        ),
-        ChatItem::Thinking(
-            "This is also a convenient place to include enough text to require several pages of scrolling. Thinking remains attached to assistant text without an extra separator, while transitions to colored items receive one normal-background spacer."
-                .into(),
-        ),
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "read".into(),
-            arguments: "src/ui.rs:50-260".into(),
-            result: "Read chat layout, full-width backgrounds, sticky prompt selection, and viewport rendering.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "The important invariant is that scrolling never changes the underlying conversation. It only changes which rendered rows are visible. Padding and sticky overlays are derived during rendering, so toggling thinking or resizing the terminal does not mutate chat items.\nKeyboard paging uses the current chat viewport height. Mouse scrolling moves exactly one row. Both operations are clamped to the available content, and a very large scroll request cannot overflow the offset.\nThis final paragraph is intentionally long to provide more material for visual inspection, wrapping checks, color checks, and sticky prompt behavior near the end of the dummy session."
-                .into(),
-        ),
-        ChatItem::System {
-            name: "checkpoint".into(),
-            params: "stage=rendering".into(),
-            body: "Dummy checkpoint: rendering, scrolling, editing, configuration, and external-editor resume are all represented in this session.".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::ToolCall {
-            id: String::new(),
-            is_error: false,
-            name: "bash".into(),
-            arguments: "cargo test --quiet".into(),
-            result: "ok unit tests passed - rendering regressions covered - ready for manual inspection".into(),
-            timing: Timing::new(100, 100),
-        },
-        ChatItem::Assistant(
-            "You can now page through several turns, resize the terminal, toggle thinking with Ctrl+T, and watch the active user prompt remain available while its response is offscreen."
-                .into(),
-        ),
-        ChatItem::Assistant(
-            r#"The same renderer also handles fenced source blocks with embedded grammars:
-```rust
-fn main() {
-    println!("hello from Rust");
-}
-```
-```systemverilog
-module counter(input logic clk);
-  logic [7:0] count;
-  always_ff @(posedge clk) count <= count + 1;
-endmodule
-```"#
-                .into(),
-        ),
-        ChatItem::Assistant(
-            r#"Additional language samples:
-```python
-def greet(name: str) -> str:
-    return f"Hello, {name}"
-```
-```lua
-local function greet(name)
-  return "Hello, " .. name
-end
-```
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-cargo test --quiet
-```
-```cpp
-#include <iostream>
-int main() {
-  std::cout << "Hello from C++" << std::endl;
-}
-```
-```toml
-[package]
-name = "qw"
-version = "0.1.0"
-```
-```json
-{"answer": 42, "languages": ["TOML", "JSON", "Python", "Lua"]}
-```"#
-                .into(),
-        ),
-        ChatItem::Assistant(
-            r#"### Markdown presentation
-Regular paragraphs support **bold**, *italic*, `inline code`, and [underlined links](https://example.com).
-- Lists use accent-colored bullets.
-- Ordered lists retain their numbering.
-> Blockquotes use a vertical border and italic text.
----
-"#
-                .into(),
-        ),
-        ChatItem::Assistant(
-            r#"Tables are laid out using their column alignment rules:
-| Component | State | Tests |
-|:----------|:-----:|------:|
-| Editor | ready | 18 |
-| Markdown | ready | 12 |
-| Mermaid | enabled | 2 |
-```mermaid
-graph TD
-    A[User prompt] --> B[Markdown parser]
-    B --> C[Syntax highlighter]
-    C --> D[Terminal]
-```
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant Q as qw
-    U->>Q: prompt
-    Q-->>U: rendered response
-```"#
-                .into(),
-        ),
-        ChatItem::Error {
-            source: "example".into(),
-            body: "Example error message for testing the error background.".into(),
-            timing: Timing::new(100, 100),
-        },
-    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +229,7 @@ pub struct LiveHarness {
     last_metrics: Option<RunMetrics>,
     receiver: Option<Receiver<LiveEvent>>,
     pending: Option<(LiveRun, Duration, Option<ModelChoice>)>,
+    cancellation: Option<Arc<AtomicBool>>,
 }
 
 impl Harness for LiveHarness {
@@ -458,6 +242,13 @@ impl Harness for LiveHarness {
     }
 
     fn submit_with_context(&mut self, context: HarnessContext<'_>) -> Vec<ChatItem> {
+        if self.running {
+            return vec![ChatItem::Error {
+                source: "provider".into(),
+                body: "A provider request is already running.".into(),
+                timing: Timing::new(0, 0),
+            }];
+        }
         let Some(model) = context.model else {
             return vec![ChatItem::Error {
                 source: "provider".into(),
@@ -474,6 +265,9 @@ impl Harness for LiveHarness {
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
         let (sender, receiver) = mpsc::channel();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let worker_cancellation = Arc::clone(&cancellation);
+        self.cancellation = Some(cancellation);
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut messages = messages;
@@ -490,18 +284,24 @@ impl Harness for LiveHarness {
                 thinking_level: &thinking_level,
             };
             for _ in 0..MAX_TOOL_ROUNDS {
+                if worker_cancellation.load(Ordering::Relaxed) {
+                    return;
+                }
                 let stream_sender = sender.clone();
-                let streamed = providers::complete_streaming(
+                let streamed = providers::complete_streaming_with_options(
                     &data_dir,
                     &model,
                     &session_id,
                     &messages,
                     &specifications,
-                    if system_prompt.is_empty() {
-                        None
-                    } else {
-                        Some(system_prompt.as_str())
-                    },
+                    providers::RequestOptions::new(
+                        if system_prompt.is_empty() {
+                            None
+                        } else {
+                            Some(system_prompt.as_str())
+                        },
+                        &thinking_level,
+                    ),
                     move |event| match event {
                         providers::StreamEvent::Text(text) => {
                             let _ = stream_sender.send(LiveEvent::Text(text));
@@ -513,10 +313,21 @@ impl Harness for LiveHarness {
                 );
                 match streamed {
                     Ok(completion) => {
-                        usage.input_tokens += completion.usage.input_tokens;
-                        usage.output_tokens += completion.usage.output_tokens;
-                        usage.cache_read_tokens += completion.usage.cache_read_tokens;
-                        usage.cache_write_tokens += completion.usage.cache_write_tokens;
+                        if worker_cancellation.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        usage.input_tokens = usage
+                            .input_tokens
+                            .saturating_add(completion.usage.input_tokens);
+                        usage.output_tokens = usage
+                            .output_tokens
+                            .saturating_add(completion.usage.output_tokens);
+                        usage.cache_read_tokens = usage
+                            .cache_read_tokens
+                            .saturating_add(completion.usage.cache_read_tokens);
+                        usage.cache_write_tokens = usage
+                            .cache_write_tokens
+                            .saturating_add(completion.usage.cache_write_tokens);
                         if completion.tool_calls.is_empty() {
                             if !completion.thinking.trim().is_empty() {
                                 items.push(ChatItem::Thinking(completion.thinking.clone()));
@@ -548,7 +359,11 @@ impl Harness for LiveHarness {
                         ));
                         for call in completion.tool_calls {
                             let tool_started = Instant::now();
-                            let result = crate::tools::execute(&call, &environment);
+                            let result = crate::tools::execute_cancellable(
+                                &call,
+                                &environment,
+                                &worker_cancellation,
+                            );
                             let elapsed = tool_started.elapsed();
                             let _ = sender.send(LiveEvent::Item(ChatItem::ToolCall {
                                 id: call.id.clone(),
@@ -562,6 +377,9 @@ impl Harness for LiveHarness {
                                 ),
                             }));
                             messages.push(ChatMessage::tool(result.output, call.id));
+                            if worker_cancellation.load(Ordering::Relaxed) {
+                                return;
+                            }
                         }
                     }
                     Err(error) => {
@@ -602,6 +420,7 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::Done(run, elapsed, model)) => {
                 self.pending = Some((run, elapsed, Some(model)));
                 self.receiver = None;
+                self.cancellation = None;
                 self.running = false;
                 None
             }
@@ -620,6 +439,7 @@ impl Harness for LiveHarness {
                     None,
                 ));
                 self.receiver = None;
+                self.cancellation = None;
                 self.running = false;
                 None
             }
@@ -650,8 +470,12 @@ impl Harness for LiveHarness {
     }
 
     fn cancel(&mut self) {
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.store(true, Ordering::Relaxed);
+        }
         self.running = false;
         self.receiver = None;
+        self.pending = None;
     }
 
     fn is_running(&self) -> bool {

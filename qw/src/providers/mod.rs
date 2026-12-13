@@ -2,7 +2,7 @@
 
 mod opencode_go;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -227,6 +227,21 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestOptions<'a> {
+    pub system_prompt: Option<&'a str>,
+    pub thinking_level: &'a str,
+}
+
+impl<'a> RequestOptions<'a> {
+    pub const fn new(system_prompt: Option<&'a str>, thinking_level: &'a str) -> Self {
+        Self {
+            system_prompt,
+            thinking_level,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     Text(String),
@@ -295,15 +310,27 @@ pub fn complete(
     tools: &[ToolSpec],
     system_prompt: Option<&str>,
 ) -> Result<Completion> {
-    let (api, response) = prepare_request(
+    complete_with_options(
         data_dir,
         model,
         session_id,
         messages,
         tools,
-        system_prompt,
-        false,
-    )?;
+        RequestOptions::new(system_prompt, &model.default_thinking_level),
+    )
+}
+
+/// Send one non-streaming chat request with an explicit thinking level.
+pub fn complete_with_options(
+    data_dir: &Path,
+    model: &ModelChoice,
+    session_id: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    options: RequestOptions<'_>,
+) -> Result<Completion> {
+    let (api, response) =
+        prepare_request(data_dir, model, session_id, messages, tools, options, false)?;
     let text = response
         .into_string()
         .context("failed to read provider response")?;
@@ -334,7 +361,7 @@ fn prepare_request(
     session_id: &str,
     messages: &[ChatMessage],
     tools: &[ToolSpec],
-    system_prompt: Option<&str>,
+    options: RequestOptions<'_>,
     stream: bool,
 ) -> Result<(String, ureq::Response)> {
     let provider =
@@ -347,7 +374,14 @@ fn prepare_request(
         base_url.trim_end_matches('/'),
         api_suffix(api, &model.id)
     );
-    let mut body = request_body(api, model, messages, tools, system_prompt)?;
+    let mut body = request_body(
+        api,
+        model,
+        messages,
+        tools,
+        options.system_prompt,
+        options.thinking_level,
+    )?;
     if stream && api == "chat-completions" {
         body["stream"] = serde_json::json!(true);
         body["stream_options"] = serde_json::json!({ "include_usage": true });
@@ -376,11 +410,33 @@ pub fn complete_streaming(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
     system_prompt: Option<&str>,
+    on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    complete_streaming_with_options(
+        data_dir,
+        model,
+        session_id,
+        messages,
+        tools,
+        RequestOptions::new(system_prompt, &model.default_thinking_level),
+        on_event,
+    )
+}
+
+/// Stream a chat completion with an explicit thinking level.
+pub fn complete_streaming_with_options(
+    data_dir: &Path,
+    model: &ModelChoice,
+    session_id: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    options: RequestOptions<'_>,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let (api, _) = select_api(model)?;
     if api != "chat-completions" && api != "messages" {
-        let completion = complete(data_dir, model, session_id, messages, tools, system_prompt)?;
+        let completion =
+            complete_with_options(data_dir, model, session_id, messages, tools, options)?;
         if !completion.thinking.is_empty() {
             on_event(StreamEvent::Thinking(completion.thinking.clone()));
         }
@@ -389,15 +445,8 @@ pub fn complete_streaming(
         }
         return Ok(completion);
     }
-    let (_api, response) = prepare_request(
-        data_dir,
-        model,
-        session_id,
-        messages,
-        tools,
-        system_prompt,
-        true,
-    )?;
+    let (_api, response) =
+        prepare_request(data_dir, model, session_id, messages, tools, options, true)?;
     if api == "messages" {
         return stream_messages(response.into_reader(), on_event);
     }
@@ -472,6 +521,10 @@ pub fn complete_streaming(
         if !text.is_empty() {
             on_event(StreamEvent::Text(text.clone()));
         }
+        anyhow::ensure!(
+            !text.trim().is_empty() || !tool_calls.is_empty(),
+            "provider returned an empty response"
+        );
         return Ok(Completion {
             text,
             thinking,
@@ -540,6 +593,7 @@ fn request_body(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
     system_prompt: Option<&str>,
+    thinking_level: &str,
 ) -> Result<serde_json::Value> {
     let max_tokens = model.max_tokens.unwrap_or(8192).min(32_768);
     let mut body = match api {
@@ -583,10 +637,8 @@ fn request_body(
         }
         "generate-content" => {
             let mut body = serde_json::json!({
-                "contents": messages.iter().filter(|message| message.role != "tool").map(|message| serde_json::json!({
-                    "role": if message.role == "assistant" { "model" } else { "user" },
-                    "parts": [{ "text": message.content }],
-                })).collect::<Vec<_>>(),
+                "contents": generate_content_messages_json(messages),
+                "generationConfig": { "maxOutputTokens": max_tokens },
             });
             if let Some(system) = system_prompt {
                 body["systemInstruction"] = serde_json::json!({ "parts": [{ "text": system }] });
@@ -595,6 +647,26 @@ fn request_body(
         }
         _ => anyhow::bail!("unsupported provider API family {api}"),
     };
+    let thinking_enabled = !thinking_level.is_empty() && thinking_level != "off";
+    match api {
+        "chat-completions" if thinking_enabled => {
+            body["reasoning_effort"] = serde_json::json!(thinking_level);
+        }
+        "responses" if !thinking_level.is_empty() => {
+            body["reasoning"] = serde_json::json!({
+                "effort": if thinking_level == "off" { "none" } else { thinking_level },
+            });
+        }
+        "messages" if thinking_enabled => {
+            body["output_config"] = serde_json::json!({ "effort": thinking_level });
+        }
+        "generate-content" if thinking_enabled => {
+            body["generationConfig"]["thinkingConfig"] = serde_json::json!({
+                "thinkingLevel": thinking_level.to_uppercase(),
+            });
+        }
+        _ => {}
+    }
     if !tools.is_empty() {
         let value = match api {
             "messages" => serde_json::json!(
@@ -643,6 +715,64 @@ fn request_body(
         body["tools"] = value;
     }
     Ok(body)
+}
+
+fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    let mut output = Vec::new();
+    let mut tool_names = BTreeMap::<String, VecDeque<String>>::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == "tool" {
+            let mut parts = Vec::new();
+            while index < messages.len() && messages[index].role == "tool" {
+                let message = &messages[index];
+                let id = message.tool_call_id.as_deref().unwrap_or_default();
+                let name = tool_names
+                    .get_mut(id)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| id.to_owned());
+                let mut function_response = serde_json::json!({
+                    "name": name,
+                    "response": { "output": message.content },
+                });
+                if !id.is_empty() {
+                    function_response["id"] = serde_json::json!(id);
+                }
+                parts.push(serde_json::json!({ "functionResponse": function_response }));
+                index += 1;
+            }
+            output.push(serde_json::json!({ "role": "user", "parts": parts }));
+            continue;
+        }
+
+        let mut parts = Vec::new();
+        if !message.content.is_empty() || message.tool_calls.is_empty() {
+            parts.push(serde_json::json!({ "text": message.content }));
+        }
+        for call in &message.tool_calls {
+            tool_names
+                .entry(call.id.clone())
+                .or_default()
+                .push_back(call.name.clone());
+            let arguments: serde_json::Value =
+                serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
+            let mut function_call = serde_json::json!({
+                "name": call.name,
+                "args": arguments,
+            });
+            if !call.id.is_empty() {
+                function_call["id"] = serde_json::json!(call.id);
+            }
+            parts.push(serde_json::json!({ "functionCall": function_call }));
+        }
+        output.push(serde_json::json!({
+            "role": if message.role == "assistant" { "model" } else { "user" },
+            "parts": parts,
+        }));
+        index += 1;
+    }
+    output
 }
 
 fn messages_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
@@ -996,6 +1126,28 @@ fn parse_tool_calls(api: &str, value: &serde_json::Value) -> Vec<ToolCall> {
                     .collect()
             })
             .unwrap_or_default(),
+        "generate-content" => value["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|part| part["functionCall"].is_object())
+                    .map(|part| {
+                        let call = &part["functionCall"];
+                        let arguments = &call["args"];
+                        ToolCall {
+                            id: call["id"].as_str().unwrap_or_default().to_owned(),
+                            name: call["name"].as_str().unwrap_or_default().to_owned(),
+                            arguments: if arguments.is_null() {
+                                "{}".to_owned()
+                            } else {
+                                arguments.to_string()
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -1059,10 +1211,6 @@ fn parse_response_value(api: &str, value: &serde_json::Value) -> Result<String> 
             .unwrap_or_default(),
         _ => String::new(),
     };
-    anyhow::ensure!(
-        !text.trim().is_empty(),
-        "provider returned an empty response"
-    );
     Ok(text)
 }
 
@@ -1266,6 +1414,24 @@ mod tests {
         }
     }
 
+    fn test_model(api: &str) -> ModelChoice {
+        ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000),
+            max_tokens: Some(1_000),
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: BTreeMap::from([(api.into(), "https://example.test/v1".into())]),
+        }
+    }
+
     #[test]
     fn parses_provider_response_shapes() {
         assert_eq!(
@@ -1331,21 +1497,7 @@ mod tests {
             description: "run",
             parameters: serde_json::json!({"type": "object"}),
         }];
-        let model = ModelChoice {
-            provider: "opencode-go".into(),
-            provider_name: "OpenCode Go".into(),
-            id: "test".into(),
-            name: "Test".into(),
-            context_window: Some(1_000),
-            max_tokens: Some(1_000),
-            input_cost: 0.0,
-            output_cost: 0.0,
-            cache_read_cost: 0.0,
-            cache_write_cost: 0.0,
-            thinking_levels: Vec::new(),
-            default_thinking_level: String::new(),
-            apis: BTreeMap::from([("chat-completions".into(), "https://example.test/v1".into())]),
-        };
+        let model = test_model("chat-completions");
         let body = request_body(
             "chat-completions",
             &model,
@@ -1359,11 +1511,176 @@ mod tests {
             )],
             &tools,
             Some("system prompt"),
+            "off",
         )
         .unwrap();
         assert_eq!(body["tools"][0]["function"]["name"], "bash");
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn tool_only_nonstream_response_is_not_rejected_before_tool_parsing() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_response_value("chat-completions", &value).unwrap(),
+            ""
+        );
+        assert_eq!(parse_tool_calls("chat-completions", &value).len(), 1);
+    }
+
+    #[test]
+    fn gemini_tool_calls_round_trip_through_request_serialization() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_1","name":"bash","args":{"command":"ls"}}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_response_value("generate-content", &value).unwrap(),
+            ""
+        );
+        let calls = parse_tool_calls("generate-content", &value);
+        assert_eq!(
+            calls,
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: "{\"command\":\"ls\"}".into(),
+            }]
+        );
+
+        let model = test_model("generate-content");
+        let tools = vec![ToolSpec {
+            name: "bash",
+            description: "run",
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let body = request_body(
+            "generate-content",
+            &model,
+            &[
+                ChatMessage::user("list files"),
+                ChatMessage::assistant_tools("", calls),
+                ChatMessage::tool("file.txt", "call_1"),
+            ],
+            &tools,
+            None,
+            "off",
+        )
+        .unwrap();
+
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "list files");
+        assert_eq!(body["contents"][1]["role"], "model");
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "bash"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["args"]["command"],
+            "ls"
+        );
+        assert_eq!(body["contents"][2]["role"], "user");
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "bash"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"]["output"],
+            "file.txt"
+        );
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "bash");
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 1_000);
+    }
+
+    #[test]
+    fn gemini_tool_results_recover_names_for_calls_without_ids() {
+        let model = test_model("generate-content");
+        let body = request_body(
+            "generate-content",
+            &model,
+            &[
+                ChatMessage::assistant_tools(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: String::new(),
+                            name: "bash".into(),
+                            arguments: "{}".into(),
+                        },
+                        ToolCall {
+                            id: String::new(),
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                ),
+                ChatMessage::tool("first", ""),
+                ChatMessage::tool("second", ""),
+            ],
+            &[],
+            None,
+            "off",
+        )
+        .unwrap();
+
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionResponse"]["name"],
+            "bash"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][1]["functionResponse"]["name"],
+            "read"
+        );
+    }
+
+    #[test]
+    fn request_bodies_include_the_selected_reasoning_level() {
+        for (api, level) in [
+            ("chat-completions", "high"),
+            ("responses", "high"),
+            ("messages", "high"),
+            ("generate-content", "high"),
+        ] {
+            let model = test_model(api);
+            let body = request_body(api, &model, &[], &[], None, level).unwrap();
+            match api {
+                "chat-completions" => assert_eq!(body["reasoning_effort"], "high"),
+                "responses" => assert_eq!(body["reasoning"]["effort"], "high"),
+                "messages" => assert_eq!(body["output_config"]["effort"], "high"),
+                "generate-content" => {
+                    assert_eq!(
+                        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                        "HIGH"
+                    );
+                    assert_eq!(body["generationConfig"]["maxOutputTokens"], 1_000);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        for api in [
+            "chat-completions",
+            "responses",
+            "messages",
+            "generate-content",
+        ] {
+            let model = test_model(api);
+            let body = request_body(api, &model, &[], &[], None, "off").unwrap();
+            match api {
+                "chat-completions" => assert!(body.get("reasoning_effort").is_none()),
+                "responses" => assert_eq!(body["reasoning"]["effort"], "none"),
+                "messages" => assert!(body.get("output_config").is_none()),
+                "generate-content" => {
+                    assert!(body["generationConfig"].get("thinkingConfig").is_none());
+                    assert_eq!(body["generationConfig"]["maxOutputTokens"], 1_000);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

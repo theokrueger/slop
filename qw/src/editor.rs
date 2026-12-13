@@ -160,10 +160,10 @@ impl Editor {
             return;
         }
 
-        let column = self.text[start..self.cursor].graphemes(true).count();
+        let column = self.text[start..self.cursor].width();
         let previous_end = start - 1;
         let previous_start = self.line_start(previous_end);
-        self.cursor = byte_at_column(
+        self.cursor = byte_at_display_column(
             &self.text[previous_start..previous_end],
             previous_start,
             column,
@@ -172,7 +172,7 @@ impl Editor {
 
     pub fn move_down(&mut self) {
         let start = self.line_start(self.cursor);
-        let column = self.text[start..self.cursor].graphemes(true).count();
+        let column = self.text[start..self.cursor].width();
         let Some(next_line_offset) = self.text[start..].find('\n') else {
             self.cursor = self.text.len();
             return;
@@ -182,11 +182,13 @@ impl Editor {
         let next_end = self.text[next_start..]
             .find('\n')
             .map_or(self.text.len(), |offset| next_start + offset);
-        self.cursor = byte_at_column(&self.text[next_start..next_end], next_start, column);
+        self.cursor = byte_at_display_column(&self.text[next_start..next_end], next_start, column);
     }
 
     /// Wrap at display-cell boundaries. A two-cell character never straddles
-    /// rows, and the returned cursor is measured in terminal cells.
+    /// rows, and the returned cursor is measured in terminal cells. A grapheme
+    /// wider than `width` stays intact on its own overfull row so that wrapping
+    /// never splits a grapheme or loses synchronization with the source text.
     pub fn wrapped(&self, width: usize) -> WrappedText {
         let width = width.max(1);
         let mut lines = vec![String::new()];
@@ -309,10 +311,18 @@ impl Editor {
     }
 }
 
-fn byte_at_column(line: &str, line_start: usize, column: usize) -> usize {
-    line.grapheme_indices(true)
-        .nth(column)
-        .map_or(line_start + line.len(), |(index, _)| line_start + index)
+fn byte_at_display_column(line: &str, line_start: usize, column: usize) -> usize {
+    let mut current_column = 0;
+    for (index, grapheme) in line.grapheme_indices(true) {
+        let width = grapheme.width();
+        // A cursor cannot occupy the middle of a wide grapheme, so snap to
+        // its leading edge when the requested display column falls inside it.
+        if column < current_column + width {
+            return line_start + index;
+        }
+        current_column += width;
+    }
+    line_start + line.len()
 }
 
 #[cfg(test)]
@@ -349,6 +359,17 @@ mod tests {
         let wrapped = editor("a界b", 1).wrapped(3);
         assert_eq!(wrapped.lines, ["a界", "b"]);
         assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (0, 1));
+    }
+
+    #[test]
+    fn overwide_graphemes_stay_intact_on_an_overfull_row() {
+        let wrapped = editor("a界b", 4).wrapped(1);
+        assert_eq!(wrapped.lines, ["a", "界", "b"]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (2, 0));
+
+        let wrapped = editor("界", 3).wrapped(1);
+        assert_eq!(wrapped.lines, ["界", ""]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (1, 0));
     }
 
     #[test]
@@ -433,6 +454,21 @@ mod tests {
         assert_eq!(input.cursor, 11);
         input.move_down();
         assert_eq!(input.cursor, 16);
+    }
+
+    #[test]
+    fn vertical_navigation_uses_display_cells_and_snaps_inside_wide_graphemes() {
+        let mut input = editor("界x\nab", 3);
+        input.move_down();
+        assert_eq!(input.cursor, 7);
+        input.move_up();
+        assert_eq!(input.cursor, 3);
+
+        let mut input = editor("界\nx", 5);
+        input.move_up();
+        assert_eq!(input.cursor, 0);
+        input.move_down();
+        assert_eq!(input.cursor, 4);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # qw
 
-A Ratatui-based terminal interface for a coding harness. The model, tools,
-token accounting, and responses are currently stubs; the UI is interactive.
+A Ratatui-based terminal coding agent with streaming model responses, tool
+execution, branching JSONL sessions, and persistent usage accounting.
 
 ```sh
 cargo run
@@ -9,28 +9,29 @@ cargo run
 
 ## Commands
 
-Start a prompt with `/` to show filtered slash commands. Use Up/Down to select and
-Enter to run. `/help` renders the keybindings as a Markdown table. `/tree` opens a
-full-screen query tree with arrow navigation, Enter to jump, and Escape to close.
-`/models` opens the model picker using the cached provider catalogs. Enter
-selects a model for the session; Ctrl+S saves it as the default. `/providers`
-opens the provider manager: Up/Down select, Enter logs in with an API key, `l`
-logs out, and `r` refreshes the model/endpoint catalog. Logged-in providers sort
-to the top. `/resume` opens the session picker (`Tab` switches between the
-current folder and all projects; `a` shows/hides archived sessions, `e`
-renames, and `d` archives a live session or permanently deletes an archived
-one; Enter restores an archive before resuming it), `/new` starts a fresh session, and `/name <name>` names the current
-session. `/tree` shows the full session tree: Up/Down move, Space folds or
-unfolds a branch, and Enter navigates the leaf there. Navigating to a user
-message moves to its parent and puts the text back in the editor. `/clear`
-resets the leaf so the next prompt becomes a new root in the same session.
-`/branch` and `/fork` choose an earlier prompt; branch continues in the same
-file and fork creates a new one. `/compact` summarizes older context
-into a structured checkpoint; compaction also runs automatically when the
-context approaches the model window. `/clone` copies the current session,
-`/export` writes a Markdown transcript under the qw data directory, and
-`/share` copies that transcript to the clipboard. Left/Right still move through the prompt while the
-command menu is open, and the prompt cursor stays visible.
+Start a prompt with `/` to show filtered slash commands. Use Up/Down to select
+and Enter to run. `/help` renders the keybindings as a Markdown table. `/tree`
+opens the full session tree: Up/Down move, Space folds a branch, and Enter
+navigates there. Selecting a user message moves to its parent and puts the text
+back in the editor.
+
+`/models` opens the cached model picker. Enter selects a model for the session;
+Ctrl+S saves it as the default. `/providers` manages provider credentials and
+catalogs: Up/Down select, Enter logs in with an API key, `l` logs out, and `r`
+refreshes models and endpoints. Logged-in providers sort first.
+
+`/resume` opens the session picker. Tab switches between the current folder and
+all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
+session or permanently deletes an archived one. Enter restores an archive before
+resuming it. `/new` starts a fresh session, and `/name <name>` names the current
+one. `/clear` resets the leaf so the next prompt becomes a new root in the same
+session. `/branch` continues from an earlier prompt in the same file; `/fork`
+copies that point into a new file. `/clone` copies the current session.
+`/compact` summarizes older context into a checkpoint and also runs automatically
+near the model's context limit. `/export` writes a Markdown transcript under the
+qw data directory; `/share` copies it to the clipboard. Left/Right still move
+through the prompt while a command menu is open, and the prompt cursor remains
+visible.
 
 Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
 project files and directories with `fd` (falling back to a directory walk),
@@ -38,7 +39,7 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
 ## Keys
 
-- **Enter**: submit the prompt (and append a dummy response)
+- **Enter**: submit the prompt to the selected model
 - **Shift+Enter**: insert a newline
 - **Ctrl+G**: edit the prompt in the configured external editor
 - **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
@@ -70,12 +71,13 @@ plain Enter.
 ## Model requests
 
 Submitting a prompt sends the current user/assistant history to the selected
-model through its cached OpenCode Go endpoint. Thinking levels come from the cached model metadata
+model through its cached OpenCode Go endpoint. Thinking levels come from cached
+model metadata
 (`capabilities.reasoning.effort`) and fall back to `off/low/medium/high` when a
 provider does not advertise them. When a model is selected, the current level is
 coerced to the model's default or nearest available level. The client chooses
-the model's Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, or Gemini
-GenerateContent family, adds the provider's session header, and inserts the
+the model's Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, or
+Gemini GenerateContent family, adds the provider's session header, and inserts the
 assistant text into the chat and session history. Provider usage updates the
 TPS display (output tokens / request time), context used, and session cost
 using the cached base per-million-token rates. Chat Completions and Anthropic
@@ -102,8 +104,8 @@ qw loads a system prompt from the first available location:
 An optional `APPEND_SYSTEM.md` from the same search order is appended inside an
 `<addendum>` section. If no system prompt exists, a small built-in qw prompt is
 used. The assembled prompt also includes the current working directory and
-model; tool schemas are sent separately with each request. The qw repository now
-contains the copied `SYSTEM.md` and `APPEND_SYSTEM.md` from pi.
+model; tool schemas are sent separately with each request. This repository
+includes example `SYSTEM.md` and `APPEND_SYSTEM.md` files.
 
 ## Tools
 
@@ -114,8 +116,10 @@ at the last 2000 lines or 50KB; when truncated, the full output is saved under
 `~/.local/share/qw/tool-output/`. Tool calls are committed to the chat
 immediately after each command finishes, with their elapsed timer, before the
 model's next response. Bash entries render as `$ <command>` and use the error
-background when the command exits nonzero; the loop runs up to 20 rounds. Tools expose `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
-`PI_REASONING_LEVEL` to the command.
+background when the command exits nonzero; the loop runs up to 20 rounds. Tools
+expose `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
+`PI_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
+group as well as detaching the provider run.
 
 ## Sessions
 
@@ -125,13 +129,15 @@ the first user or assistant message is appended, matching pi's behavior. Entries
 carry ids and parent ids, so the history is branch-ready; qw currently follows
 the newest leaf. Removing a session from the picker moves it to
 `~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file;
-originals are never deleted by archiving. Archive filenames encode created and
-modified timestamps, session id, message count, and a display slug, so the
-resume screen can list metadata without decompressing. Explicit permanent
+the original is removed only after the compressed archive is safely written.
+Archive filenames encode created and modified timestamps, session id, message
+count, and a display slug. The resume screen reads the archived header when
+available so project paths containing hyphens remain intact. Explicit permanent
 deletion of an archived session is available from the picker. Entering an
-archived session restores it to the live directory and resumes it. Messages, model changes, thinking-level changes,
-and session names are restored on resume. Branch points reuse the stored tree, so branching
-and forking never rewrite earlier entries.
+archived session restores it to the live directory and resumes it. Messages,
+model changes, thinking levels, and session names are restored on resume. Branch
+points reuse the stored tree, so branching and forking never rewrite earlier
+entries.
 
 Startup flags:
 
@@ -217,8 +223,8 @@ The default theme and syntax palette mirror the Emacs `lightblue` GUI
 theme: LightBlue background, black text, red cursor, MediumAquamarine
 selection, a PaleGoldenrod status bar whose project name is bold with a red
 Emacs-style underline, Helm-style command menu with green selection and pink
-command names, a cyan hl-line-style prompt line highlight, Blue3 keywords, Magenta4 strings, red functions,
-`#b35caf` builtins, and teal constants. Inline code,
+command names, a cyan hl-line-style prompt line highlight, Blue3 keywords,
+Magenta4 strings, red functions, `#b35caf` builtins, and teal constants. Inline code,
 headings, links, list markers, and muted text follow the same palette.
 
 Syntax colors are resolved per language. Fence labels, syntax names, and file
@@ -237,13 +243,13 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `app`: input state, keybindings, cancellation, and app actions
 - `chat`: chat event types and anchored scrolling
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
-- `harness`: replaceable `Harness` trait plus dummy and live provider implementations
+- `harness`: replaceable `Harness` trait plus dummy and live implementations
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
 - `menu`: shared slash-command and `@` file-mention completion menu
 - `providers`: provider trait, OpenCode Go implementation, auth storage, and cached endpoints
 - `session`: append-only JSONL session storage, listing, continue, and resume
 - `system_prompt`: project/global system and append prompt discovery
-- `tools`: built-in tool specifications and the pi-style bash runner
+- `tools`: built-in tool specifications and the bash runner
 - `runtime`: terminal lifecycle, event dispatch, and external-editor resume
 - `ui`: cached Ratatui rendering; stable frames use visible rows and appends are incremental
 - `config` / `theme`: validated TOML configuration and color conversion
@@ -254,12 +260,12 @@ configurable palette described above.
 
 User prompt blocks and sticky prompts use two cells of horizontal content padding.
 
-Assistant and user Markdown supports headings, emphasis, inline code, links, lists,
-blockquotes, rules, GFM tables, and fenced code with Python, Rust, Lua, SystemVerilog,
-Markdown, C/C++ Python, Rust, Lua, SystemVerilog, Markdown, C/C++,
-Bash, TOML, JSON, YAML, TypeScript, and other bundled bat grammars. Parsing uses
-`pulldown-cmark`; thinking blocks remain plain italic text. Mermaid fences render as
-terminal diagrams through Merman's full ASCII backend.
+Assistant and user Markdown supports headings, emphasis, inline code, links,
+lists, blockquotes, rules, GFM tables, and fenced code with Python, Rust, Lua,
+SystemVerilog, Markdown, C/C++, Bash, TOML, JSON, YAML, TypeScript, and other
+bundled bat grammars. Parsing uses `pulldown-cmark`; thinking blocks remain plain
+italic text. Mermaid fences render as terminal diagrams through Merman's full
+ASCII backend.
 
 Configuration resets use a same-directory temporary file and atomic rename.
 Automatic creation uses exclusive file creation so concurrent launches cannot

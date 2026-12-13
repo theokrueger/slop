@@ -1,17 +1,24 @@
 //! Built-in model tools. The first tool is a pi-style bash runner.
 
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::providers::{ToolCall, ToolSpec};
 
 const MAX_LINES: usize = 2_000;
 const MAX_BYTES: usize = 50 * 1024;
+const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
+const DEFAULT_TIMEOUT_MILLISECONDS: u64 = DEFAULT_TIMEOUT_SECONDS * 1_000;
+const MAX_TIMEOUT_MILLISECONDS: f64 = 2_147_483_647.0;
+
+static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct ToolResult {
     pub output: String,
@@ -50,8 +57,24 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
+    execute_inner(call, environment, None)
+}
+
+pub(crate) fn execute_cancellable(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: &AtomicBool,
+) -> ToolResult {
+    execute_inner(call, environment, Some(cancelled))
+}
+
+fn execute_inner(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> ToolResult {
     match call.name.as_str() {
-        "bash" => bash(call, environment),
+        "bash" => bash(call, environment, cancelled),
         other => ToolResult {
             output: format!("Unknown tool: {other}"),
             is_error: true,
@@ -59,19 +82,46 @@ pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult
     }
 }
 
-fn bash(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
-    let arguments: serde_json::Value =
-        serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+fn resolve_timeout(arguments: &serde_json::Value) -> std::result::Result<u64, &'static str> {
+    let Some(timeout) = arguments.get("timeout") else {
+        return Ok(DEFAULT_TIMEOUT_MILLISECONDS);
+    };
+    timeout
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1_000.0).min(MAX_TIMEOUT_MILLISECONDS) as u64)
+        .ok_or("expected a positive number of seconds")
+}
+
+fn bash(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> ToolResult {
+    let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return ToolResult {
+                output: format!("bash: invalid JSON arguments: {error}"),
+                is_error: true,
+            };
+        }
+    };
+    let timeout = match resolve_timeout(&arguments) {
+        Ok(timeout) => timeout,
+        Err(error) => {
+            return ToolResult {
+                output: format!("bash: invalid `timeout` argument: {error}"),
+                is_error: true,
+            };
+        }
+    };
     let Some(command) = arguments["command"].as_str() else {
         return ToolResult {
             output: "bash: missing required `command` argument".into(),
             is_error: true,
         };
     };
-    let timeout = arguments["timeout"]
-        .as_f64()
-        .filter(|seconds| *seconds > 0.0)
-        .map(|seconds| (seconds * 1000.0).min(2_147_483_647.0) as u64);
 
     let mut command_builder = Command::new("bash");
     command_builder
@@ -111,33 +161,31 @@ fn bash(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
     let stderr = child.stderr.take().map(read_stream);
     let started = Instant::now();
     let mut timed_out = false;
-    let status = if let Some(timeout) = timeout {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if started.elapsed() >= Duration::from_millis(timeout) {
-                        timed_out = true;
-                        kill_process_tree(child.id());
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => {
+    let mut was_cancelled = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    was_cancelled = true;
+                    let _ = child.kill();
                     kill_process_tree(child.id());
                     let _ = child.wait();
-                    return ToolResult {
-                        output: format!("bash: failed while waiting for command: {error}"),
-                        is_error: true,
-                    };
+                    break None;
                 }
+                if started.elapsed() >= Duration::from_millis(timeout) {
+                    timed_out = true;
+                    let _ = child.kill();
+                    kill_process_tree(child.id());
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-        }
-    } else {
-        match child.wait() {
-            Ok(status) => Some(status),
             Err(error) => {
+                let _ = child.kill();
+                kill_process_tree(child.id());
+                let _ = child.wait();
                 return ToolResult {
                     output: format!("bash: failed while waiting for command: {error}"),
                     is_error: true,
@@ -162,10 +210,13 @@ fn bash(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
     }
 
     let mut is_error = false;
-    if timed_out {
+    if was_cancelled {
+        output.push_str("\n\nCommand cancelled");
+        is_error = true;
+    } else if timed_out {
         output.push_str(&format!(
             "\n\nCommand timed out after {} seconds",
-            format_seconds(timeout.unwrap_or_default())
+            format_seconds(timeout)
         ));
         is_error = true;
     } else if let Some(status) = status {
@@ -243,14 +294,31 @@ fn save_full_output(text: &str, data_dir: &Path) -> Result<PathBuf> {
     let directory = data_dir.join("tool-output");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
-    let path = directory.join(format!(
-        "{}-bash.txt",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis())
-    ));
-    std::fs::write(&path, text)?;
-    Ok(path)
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let process_id = std::process::id();
+
+    for _ in 0..100 {
+        let unique_id = OUTPUT_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("{timestamp}-{process_id}-{unique_id}-bash.txt"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to create {}", path.display()));
+            }
+        }
+    }
+
+    bail!(
+        "failed to create a unique output file in {}",
+        directory.display()
+    )
 }
 
 fn format_seconds(milliseconds: u64) -> String {
@@ -265,6 +333,26 @@ fn format_seconds(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_bash(directory: &Path, arguments: &str) -> ToolResult {
+        let environment = ToolEnvironment {
+            cwd: directory,
+            data_dir: directory,
+            session_id: "test",
+            session_file: None,
+            provider: "opencode-go",
+            model: "test",
+            thinking_level: "off",
+        };
+        execute(
+            &ToolCall {
+                id: "call_test".into(),
+                name: "bash".into(),
+                arguments: arguments.into(),
+            },
+            &environment,
+        )
+    }
 
     #[test]
     fn bash_runs_and_captures_output() {
@@ -321,5 +409,120 @@ mod tests {
         );
         assert!(missing.is_error);
         assert!(missing.output.contains("missing required"));
+    }
+
+    #[test]
+    fn timeout_resolution_defaults_to_120_seconds_and_validates_values() {
+        assert_eq!(DEFAULT_TIMEOUT_SECONDS, 120);
+        assert_eq!(
+            resolve_timeout(&json!({})),
+            Ok(DEFAULT_TIMEOUT_MILLISECONDS)
+        );
+        assert_eq!(resolve_timeout(&json!({"timeout": 0.125})), Ok(125));
+        assert_eq!(
+            resolve_timeout(&json!({"timeout": 3_000_000})),
+            Ok(MAX_TIMEOUT_MILLISECONDS as u64)
+        );
+
+        for timeout in [json!(0), json!(-1), json!("1"), json!(null), json!([])] {
+            assert!(
+                resolve_timeout(&json!({"timeout": timeout}))
+                    .unwrap_err()
+                    .contains("positive number")
+            );
+        }
+    }
+
+    #[test]
+    fn bash_enforces_a_short_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = run_bash(
+            directory.path(),
+            r#"{"command":"sleep 5 & wait","timeout":0.1}"#,
+        );
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .output
+                .contains("Command timed out after 0.1 seconds")
+        );
+    }
+
+    #[test]
+    fn bash_can_be_cancelled() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let call = ToolCall {
+            id: "call_cancel".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5 & wait"}"#.into(),
+        };
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let thread_flag = std::sync::Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            let environment = ToolEnvironment {
+                cwd: &directory,
+                data_dir: &directory,
+                session_id: "test",
+                session_file: None,
+                provider: "opencode-go",
+                model: "test",
+                thinking_level: "off",
+            };
+            execute_cancellable(&call, &environment, &thread_flag)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        flag.store(true, Ordering::Relaxed);
+        let result = handle.join().unwrap();
+
+        assert!(result.is_error);
+        assert!(result.output.contains("Command cancelled"));
+    }
+
+    #[test]
+    fn bash_rejects_malformed_json_and_invalid_timeouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let malformed = run_bash(directory.path(), "{not valid JSON");
+        assert!(malformed.is_error);
+        assert!(malformed.output.contains("invalid JSON arguments"));
+        assert!(!malformed.output.contains("missing required"));
+
+        for timeout in [json!(0), json!(-1), json!("1"), json!(null)] {
+            let arguments = json!({
+                "command": "printf should-not-run",
+                "timeout": timeout,
+            })
+            .to_string();
+            let result = run_bash(directory.path(), &arguments);
+            assert!(result.is_error);
+            assert!(result.output.contains("invalid `timeout` argument"));
+            assert!(!result.output.contains("should-not-run"));
+        }
+    }
+
+    #[test]
+    fn truncation_preserves_full_output_in_unique_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let arguments = json!({
+            "command": r"printf 'start\n'; printf 'x%.0s' {1..60000}; printf '\nend\n'"
+        })
+        .to_string();
+        let result = run_bash(directory.path(), &arguments);
+        let expected = format!("start\n{}\nend\n", "x".repeat(60_000));
+
+        assert!(!result.is_error);
+        assert!(result.output.contains("[Showing lines"));
+        let saved_path = result
+            .output
+            .split("Full output: ")
+            .nth(1)
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(saved_path).unwrap(), expected);
+
+        let second_path = save_full_output(&expected, directory.path()).unwrap();
+        assert_ne!(Path::new(saved_path), second_path);
+        assert_eq!(std::fs::read_to_string(second_path).unwrap(), expected);
     }
 }

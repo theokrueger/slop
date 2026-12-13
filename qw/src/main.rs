@@ -14,23 +14,23 @@ use qw::theme::Theme;
 #[command(name = "qw", version, about = "A minimal terminal coding harness")]
 struct Cli {
     /// Create or reset ~/.config/qw.toml without starting the TUI
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["continue_session", "resume", "session", "session_dir", "no_session"])]
     init_config: bool,
 
     /// Continue the most recent session for the current directory
-    #[arg(short = 'c', long = "continue")]
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "session", "no_session"])]
     continue_session: bool,
 
     /// Pick a saved session to resume
-    #[arg(short = 'r', long)]
+    #[arg(short = 'r', long, conflicts_with_all = ["session", "no_session"])]
     resume: bool,
 
     /// Open a session by file path or full/partial ID
-    #[arg(long, value_name = "PATH|ID")]
+    #[arg(long, value_name = "PATH|ID", conflicts_with = "no_session")]
     session: Option<String>,
 
     /// Session storage directory
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with = "no_session")]
     session_dir: Option<PathBuf>,
 
     /// Do not save this session
@@ -119,20 +119,24 @@ mod tests {
 
     #[test]
     fn parses_session_flags() {
-        let cli = Cli::try_parse_from([
-            "qw",
-            "--continue",
-            "--resume",
-            "--session-dir",
-            "/tmp/sessions",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["qw", "--continue", "--session-dir", "/tmp/sessions"]).unwrap();
         assert!(cli.continue_session);
-        assert!(cli.resume);
         assert_eq!(cli.session_dir.as_deref(), Some(Path::new("/tmp/sessions")));
-        let cli = Cli::try_parse_from(["qw", "--no-session", "--session", "abc"]).unwrap();
+
+        let cli = Cli::try_parse_from(["qw", "--no-session"]).unwrap();
         assert!(cli.no_session);
-        assert_eq!(cli.session.as_deref(), Some("abc"));
+        for arguments in [
+            &["qw", "--continue", "--resume"][..],
+            &["qw", "--no-session", "--session", "abc"][..],
+            &["qw", "--resume", "--session", "abc"][..],
+            &["qw", "--no-session", "--session-dir", "/tmp/sessions"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments).is_err(),
+                "accepted {arguments:?}"
+            );
+        }
     }
 
     #[test]

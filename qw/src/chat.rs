@@ -17,8 +17,7 @@ impl Timing {
     }
 }
 
-/// Presentation-only chat items. The future harness can map its event stream
-/// onto these variants without changing the renderer.
+/// Presentation and persistence items shared by the harness and renderer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatItem {
     User(String),
@@ -83,16 +82,19 @@ impl ChatLog {
         self.bump();
     }
 
-    pub fn replace_last(&mut self, item: ChatItem) {
-        if let Some(last) = self.items.last_mut() {
-            *last = item;
+    pub fn replace_at(&mut self, index: usize, item: ChatItem) -> bool {
+        if let Some(existing) = self.items.get_mut(index) {
+            *existing = item;
             self.epoch = self.epoch.wrapping_add(1);
             self.bump();
+            true
+        } else {
+            false
         }
     }
 
-    pub fn pop(&mut self) -> Option<ChatItem> {
-        let item = self.items.pop();
+    pub fn remove(&mut self, index: usize) -> Option<ChatItem> {
+        let item = (index < self.items.len()).then(|| self.items.remove(index));
         if item.is_some() {
             self.epoch = self.epoch.wrapping_add(1);
             self.bump();

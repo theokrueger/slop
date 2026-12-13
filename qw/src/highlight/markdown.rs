@@ -27,6 +27,7 @@ struct Renderer<'a> {
     list_stack: Vec<Option<u64>>,
     quote_depth: usize,
     code: Option<(String, String)>,
+    code_fenced: bool,
     table: Option<Table>,
 }
 
@@ -44,6 +45,7 @@ impl<'a> Renderer<'a> {
             list_stack: Vec::new(),
             quote_depth: 0,
             code: None,
+            code_fenced: false,
             table: None,
         }
     }
@@ -87,7 +89,13 @@ impl<'a> Renderer<'a> {
 
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
-            Tag::Paragraph => self.finish_line(),
+            Tag::Paragraph => {
+                if self.list_stack.is_empty() {
+                    self.blank();
+                } else {
+                    self.finish_line();
+                }
+            }
             Tag::Table(alignments) => {
                 self.finish_line();
                 self.table = Some(Table::new(alignments));
@@ -126,15 +134,18 @@ impl<'a> Renderer<'a> {
             }
             Tag::CodeBlock(kind) => {
                 self.finish_line();
-                let language = match kind {
-                    CodeBlockKind::Fenced(language) => language.to_string(),
-                    CodeBlockKind::Indented => String::new(),
+                let (language, fenced) = match kind {
+                    CodeBlockKind::Fenced(language) => (language.to_string(), true),
+                    CodeBlockKind::Indented => (String::new(), false),
                 };
                 self.code = Some((language, String::new()));
-                self.output.push(Line::from(Span::styled(
-                    format!("```{}", self.code.as_ref().unwrap().0),
-                    Style::default().fg(self.theme.fg_light),
-                )));
+                self.code_fenced = fenced;
+                if fenced {
+                    self.output.push(Line::from(Span::styled(
+                        format!("```{}", self.code.as_ref().unwrap().0),
+                        Style::default().fg(self.theme.fg_light),
+                    )));
+                }
             }
             Tag::List(start) => {
                 self.finish_line();
@@ -267,7 +278,7 @@ impl<'a> Renderer<'a> {
             spans.push(Span::styled(prefix, self.prefix_style));
         }
         spans.append(&mut self.spans);
-        if !spans.is_empty() {
+        if spans.iter().any(|span| !span.content.trim().is_empty()) {
             self.output.push(Line::from(spans));
         }
         self.prefix = std::mem::take(&mut self.continuation_prefix);
@@ -275,11 +286,11 @@ impl<'a> Renderer<'a> {
 
     fn blank(&mut self) {
         self.finish_line();
-        if self
-            .output
-            .last()
-            .is_some_and(|line| !line.spans.is_empty())
-        {
+        if self.output.last().is_some_and(|line| {
+            line.spans
+                .iter()
+                .any(|span| !span.content.trim().is_empty())
+        }) {
             self.output.push(Line::default());
         }
     }
@@ -303,10 +314,13 @@ impl<'a> Renderer<'a> {
             self.output
                 .extend(super::highlight_code(&language, &body, self.theme));
         }
-        self.output.push(Line::from(Span::styled(
-            "```",
-            Style::default().fg(self.theme.fg_light),
-        )));
+        if self.code_fenced {
+            self.output.push(Line::from(Span::styled(
+                "```",
+                Style::default().fg(self.theme.fg_light),
+            )));
+        }
+        self.code_fenced = false;
         self.blank();
     }
 
@@ -385,6 +399,35 @@ mod tests {
             span.content == "quote" && span.style.add_modifier.contains(Modifier::ITALIC)
         }));
         assert!(lines.iter().any(|line| text(line).contains("-----")));
+    }
+
+    #[test]
+    fn consecutive_paragraphs_have_one_blank_line_between_them() {
+        let (_, lines) = render("first paragraph\n\nsecond paragraph");
+        let rendered = lines.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(rendered, ["first paragraph", "", "second paragraph"]);
+    }
+
+    #[test]
+    fn tight_lists_do_not_gain_blank_lines_between_items() {
+        let (_, lines) = render(
+            "- one
+- two
+- three",
+        );
+        let rendered = lines.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(rendered, ["- one", "- two", "- three", ""]);
+    }
+
+    #[test]
+    fn indented_code_does_not_gain_fences() {
+        let (_, lines) = render("    let answer = 42;\n    assert!(answer);");
+        let rendered = lines.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(rendered, ["let answer = 42;", "assert!(answer);", ""]);
+
+        let (_, fenced) = render("```\nplain text\n```");
+        let rendered = fenced.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(rendered, ["```", "plain text", "```", ""]);
     }
 
     #[test]

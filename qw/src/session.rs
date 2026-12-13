@@ -6,7 +6,7 @@
 //! qw without chatting leaves no empty session behind.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -290,20 +290,44 @@ impl SessionManager {
         let path = path.to_owned();
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read session {}", path.display()))?;
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-        let header_line = lines.next().context("session file is empty")?;
-        let header: SessionHeader = serde_json::from_str(header_line)
-            .with_context(|| format!("invalid session header in {}", path.display()))?;
+        let mut lines = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty());
+        let (header_index, header_line) = lines.next().context("session file is empty")?;
+        let header_line_number = header_index + 1;
+        let header: SessionHeader = serde_json::from_str(header_line).with_context(|| {
+            format!(
+                "invalid session header in {} at line {header_line_number}",
+                path.display()
+            )
+        })?;
         anyhow::ensure!(
             header.kind == "session" && !header.id.is_empty(),
             "not a qw session: {}",
             path.display()
         );
+        anyhow::ensure!(
+            header.version == CURRENT_SESSION_VERSION,
+            "unsupported session version {} in {} (supported version: {CURRENT_SESSION_VERSION})",
+            header.version,
+            path.display()
+        );
         let mut entries = Vec::new();
-        for line in lines {
-            if let Ok(entry) = serde_json::from_str::<SessionEntry>(line) {
-                entries.push(entry);
-            }
+        for (index, line) in lines {
+            let line_number = index + 1;
+            let entry: SessionEntry = serde_json::from_str(line).with_context(|| {
+                format!(
+                    "invalid session entry in {} at line {line_number}",
+                    path.display()
+                )
+            })?;
+            anyhow::ensure!(
+                !entry.id.is_empty() && !entry.kind.is_empty(),
+                "invalid session entry in {} at line {line_number}: id and kind must be nonempty",
+                path.display()
+            );
+            entries.push(entry);
         }
         let cwd = if header.cwd.is_empty() {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
@@ -961,7 +985,7 @@ pub fn default_session_dir(cwd: &Path) -> PathBuf {
 }
 
 /// Move a session into the compressed archive instead of deleting it. The
-/// filename carries enough metadata to list archives without decompressing.
+/// filename carries fallback metadata for archives whose header cannot be read.
 pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
     let directory = data_dir
         .join("archive")
@@ -1041,7 +1065,8 @@ fn unique_archive_path(directory: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// List compressed archives without decompressing their contents.
+/// List compressed archives, reading only their headers for authoritative
+/// metadata and falling back to filename metadata for old or damaged archives.
 pub fn list_archived(
     cwd: &Path,
     custom_dir: Option<&Path>,
@@ -1113,17 +1138,53 @@ fn archive_info(path: &Path, cwd: &str) -> Option<SessionInfo> {
         }
         _ => return None,
     };
+    let header = read_archive_header(path);
+    let id = header
+        .as_ref()
+        .map(|header| header.id.clone())
+        .unwrap_or(id);
+    let created = header
+        .as_ref()
+        .map(|header| header.timestamp)
+        .unwrap_or(created);
+    let cwd = header
+        .as_ref()
+        .map(|header| header.cwd.as_str())
+        .filter(|header_cwd| !header_cwd.is_empty())
+        .unwrap_or(cwd);
     Some(SessionInfo {
         path: path.to_owned(),
         id,
         cwd: cwd.to_owned(),
         name: Some(label.replace('-', " ")),
         created,
+        // The header records creation time; the filename remains the only
+        // source for the last modification time without reading every entry.
         modified,
         message_count,
         first_message: label.replace('-', " "),
         archived: true,
     })
+}
+
+fn read_archive_header(path: &Path) -> Option<SessionHeader> {
+    let decoder = flate2::read::GzDecoder::new(fs::File::open(path).ok()?);
+    let mut reader = std::io::BufReader::new(decoder);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let header: SessionHeader = serde_json::from_str(&line).ok()?;
+        return (header.kind == "session"
+            && header.version == CURRENT_SESSION_VERSION
+            && !header.id.is_empty())
+        .then_some(header);
+    }
 }
 
 pub fn delete_archive(path: &Path) -> Result<()> {
@@ -1144,25 +1205,33 @@ pub fn restore_archive(
         .map(Path::to_owned)
         .unwrap_or_else(|| default_session_dir(cwd));
     fs::create_dir_all(&directory)?;
-    let target = unique_live_path(&directory, &format!("{}_{}.jsonl", info.created, info.id));
     let text = read_archive(path)?;
-    fs::write(&target, text)?;
+    let (target, mut file) =
+        create_live_file(&directory, &format!("{}_{}.jsonl", info.created, info.id))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("failed to restore session {}", target.display()))?;
     fs::remove_file(path)?;
     Ok(target)
 }
 
-fn unique_live_path(directory: &Path, name: &str) -> PathBuf {
-    let path = directory.join(name);
-    if !path.exists() {
-        return path;
-    }
-    for index in 1.. {
-        let candidate = directory.join(format!("{name}.{index}"));
-        if !candidate.exists() {
-            return candidate;
+fn create_live_file(directory: &Path, name: &str) -> Result<(PathBuf, fs::File)> {
+    for index in 0.. {
+        let filename = if index == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}.{index}")
+        };
+        let path = directory.join(filename);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to restore session {}", path.display()));
+            }
         }
     }
-    path
+    unreachable!()
 }
 
 /// Read an archived session back into memory (used by tests and recovery).
@@ -1354,6 +1423,43 @@ mod tests {
     }
 
     #[test]
+    fn open_reports_malformed_entry_path_and_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("malformed.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session","version":1,"id":"session-id","timestamp":1,"cwd":"/tmp"}"#,
+                "\n",
+                r#"{"type":"message","id":"entry-id","parentId":null,"timestamp":2}"#,
+                "\n",
+                "{not json}\n"
+            ),
+        )
+        .unwrap();
+
+        let error = SessionManager::open(&path, None).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+    }
+
+    #[test]
+    fn open_rejects_unsupported_header_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("future.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"session","version":2,"id":"session-id","timestamp":1,"cwd":"/tmp"}
+"#,
+        )
+        .unwrap();
+
+        let error = SessionManager::open(&path, None).unwrap_err().to_string();
+        assert!(error.contains("unsupported session version 2"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[test]
     fn branches_forks_clones_and_exports() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -1423,6 +1529,24 @@ mod tests {
         assert!(restored.exists());
         assert!(!archived.exists());
         assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn all_projects_archive_listing_uses_header_cwd_with_hyphens() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project-with-hyphens");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager.append_message(message("keep me")).unwrap();
+        let info = list(&cwd, Some(&sessions), false).unwrap().remove(0);
+        archive(&info, &data).unwrap();
+
+        let listed = list_archived(directory.path(), None, true, &data).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cwd, cwd.to_string_lossy());
+        assert_eq!(listed[0].id, info.id);
+        assert_eq!(listed[0].created, info.created);
     }
 
     #[test]

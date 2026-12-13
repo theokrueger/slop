@@ -12,7 +12,7 @@ use crate::commands::{self, SlashCommand};
 use crate::config::Config;
 use crate::editor::Editor;
 use crate::harness::{
-    self, DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
+    DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
 };
 use crate::menu::{Menu, MenuAction, MenuKind};
 use crate::providers::{self, ChatMessage, Completion, ModelChoice, ProviderStatus};
@@ -220,8 +220,8 @@ pub struct App {
     spinner_frame: usize,
     stream_text: String,
     stream_thinking: String,
-    streaming_active: bool,
-    thinking_streaming_active: bool,
+    stream_text_index: Option<usize>,
+    stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
     compaction: Option<Receiver<(Result<Completion, anyhow::Error>, ModelChoice)>>,
     should_quit: bool,
@@ -234,9 +234,9 @@ impl App {
 
     pub fn with_harness(directory: String, harness: Box<dyn Harness>) -> Self {
         Self {
-            chat: ChatLog::from_items(harness::dummy_conversation()),
+            chat: ChatLog::default(),
             editor: Editor::default(),
-            status: harness::dummy_status(directory),
+            status: Status::new(directory),
             show_thinking: false,
             show_tool_content: false,
             chat_scroll: ChatScroll::default(),
@@ -268,8 +268,8 @@ impl App {
             spinner_frame: 0,
             stream_text: String::new(),
             stream_thinking: String::new(),
-            streaming_active: false,
-            thinking_streaming_active: false,
+            stream_text_index: None,
+            stream_thinking_index: None,
             cache_baseline: None,
             compaction: None,
             should_quit: false,
@@ -346,12 +346,16 @@ impl App {
     fn append_stream_delta(&mut self, delta: &str) {
         self.stream_text.push_str(delta);
         let item = ChatItem::Assistant(self.stream_text.clone());
-        if self.streaming_active {
-            self.chat.replace_last(item);
+        if let Some(index) = self
+            .stream_text_index
+            .filter(|index| *index < self.chat.len())
+        {
+            self.chat.replace_at(index, item);
         } else {
+            self.stream_text_index = Some(self.chat.len());
             self.chat.push(item);
-            self.streaming_active = true;
         }
+        self.clear_selection();
         if self.chat_scroll.offset() == 0 {
             self.chat_scroll.scroll_to_bottom();
         }
@@ -359,31 +363,34 @@ impl App {
 
     fn append_stream_thinking(&mut self, delta: &str) {
         self.stream_thinking.push_str(delta);
-        if !self.streaming_active {
-            let item = ChatItem::Thinking(self.stream_thinking.clone());
-            if self.thinking_streaming_active {
-                self.chat.replace_last(item);
-            } else {
-                self.chat.push(item);
-                self.thinking_streaming_active = true;
-            }
-            if self.chat_scroll.offset() == 0 {
-                self.chat_scroll.scroll_to_bottom();
-            }
+        let item = ChatItem::Thinking(self.stream_thinking.clone());
+        if let Some(index) = self
+            .stream_thinking_index
+            .filter(|index| *index < self.chat.len())
+        {
+            self.chat.replace_at(index, item);
+        } else {
+            self.stream_thinking_index = Some(self.chat.len());
+            self.chat.push(item);
+        }
+        self.clear_selection();
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
         }
     }
 
     fn finish_streaming(&mut self) {
-        if self.streaming_active {
-            self.chat.pop();
-            self.streaming_active = false;
-        }
-        if self.thinking_streaming_active {
-            self.chat.pop();
-            self.thinking_streaming_active = false;
+        let mut previews = [
+            self.stream_text_index.take(),
+            self.stream_thinking_index.take(),
+        ];
+        previews.sort_by_key(|index| std::cmp::Reverse(*index));
+        for index in previews.into_iter().flatten() {
+            self.chat.remove(index);
         }
         self.stream_text.clear();
         self.stream_thinking.clear();
+        self.clear_selection();
     }
 
     pub fn poll_compaction(&mut self) {
@@ -471,13 +478,13 @@ impl App {
         let session_id = format!("{}-compact", self.session.id());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = providers::complete(
+            let result = providers::complete_with_options(
                 &data_dir,
                 &model,
                 &session_id,
                 &messages,
                 &[],
-                Some(COMPACTION_SYSTEM_PROMPT),
+                providers::RequestOptions::new(Some(COMPACTION_SYSTEM_PROMPT), "off"),
             );
             let _ = sender.send((result, model));
         });
@@ -556,6 +563,9 @@ impl App {
 
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
+        self.harness.cancel();
+        self.compaction = None;
+        self.finish_streaming();
         let items = session.chat_items();
         let model = session.model();
         let thinking = session.thinking_level();
@@ -563,8 +573,8 @@ impl App {
         self.session_view = None;
         self.stream_text.clear();
         self.stream_thinking.clear();
-        self.streaming_active = false;
-        self.thinking_streaming_active = false;
+        self.stream_text_index = None;
+        self.stream_thinking_index = None;
         self.chat = ChatLog::from_items(items);
         self.chat_layout = crate::ui::ChatLayout::default();
         self.chat_visible_start = 0;
@@ -642,6 +652,7 @@ impl App {
         let custom = self.session.custom_session_dir().map(Path::to_owned);
         let persist = self.session.is_persisted();
         self.install_session(SessionManager::new(&cwd, custom.as_deref(), persist));
+        self.status.context_used = 0;
         self.status.state = SessionState::New;
     }
 
@@ -674,6 +685,10 @@ impl App {
     }
 
     fn apply_metrics(&mut self, metrics: RunMetrics) {
+        if metrics.context_tokens() == 0 {
+            self.status.tokens_per_second = 0.0;
+            return;
+        }
         let seconds = metrics.elapsed.as_secs_f64();
         self.status.tokens_per_second = if seconds > 0.0 {
             metrics.output_tokens as f64 / seconds
@@ -796,7 +811,6 @@ impl App {
         };
         if let Some(context) = model.context_window {
             self.status.context_limit = context;
-            self.status.context_used = 0;
         }
         let levels = thinking_levels(&model);
         if !levels
@@ -1625,7 +1639,11 @@ impl App {
                 let cursor = start + insertion.len().saturating_sub(cursor_back);
                 self.editor.replace_before_cursor(start, &insertion);
                 self.editor.set_cursor(cursor);
-                self.close_menu();
+                self.menu = None;
+                self.menu_key = None;
+                if append_space {
+                    self.close_menu();
+                }
             }
             MenuAction::Model {
                 provider,
@@ -1804,13 +1822,23 @@ impl App {
                 self.menu_key = None;
             }
         } else {
-            self.push_chat(commands::execute(command));
+            self.push_chat(commands::help());
             self.chat_scroll.scroll_to_bottom();
         }
     }
 
     fn submit(&mut self) {
         if self.editor.text().trim().is_empty() {
+            return;
+        }
+        if self.harness.is_running() {
+            self.chat.push(ChatItem::System {
+                name: "provider".into(),
+                params: String::new(),
+                body: "Wait for the current response or press Ctrl+C to cancel it.".into(),
+                timing: Timing::new(0, 0),
+            });
+            self.chat_scroll.scroll_to_bottom();
             return;
         }
         if self.compaction.is_some() {
@@ -2828,11 +2856,11 @@ mod tests {
         assert_eq!(app.take_action(), Some(AppAction::OpenExternalEditor));
         assert_eq!(app.take_action(), None);
 
+        assert_eq!(app.status.thinking_level, "medium");
+        app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.status.thinking_level, "high");
         app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.status.thinking_level, "off");
-        app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.status.thinking_level, "low");
     }
 
     #[test]
@@ -2915,7 +2943,10 @@ mod tests {
                         timing: Timing::new(120, 120),
                     }),
                 ]),
-                done: Some(vec![ChatItem::Assistant("finished".into())]),
+                done: Some(vec![
+                    ChatItem::Thinking("planning".into()),
+                    ChatItem::Assistant("finished".into()),
+                ]),
                 running: false,
             }),
         );
@@ -2935,6 +2966,11 @@ mod tests {
             .position(|item| matches!(item, ChatItem::Assistant(text) if text == "finished"))
             .unwrap();
         assert!(tool < answer);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| { matches!(item, ChatItem::Thinking(text) if text == "planning") })
+        );
         assert!(app.session.chat_items().iter().any(|item| {
             matches!(item, ChatItem::ToolCall { name, timing, .. } if name == "bash" && timing.current == std::time::Duration::from_millis(120))
         }));
@@ -2970,6 +3006,141 @@ mod tests {
         assert_eq!(app.status.thinking_level, "off");
         app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.status.thinking_level, "high");
+    }
+
+    #[test]
+    fn active_runs_reject_a_second_submission_without_consuming_it() {
+        let mut app = App::with_harness("qw".into(), Box::<AsyncHarness>::default());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("first".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.harness.is_running());
+
+        app.handle_event(Event::Paste("second".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "second");
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::User(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn streaming_previews_do_not_overwrite_or_remove_interleaved_items() {
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.append_stream_delta("partial");
+        app.push_chat_item(ChatItem::System {
+            name: "models".into(),
+            params: String::new(),
+            body: "Default saved.".into(),
+            timing: Timing::new(0, 0),
+        });
+        app.append_stream_delta(" response");
+
+        assert!(matches!(&app.chat[1], ChatItem::System { body, .. } if body == "Default saved."));
+        assert!(matches!(&app.chat[0], ChatItem::Assistant(text) if text == "partial response"));
+        app.finish_streaming();
+        assert_eq!(app.chat.len(), 1);
+        assert!(matches!(&app.chat[0], ChatItem::System { .. }));
+    }
+
+    #[test]
+    fn installing_a_session_cancels_the_previous_run() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(AsyncHarness {
+                pending: Some(vec![ChatItem::Assistant("old response".into())]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("first".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.harness.is_running());
+
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        assert!(!app.harness.is_running());
+        app.poll_harness();
+        assert!(app.chat.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_model_preserves_saved_context_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        app_provider_catalog(directory.path(), "context-model", Some(100_000));
+
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("hello".into()))
+            .unwrap();
+        session
+            .append_model_change("opencode-go", "context-model")
+            .unwrap();
+        session
+            .append_usage(SessionUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 20,
+                cache_write_tokens: 10,
+                cost_usd: 0.01,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            })
+            .unwrap();
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(session);
+        assert_eq!(app.status.context_used, 180);
+        assert_eq!(app.status.context_limit, 100_000);
+    }
+
+    #[test]
+    fn selecting_a_directory_immediately_continues_file_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("src/nested")).unwrap();
+        std::fs::write(directory.path().join("src/nested/main.rs"), "").unwrap();
+        let mut app = App::new("qw".into());
+        app.completion_root = directory.path().to_owned();
+        app.handle_event(Event::Paste("@sr".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.editor.text(), "@src/");
+        app.sync_menu();
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.kind, MenuKind::Files);
+        assert!(menu.items.iter().any(|item| item.label == "nested/"));
+    }
+
+    fn app_provider_catalog(data_dir: &Path, id: &str, context_window: Option<u64>) {
+        providers::save_cache(
+            data_dir,
+            &providers::CachedCatalog {
+                provider: "opencode-go".into(),
+                endpoint: "https://opencode.ai/inference/go/v1/models".into(),
+                fetched_at: 1,
+                models: vec![providers::ModelEndpoint {
+                    id: id.into(),
+                    name: id.into(),
+                    apis: std::collections::BTreeMap::new(),
+                    context_window,
+                    max_tokens: None,
+                    input_cost: 0.0,
+                    output_cost: 0.0,
+                    cache_read_cost: 0.0,
+                    cache_write_cost: 0.0,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: String::new(),
+                }],
+            },
+        )
+        .unwrap();
     }
 
     #[test]

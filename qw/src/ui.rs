@@ -665,10 +665,9 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
                 target,
             );
         }
-        let counter_width = line
-            .counter
-            .as_ref()
-            .map_or(0, |counter| counter.width() as u16);
+        let counter_width = line.counter.as_ref().map_or(0, |counter| {
+            counter.width().min(target.width as usize) as u16
+        });
         let content = Rect {
             x: target.x + line.inset,
             width: target
@@ -919,7 +918,10 @@ fn extend_chat_layout(
             .fg(theme.fg)
             .bg(item.background.unwrap_or(theme.bg));
         let inset = if width > 4 { item.inset } else { 0 };
-        let counter_width = item.counter.as_ref().map_or(0, |counter| counter.width());
+        let counter_width = item
+            .counter
+            .as_ref()
+            .map_or(0, |counter| counter.width().min(width as usize));
         let content_width = width
             .saturating_sub(inset + item.right_inset + counter_width as u16)
             .max(1);
@@ -1348,6 +1350,12 @@ mod tests {
     fn status_uses_one_line_with_left_priority_and_model_on_the_right() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("slop/qw".into());
+        app.status.context_used = 54_000;
+        app.status.context_limit = 128_000;
+        app.status.tokens_per_second = 42.8;
+        app.status.cost_usd = 0.137;
+        app.status.model = "claude-sonnet-4.5".into();
+        app.status.thinking_level = "high".into();
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -1586,6 +1594,11 @@ mod tests {
     fn chat_scroll_is_clamped_to_available_content() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
+        app.set_chat(
+            (0..100)
+                .map(|line| ChatItem::Assistant(format!("line {line}")))
+                .collect(),
+        );
         app.chat_scroll.update_metrics(1_000, 6);
         app.chat_scroll.scroll_up(usize::MAX);
         let backend = TestBackend::new(40, 8);
@@ -1807,6 +1820,29 @@ mod tests {
 
         assert!(row(&terminal, 0).ends_with("0.1s/5.0s"));
         assert!(row(&terminal, 1).ends_with("1.0s/10.0s"));
+    }
+
+    #[test]
+    fn narrow_chat_clamps_counters_without_panicking() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: String::new(),
+            name: "read".into(),
+            arguments: "src/main.rs".into(),
+            result: "done".into(),
+            is_error: false,
+            timing: Timing::new(100, 100),
+        }]);
+        let backend = TestBackend::new(4, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(app.chat_layout.lines[0].height, 1);
+        assert_eq!(row(&terminal, 0).chars().count(), 4);
     }
 
     #[test]
