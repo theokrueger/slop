@@ -3,6 +3,7 @@
 pub mod app;
 pub mod chat;
 pub mod commands;
+pub mod compaction;
 pub mod config;
 pub mod editor;
 pub mod external_editor;

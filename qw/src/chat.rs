@@ -17,12 +17,137 @@ impl Timing {
     }
 }
 
+/// A reasoning block and the provider-specific replay metadata needed to send
+/// it back with later requests. `signature` is opaque to qw and mirrors pi's
+/// `thinkingSignature`; `provider`/`model` identify the model that produced it
+/// so reasoning is not replayed to a different model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thinking {
+    pub text: String,
+    pub signature: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+impl Thinking {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            signature: None,
+            provider: None,
+            model: None,
+        }
+    }
+
+    pub fn with_replay(
+        text: impl Into<String>,
+        signature: Option<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            signature,
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+        }
+    }
+
+    /// Reasoning is only replayed to the model that produced it. Entries from
+    /// older sessions have no attribution and are treated as compatible.
+    pub fn is_from(&self, provider: &str, model: &str) -> bool {
+        match (&self.provider, &self.model) {
+            (Some(entry_provider), Some(entry_model)) => {
+                entry_provider == provider && entry_model == model
+            }
+            _ => true,
+        }
+    }
+}
+
+impl Serialize for Thinking {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.signature.is_none() && self.provider.is_none() && self.model.is_none() {
+            return serializer.serialize_str(&self.text);
+        }
+        #[derive(Serialize)]
+        struct Block<'a> {
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signature: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model: &'a Option<String>,
+        }
+        Block {
+            text: &self.text,
+            signature: &self.signature,
+            provider: &self.provider,
+            model: &self.model,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl From<String> for Thinking {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<&str> for Thinking {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Thinking {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Legacy(String),
+            Block {
+                text: String,
+                #[serde(default)]
+                signature: Option<String>,
+                #[serde(default)]
+                provider: Option<String>,
+                #[serde(default)]
+                model: Option<String>,
+            },
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Legacy(text) => Self::new(text),
+            Repr::Block {
+                text,
+                signature,
+                provider,
+                model,
+            } => Self {
+                text,
+                signature,
+                provider,
+                model,
+            },
+        })
+    }
+}
+
 /// Presentation and persistence items shared by the harness and renderer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatItem {
     User(String),
     Assistant(String),
-    Thinking(String),
+    Thinking(Thinking),
     System {
         name: String,
         params: String,

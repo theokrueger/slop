@@ -122,10 +122,7 @@ impl Menu {
                 if visibility.unavailable_providers.contains(&model.provider) {
                     return false;
                 }
-                let hidden = visibility.hidden_providers.contains(&model.provider)
-                    || visibility
-                        .hidden_models
-                        .contains(&providers::model_key(&model.provider, &model.id));
+                let hidden = visibility.model_hidden(&model.provider, &model.id);
                 if !show_hidden && hidden {
                     return false;
                 }
@@ -139,11 +136,10 @@ impl Menu {
             .map(|model| {
                 let is_default = default
                     .is_some_and(|(provider, id)| provider == model.provider && id == model.id);
-                let provider_hidden = visibility.hidden_providers.contains(&model.provider);
-                let hidden = provider_hidden
-                    || visibility
-                        .hidden_models
-                        .contains(&providers::model_key(&model.provider, &model.id));
+                let key = providers::model_key(&model.provider, &model.id);
+                let provider_hidden = visibility.hidden_providers.contains(&model.provider)
+                    && !visibility.visible_models.contains(&key);
+                let hidden = visibility.model_hidden(&model.provider, &model.id);
                 let prefix = match (is_default, hidden) {
                     (true, true) => "* ! ",
                     (true, false) => "* ",
@@ -186,6 +182,11 @@ impl Menu {
 
     pub fn selected_index(&self) -> usize {
         self.selected
+    }
+
+    /// Move the selection to `index`, clamped to the last remaining item.
+    pub fn select_index(&mut self, index: usize) {
+        self.selected = index.min(self.items.len().saturating_sub(1));
     }
 
     pub fn selected_item(&self) -> Option<&MenuItem> {
@@ -735,8 +736,8 @@ mod tests {
 
     #[test]
     fn command_menu_is_used_when_no_file_context_is_active() {
-        let menu = Menu::build("/he", 3, Path::new(".")).unwrap();
+        let menu = Menu::build("/tr", 3, Path::new(".")).unwrap();
         assert_eq!(menu.kind, MenuKind::Commands);
-        assert_eq!(menu.items[0].label, "/help");
+        assert_eq!(menu.items[0].label, "/tree");
     }
 }

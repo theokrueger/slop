@@ -146,9 +146,22 @@ pub struct ModelVisibility {
     pub hidden_providers: BTreeSet<String>,
     #[serde(default)]
     pub hidden_models: BTreeSet<String>,
+    /// Individual models explicitly shown while their provider is hidden.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub visible_models: BTreeSet<String>,
     /// Providers that cannot currently authenticate, computed at runtime.
     #[serde(skip)]
     pub unavailable_providers: BTreeSet<String>,
+}
+
+impl ModelVisibility {
+    /// A model is hidden when it is individually hidden, or when its whole
+    /// provider is hidden and the model has no individual-visible override.
+    pub fn model_hidden(&self, provider: &str, id: &str) -> bool {
+        let key = model_key(provider, id);
+        !self.visible_models.contains(&key)
+            && (self.hidden_providers.contains(provider) || self.hidden_models.contains(&key))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,10 +259,7 @@ pub fn visible_models(data_dir: &Path) -> Vec<ModelChoice> {
         .into_iter()
         .filter(|model| {
             !visibility.unavailable_providers.contains(&model.provider)
-                && !visibility.hidden_providers.contains(&model.provider)
-                && !visibility
-                    .hidden_models
-                    .contains(&model_key(&model.provider, &model.id))
+                && !visibility.model_hidden(&model.provider, &model.id)
         })
         .collect()
 }
@@ -291,6 +301,11 @@ pub struct ToolSpec {
 pub struct Completion {
     pub text: String,
     pub thinking: String,
+    /// Provider-specific replay metadata for `thinking`, mirroring pi's
+    /// `thinkingSignature`. Anthropic returns an opaque signature, Chat
+    /// Completions returns the reasoning field name, Responses returns the
+    /// reasoning item JSON, and Gemini returns a thought signature.
+    pub thinking_signature: Option<String>,
     pub usage: Usage,
     pub tool_calls: Vec<ToolCall>,
 }
@@ -327,6 +342,10 @@ struct ToolCallBuilder {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Reasoning text emitted by the assistant. It is replayed to the provider
+    /// along with `thinking_signature` when the same model continues a turn.
+    pub thinking: String,
+    pub thinking_signature: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -336,6 +355,8 @@ impl ChatMessage {
         Self {
             role: "user".into(),
             content: content.into(),
+            thinking: String::new(),
+            thinking_signature: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -345,6 +366,8 @@ impl ChatMessage {
         Self {
             role: "assistant".into(),
             content: content.into(),
+            thinking: String::new(),
+            thinking_signature: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -354,7 +377,43 @@ impl ChatMessage {
         Self {
             role: "assistant".into(),
             content: content.into(),
+            thinking: String::new(),
+            thinking_signature: None,
             tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// Build an assistant message that carries tool calls and the reasoning
+    /// block emitted just before them.
+    pub fn assistant_tools_with_thinking(
+        content: impl Into<String>,
+        thinking: impl Into<String>,
+        thinking_signature: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            thinking: thinking.into(),
+            thinking_signature,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// Build an assistant message that carries a reasoning block.
+    pub fn assistant_with_thinking(
+        content: impl Into<String>,
+        thinking: impl Into<String>,
+        thinking_signature: Option<String>,
+    ) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            thinking: thinking.into(),
+            thinking_signature,
+            tool_calls: Vec::new(),
             tool_call_id: None,
         }
     }
@@ -363,6 +422,8 @@ impl ChatMessage {
         Self {
             role: "tool".into(),
             content: content.into(),
+            thinking: String::new(),
+            thinking_signature: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -406,6 +467,7 @@ pub fn complete_with_options(
         serde_json::from_str(&text).context("provider returned invalid JSON")?;
     let mut text = parse_response_value(&api, &value)?;
     let thinking = parse_thinking(&api, &value);
+    let thinking_signature = parse_thinking_signature(&api, &value, &thinking);
     let tool_calls = parse_tool_calls(&api, &value);
     if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
         text = thinking.clone();
@@ -418,6 +480,7 @@ pub fn complete_with_options(
     Ok(Completion {
         text,
         thinking,
+        thinking_signature,
         usage,
         tool_calls,
     })
@@ -455,6 +518,9 @@ fn prepare_request(
         body["stream_options"] = serde_json::json!({ "include_usage": true });
     } else if stream && matches!(api, "messages" | "responses") {
         body["stream"] = serde_json::json!(true);
+    }
+    if api == "responses" && !model.thinking_levels.is_empty() {
+        body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
     }
     if model.provider == "openai-plan" && api == "responses" {
         body["store"] = serde_json::json!(false);
@@ -523,6 +589,8 @@ pub fn complete_streaming_with_options(
     let mut saw_data = false;
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut thinking_signature = None;
+    let mut reasoning_details = Vec::new();
     let mut tools = Vec::<ToolCallBuilder>::new();
     let mut usage = Usage::default();
     loop {
@@ -555,12 +623,35 @@ pub fn complete_streaming_with_options(
             on_event(StreamEvent::Text(piece));
         }
         let mut reasoning = extract_text(&delta["reasoning_content"]);
+        let mut field = "reasoning_content";
         if reasoning.is_empty() {
             reasoning = extract_text(&delta["reasoning"]);
+            field = "reasoning";
+        }
+        if reasoning.is_empty() {
+            reasoning = extract_text(&delta["reasoning_text"]);
+            field = "reasoning_text";
         }
         if !reasoning.is_empty() {
+            thinking_signature.get_or_insert_with(|| field.to_owned());
             thinking.push_str(&reasoning);
             on_event(StreamEvent::Thinking(reasoning));
+        }
+        if let Some(details) = delta["reasoning_details"].as_array() {
+            let use_detail_text = thinking.is_empty();
+            for detail in details {
+                if use_detail_text && let Some(piece) = reasoning_detail_text(detail) {
+                    thinking.push_str(piece);
+                    on_event(StreamEvent::Thinking(piece.to_owned()));
+                }
+                append_reasoning_detail(&mut reasoning_details, detail);
+            }
+            if !reasoning_details.is_empty() {
+                thinking_signature = Some(
+                    serde_json::to_string(&reasoning_details)
+                        .unwrap_or_else(|_| "reasoning_details".into()),
+                );
+            }
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (position, call) in calls.iter().enumerate() {
@@ -584,6 +675,7 @@ pub fn complete_streaming_with_options(
     if !saw_data && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
         let mut text = parse_response_value("chat-completions", &value)?;
         let thinking = parse_thinking("chat-completions", &value);
+        let thinking_signature = parse_thinking_signature("chat-completions", &value, &thinking);
         let tool_calls = parse_tool_calls("chat-completions", &value);
         if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
             text = thinking.clone();
@@ -598,6 +690,7 @@ pub fn complete_streaming_with_options(
         return Ok(Completion {
             text,
             thinking,
+            thinking_signature,
             usage: parse_usage("chat-completions", &value),
             tool_calls,
         });
@@ -625,6 +718,7 @@ pub fn complete_streaming_with_options(
     Ok(Completion {
         text,
         thinking,
+        thinking_signature,
         usage,
         tool_calls,
     })
@@ -832,6 +926,20 @@ fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::V
         }
 
         let mut parts = Vec::new();
+        if message.role == "assistant" && !message.thinking.trim().is_empty() {
+            let mut part = serde_json::json!({
+                "thought": true,
+                "text": message.thinking,
+            });
+            if let Some(signature) = message
+                .thinking_signature
+                .as_deref()
+                .filter(|signature| !signature.is_empty())
+            {
+                part["thoughtSignature"] = serde_json::json!(signature);
+            }
+            parts.push(part);
+        }
         if !message.content.is_empty() || message.tool_calls.is_empty() {
             parts.push(serde_json::json!({ "text": message.content }));
         }
@@ -897,6 +1005,27 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                 })];
             }
             let mut content = Vec::new();
+            if message.role == "assistant" && !message.thinking.trim().is_empty() {
+                if let Some(signature) = message
+                    .thinking_signature
+                    .as_deref()
+                    .filter(|signature| !signature.trim().is_empty())
+                {
+                    content.push(serde_json::json!({
+                        "type": "thinking",
+                        "thinking": message.thinking,
+                        "signature": signature,
+                    }));
+                } else {
+                    // pi's Anthropic converter falls back to a text block when a
+                    // thinking block has no signature; Anthropic rejects unsigned
+                    // thinking blocks.
+                    content.push(serde_json::json!({
+                        "type": "text",
+                        "text": message.thinking,
+                    }));
+                }
+            }
             if !message.content.is_empty() {
                 content.push(serde_json::json!({ "type": "text", "text": message.content }));
             }
@@ -921,12 +1050,14 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                 })];
             }
             if message.tool_calls.is_empty() {
-                return vec![serde_json::json!({
+                let mut value = serde_json::json!({
                     "role": message.role,
                     "content": message.content,
-                })];
+                });
+                apply_chat_reasoning(&mut value, message);
+                return vec![value];
             }
-            vec![serde_json::json!({
+            let mut value = serde_json::json!({
                 "role": message.role,
                 "content": if message.content.is_empty() { serde_json::Value::Null } else { serde_json::json!(message.content) },
                 "tool_calls": message.tool_calls.iter().map(|call| serde_json::json!({
@@ -934,7 +1065,9 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                     "type": "function",
                     "function": { "name": call.name, "arguments": call.arguments },
                 })).collect::<Vec<_>>(),
-            })]
+            });
+            apply_chat_reasoning(&mut value, message);
+            vec![value]
         }
         "responses" => {
             if message.role == "tool" {
@@ -944,12 +1077,18 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                     "output": message.content,
                 })];
             }
-            if message.tool_calls.is_empty() {
-                return vec![
-                    serde_json::json!({ "role": message.role, "content": message.content }),
-                ];
-            }
             let mut items = Vec::new();
+            if message.role == "assistant"
+                && let Some(signature) = message.thinking_signature.as_deref()
+                && let Ok(reasoning @ serde_json::Value::Object(_)) =
+                    serde_json::from_str::<serde_json::Value>(signature)
+            {
+                items.push(reasoning);
+            }
+            if message.tool_calls.is_empty() {
+                items.push(serde_json::json!({ "role": message.role, "content": message.content }));
+                return items;
+            }
             if !message.content.is_empty() {
                 items.push(serde_json::json!({ "role": "assistant", "content": message.content }));
             }
@@ -967,6 +1106,123 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
     }
 }
 
+fn reasoning_detail_text(detail: &serde_json::Value) -> Option<&str> {
+    let text = match detail["type"].as_str()? {
+        "reasoning.text" => detail["text"].as_str(),
+        "reasoning.summary" => detail["summary"].as_str(),
+        _ => None,
+    }?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// Merge streamed reasoning details the way pi does: consecutive text or
+/// summary deltas for the same index grow one entry, while encrypted entries
+/// and entries with a different index stay discrete.
+fn append_reasoning_detail(details: &mut Vec<serde_json::Value>, detail: &serde_json::Value) {
+    let Some(object) = detail.as_object() else {
+        return;
+    };
+    let kind = object.get("type").and_then(serde_json::Value::as_str);
+    let index = object.get("index").and_then(serde_json::Value::as_i64);
+    let field = match kind {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => {
+            details.push(detail.clone());
+            return;
+        }
+    };
+    let same_index = details
+        .last()
+        .and_then(serde_json::Value::as_object)
+        .is_none_or(|last| {
+            index.is_none()
+                || last
+                    .get("index")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_none()
+                || index == last.get("index").and_then(serde_json::Value::as_i64)
+        });
+    let same_kind = details
+        .last()
+        .and_then(serde_json::Value::as_object)
+        .and_then(|last| last.get("type").and_then(serde_json::Value::as_str))
+        == kind;
+    if same_index
+        && same_kind
+        && let Some(last) = details
+            .last_mut()
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        let addition = object
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let existing = last
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        last.insert(
+            field.to_owned(),
+            serde_json::Value::String(format!("{existing}{addition}")),
+        );
+        for key in ["id", "format", "index"] {
+            if last.get(key).is_none()
+                && let Some(value) = object.get(key)
+            {
+                last.insert(key.to_owned(), value.clone());
+            }
+        }
+        return;
+    }
+    details.push(detail.clone());
+}
+
+/// Attach replayed reasoning to a Chat Completions assistant message using
+/// the field name or replay payload captured from the provider stream.
+fn apply_chat_reasoning(value: &mut serde_json::Value, message: &ChatMessage) {
+    if message.role != "assistant" {
+        return;
+    }
+    if let Some(signature) = message
+        .thinking_signature
+        .as_deref()
+        .filter(|signature| !signature.trim().is_empty())
+    {
+        if matches!(
+            signature,
+            "reasoning_content" | "reasoning" | "reasoning_text"
+        ) {
+            if !message.thinking.trim().is_empty() {
+                value[signature] = serde_json::json!(message.thinking);
+            }
+            return;
+        }
+        if let Ok(serde_json::Value::Array(details)) =
+            serde_json::from_str::<serde_json::Value>(signature)
+        {
+            value["reasoning_details"] = serde_json::Value::Array(details);
+            return;
+        }
+        if let Ok(serde_json::Value::Object(opaque)) =
+            serde_json::from_str::<serde_json::Value>(signature)
+            && let Some(reasoning_opaque) = opaque["reasoning_opaque"].as_str()
+        {
+            value["reasoning_opaque"] = serde_json::json!(reasoning_opaque);
+            if let Some(field) = opaque["field"].as_str() {
+                value[field] = serde_json::json!(message.thinking);
+            }
+            return;
+        }
+    }
+    if !message.thinking.trim().is_empty() {
+        // Older histories predate replay signatures. Keep their reasoning by
+        // defaulting to the field DeepSeek and most OpenAI-compatible endpoints use.
+        value["reasoning_content"] = serde_json::json!(message.thinking);
+    }
+}
+
 fn stream_messages(
     reader: impl std::io::Read,
     mut on_event: impl FnMut(StreamEvent),
@@ -975,6 +1231,7 @@ fn stream_messages(
     let mut line = String::new();
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut thinking_signature: Option<String> = None;
     let mut usage = Usage::default();
     let mut tools = std::collections::BTreeMap::<usize, ToolCallBuilder>::new();
     loop {
@@ -1024,6 +1281,11 @@ fn stream_messages(
                     }
                     "thinking" => {
                         let piece = block["thinking"].as_str().unwrap_or_default();
+                        if let Some(signature) = block["signature"].as_str()
+                            && !signature.trim().is_empty()
+                        {
+                            thinking_signature = Some(signature.to_owned());
+                        }
                         thinking.push_str(piece);
                         if !piece.is_empty() {
                             on_event(StreamEvent::Thinking(piece.to_owned()));
@@ -1048,6 +1310,15 @@ fn stream_messages(
                         thinking.push_str(piece);
                         if !piece.is_empty() {
                             on_event(StreamEvent::Thinking(piece.to_owned()));
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(signature) = delta["signature"].as_str()
+                            && !signature.is_empty()
+                        {
+                            thinking_signature
+                                .get_or_insert_with(String::new)
+                                .push_str(signature);
                         }
                     }
                     "input_json_delta" => {
@@ -1093,6 +1364,7 @@ fn stream_messages(
     Ok(Completion {
         text,
         thinking,
+        thinking_signature,
         usage,
         tool_calls,
     })
@@ -1106,6 +1378,7 @@ fn stream_responses(
     let mut line = String::new();
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut thinking_signature: Option<String> = None;
     let mut usage = Usage::default();
     let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
     loop {
@@ -1143,6 +1416,9 @@ fn stream_responses(
             }
             "response.output_item.added" => {
                 let item = &event["item"];
+                if item["type"] == "reasoning" {
+                    thinking_signature = Some(item.to_string());
+                }
                 if item["type"] == "function_call" {
                     let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                     tools.entry(index).or_insert_with(|| ToolCallBuilder {
@@ -1172,6 +1448,9 @@ fn stream_responses(
             }
             "response.output_item.done" => {
                 let item = &event["item"];
+                if item["type"] == "reasoning" {
+                    thinking_signature = Some(item.to_string());
+                }
                 if item["type"] == "function_call" {
                     let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                     let builder = tools.entry(index).or_default();
@@ -1220,6 +1499,9 @@ fn stream_responses(
                         on_event(StreamEvent::Thinking(final_thinking));
                     }
                 }
+                if thinking_signature.is_none() {
+                    thinking_signature = parse_thinking_signature("responses", response, &thinking);
+                }
             }
             "response.failed" | "error" => {
                 let message = event["response"]["error"]["message"]
@@ -1231,7 +1513,7 @@ fn stream_responses(
             _ => {}
         }
     }
-    finish_stream_completion(text, thinking, usage, tools)
+    finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
 fn stream_generate_content(
@@ -1242,6 +1524,7 @@ fn stream_generate_content(
     let mut line = String::new();
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut thinking_signature: Option<String> = None;
     let mut usage = Usage::default();
     let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
     loop {
@@ -1293,6 +1576,11 @@ fn stream_generate_content(
                     continue;
                 }
                 if part["thought"].as_bool().unwrap_or(false) {
+                    if let Some(signature) = part["thoughtSignature"].as_str()
+                        && !signature.is_empty()
+                    {
+                        thinking_signature = Some(signature.to_owned());
+                    }
                     thinking.push_str(piece);
                     on_event(StreamEvent::Thinking(piece.to_owned()));
                 } else {
@@ -1302,12 +1590,13 @@ fn stream_generate_content(
             }
         }
     }
-    finish_stream_completion(text, thinking, usage, tools)
+    finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
 fn finish_stream_completion(
     mut text: String,
     thinking: String,
+    thinking_signature: Option<String>,
     usage: Usage,
     tools: BTreeMap<usize, ToolCallBuilder>,
 ) -> Result<Completion> {
@@ -1334,6 +1623,7 @@ fn finish_stream_completion(
     Ok(Completion {
         text,
         thinking,
+        thinking_signature,
         usage,
         tool_calls,
     })
@@ -1376,11 +1666,26 @@ fn parse_thinking(api: &str, value: &serde_json::Value) -> String {
         "chat-completions" => {
             let message = &value["choices"][0]["message"];
             let thinking = extract_text(&message["reasoning_content"]);
-            if thinking.is_empty() {
-                extract_text(&message["reasoning"])
-            } else {
-                thinking
+            if !thinking.is_empty() {
+                return thinking;
             }
+            let thinking = extract_text(&message["reasoning"]);
+            if !thinking.is_empty() {
+                return thinking;
+            }
+            let thinking = extract_text(&message["reasoning_text"]);
+            if !thinking.is_empty() {
+                return thinking;
+            }
+            message["reasoning_details"]
+                .as_array()
+                .map(|details| {
+                    details
+                        .iter()
+                        .filter_map(reasoning_detail_text)
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
         }
         "responses" => value["output"]
             .as_array()
@@ -1396,6 +1701,59 @@ fn parse_thinking(api: &str, value: &serde_json::Value) -> String {
             })
             .unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+fn parse_thinking_signature(
+    api: &str,
+    value: &serde_json::Value,
+    thinking: &str,
+) -> Option<String> {
+    if thinking.trim().is_empty() {
+        return None;
+    }
+    match api {
+        "messages" => value["content"].as_array().and_then(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "thinking")
+                .find_map(|block| {
+                    block["signature"]
+                        .as_str()
+                        .filter(|signature| !signature.trim().is_empty())
+                        .map(str::to_owned)
+                })
+        }),
+        "chat-completions" => {
+            let message = &value["choices"][0]["message"];
+            if let Some(details) = message["reasoning_details"].as_array()
+                && !details.is_empty()
+            {
+                return serde_json::to_string(details).ok();
+            }
+            for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+                if !extract_text(&message[field]).is_empty() {
+                    return Some(field.to_owned());
+                }
+            }
+            None
+        }
+        "responses" => value["output"].as_array().and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["type"] == "reasoning")
+                .map(serde_json::Value::to_string)
+        }),
+        "generate-content" => value["candidates"][0]["content"]["parts"]
+            .as_array()
+            .and_then(|parts| {
+                parts
+                    .iter()
+                    .find_map(|part| part["thoughtSignature"].as_str())
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_owned)
+            }),
+        _ => None,
     }
 }
 
@@ -1836,6 +2194,10 @@ pub fn set_provider_hidden(data_dir: &Path, provider_id: &str, hidden: bool) -> 
     } else {
         settings.hidden_providers.remove(provider.id());
     }
+    let prefix = format!("{}:", provider.id());
+    settings
+        .visible_models
+        .retain(|key| !key.starts_with(&prefix));
     write_json(&settings_path(data_dir), &settings)?;
     Ok(hidden)
 }
@@ -1850,9 +2212,15 @@ pub fn set_model_hidden(
     let mut settings = load_settings(data_dir);
     let key = model_key(provider_id, model_id);
     if hidden {
+        settings.visible_models.remove(&key);
         settings.hidden_models.insert(key);
     } else {
         settings.hidden_models.remove(&key);
+        if settings.hidden_providers.contains(provider_id) {
+            settings.visible_models.insert(key);
+        } else {
+            settings.visible_models.remove(&key);
+        }
     }
     write_json(&settings_path(data_dir), &settings)?;
     Ok(hidden)
@@ -2198,6 +2566,163 @@ mod tests {
     }
 
     #[test]
+    fn assistant_thinking_is_sent_back_per_api_family() {
+        let messages = ChatMessage::assistant_with_thinking(
+            "answer",
+            "plan",
+            Some("anthropic-signature".into()),
+        );
+        let body = request_body(
+            "messages",
+            &test_model("messages"),
+            &[messages],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            serde_json::json!({
+                "type": "thinking",
+                "thinking": "plan",
+                "signature": "anthropic-signature",
+            })
+        );
+        assert_eq!(body["messages"][0]["content"][1]["text"], "answer");
+
+        // pi falls back to a text block for thinking without a signature.
+        let messages = ChatMessage::assistant_with_thinking("answer", "plan", None);
+        let body = request_body(
+            "messages",
+            &test_model("messages"),
+            &[messages],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            serde_json::json!({ "type": "text", "text": "plan" })
+        );
+
+        let messages = ChatMessage::assistant_with_thinking(
+            "answer",
+            "plan",
+            Some("reasoning_content".into()),
+        );
+        let body = request_body(
+            "chat-completions",
+            &test_model("chat-completions"),
+            &[messages],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(body["messages"][0]["reasoning_content"], "plan");
+
+        let reasoning = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "encrypted_content": "opaque",
+        });
+        let messages =
+            ChatMessage::assistant_with_thinking("answer", "plan", Some(reasoning.to_string()));
+        let body = request_body(
+            "responses",
+            &test_model("responses"),
+            &[messages],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(body["input"][0], reasoning);
+        assert_eq!(body["input"][1]["role"], "assistant");
+
+        let messages = ChatMessage::assistant_with_thinking(
+            "answer",
+            "plan",
+            Some("gemini-thought-signature".into()),
+        );
+        let body = request_body(
+            "generate-content",
+            &test_model("generate-content"),
+            &[messages],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(
+            body["contents"][0]["parts"][0],
+            serde_json::json!({
+                "thought": true,
+                "text": "plan",
+                "thoughtSignature": "gemini-thought-signature",
+            })
+        );
+    }
+
+    #[test]
+    fn streamed_thinking_captures_replay_signatures() {
+        let stream = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"plan\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+        );
+        let completion = stream_messages(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.thinking, "plan");
+        assert_eq!(completion.thinking_signature.as_deref(), Some("sig"));
+
+        let value = serde_json::json!({
+            "choices": [{ "message": { "reasoning_content": "plan" } }],
+        });
+        assert_eq!(
+            parse_thinking_signature("chat-completions", &value, "plan").as_deref(),
+            Some("reasoning_content")
+        );
+    }
+
+    #[test]
+    fn reasoning_details_merge_and_replay_for_chat_completions() {
+        let mut details = Vec::new();
+        append_reasoning_detail(
+            &mut details,
+            &serde_json::json!({"type": "reasoning.text", "index": 0, "text": "pl"}),
+        );
+        append_reasoning_detail(
+            &mut details,
+            &serde_json::json!({"type": "reasoning.text", "index": 0, "text": "an"}),
+        );
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["text"], "plan");
+
+        let value = serde_json::json!({
+            "choices": [{ "message": {
+                "content": "answer",
+                "reasoning_details": details,
+            } }],
+        });
+        assert_eq!(parse_thinking("chat-completions", &value), "plan");
+        let signature = parse_thinking_signature("chat-completions", &value, "plan").unwrap();
+        let message = ChatMessage::assistant_with_thinking("answer", "plan", Some(signature));
+        let body = request_body(
+            "chat-completions",
+            &test_model("chat-completions"),
+            &[message],
+            &[],
+            None,
+            "high",
+        )
+        .unwrap();
+        assert_eq!(body["messages"][0]["reasoning_details"][0]["text"], "plan");
+    }
+
+    #[test]
     fn openai_chat_requests_use_completion_token_limit_field() {
         let mut model = test_model("chat-completions");
         model.provider = "openai".into();
@@ -2520,6 +3045,57 @@ mod tests {
 
         set_model_hidden(directory.path(), "openrouter", "openai/one", false).unwrap();
         assert_eq!(visible_models(directory.path()).len(), 2);
+    }
+
+    #[test]
+    fn hidden_providers_allow_individual_model_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = |id: &str, name: &str| ModelEndpoint {
+            id: id.into(),
+            name: name.into(),
+            apis: BTreeMap::new(),
+            context_window: None,
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+        };
+        save_cache(
+            directory.path(),
+            &CachedCatalog {
+                provider: "openrouter".into(),
+                endpoint: "https://openrouter.ai/api/v1/models".into(),
+                fetched_at: 42,
+                models: vec![model("openai/one", "One"), model("openai/two", "Two")],
+            },
+        )
+        .unwrap();
+        login(directory.path(), "openrouter", "test-key").unwrap();
+        set_provider_hidden(directory.path(), "openrouter", true).unwrap();
+        assert!(visible_models(directory.path()).is_empty());
+
+        set_model_hidden(directory.path(), "openrouter", "openai/one", false).unwrap();
+        let visibility = model_visibility(directory.path());
+        assert!(!visibility.model_hidden("openrouter", "openai/one"));
+        assert!(visibility.model_hidden("openrouter", "openai/two"));
+        assert!(visibility.visible_models.contains("openrouter:openai/one"));
+        let visible = visible_models(directory.path());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "openai/one");
+
+        set_model_hidden(directory.path(), "openrouter", "openai/one", true).unwrap();
+        let visibility = model_visibility(directory.path());
+        assert!(visibility.model_hidden("openrouter", "openai/one"));
+        assert!(visibility.visible_models.is_empty());
+        assert!(visible_models(directory.path()).is_empty());
+
+        set_provider_hidden(directory.path(), "openrouter", false).unwrap();
+        let visible = visible_models(directory.path());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "openai/two");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::ChatItem;
+use crate::compaction::{self, CompactionPreparation};
 use crate::providers;
 
 pub const CURRENT_SESSION_VERSION: u32 = 1;
@@ -62,6 +63,40 @@ pub struct SessionEntry {
     pub first_kept_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<crate::compaction::CompactionDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedEntry {
+    entry_id: String,
+    message: Option<ChatItem>,
+    is_compaction: bool,
+}
+
+pub(crate) fn compaction_summary_text(summary: &str) -> String {
+    format!(
+        "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"
+    )
+}
+
+fn is_compaction_message(item: &ChatItem) -> bool {
+    matches!(
+        item,
+        ChatItem::User(_)
+            | ChatItem::Assistant(_)
+            | ChatItem::Thinking(_)
+            | ChatItem::ToolCall { .. }
+    )
+}
+
+fn is_cut_point_message(item: &ChatItem) -> bool {
+    matches!(
+        item,
+        ChatItem::User(_) | ChatItem::Assistant(_) | ChatItem::ToolCall { .. }
+    )
 }
 
 impl SessionEntry {
@@ -80,6 +115,8 @@ impl SessionEntry {
             summary: None,
             first_kept_entry_id: None,
             tokens_before: None,
+            details: None,
+            system_prompt: None,
         }
     }
 
@@ -103,6 +140,8 @@ impl SessionEntry {
             summary: None,
             first_kept_entry_id: None,
             tokens_before: None,
+            details: None,
+            system_prompt: None,
         }
     }
 
@@ -125,6 +164,8 @@ impl SessionEntry {
             summary: None,
             first_kept_entry_id: None,
             tokens_before: None,
+            details: None,
+            system_prompt: None,
         }
     }
 
@@ -143,6 +184,8 @@ impl SessionEntry {
             summary: None,
             first_kept_entry_id: None,
             tokens_before: None,
+            details: None,
+            system_prompt: None,
         }
     }
 
@@ -161,6 +204,8 @@ impl SessionEntry {
             summary: None,
             first_kept_entry_id: None,
             tokens_before: None,
+            details: None,
+            system_prompt: None,
         }
     }
 
@@ -170,6 +215,8 @@ impl SessionEntry {
         summary: String,
         first_kept_entry_id: String,
         tokens_before: u64,
+        details: crate::compaction::CompactionDetails,
+        system_prompt: Option<String>,
     ) -> Self {
         Self {
             kind: "compaction".into(),
@@ -185,6 +232,8 @@ impl SessionEntry {
             summary: Some(summary),
             first_kept_entry_id: Some(first_kept_entry_id),
             tokens_before: Some(tokens_before),
+            details: Some(details),
+            system_prompt,
         }
     }
 }
@@ -426,6 +475,14 @@ impl SessionManager {
     }
 
     fn projected_items(&self, display: bool) -> Vec<ChatItem> {
+        self.projected_entries(display)
+            .into_iter()
+            .filter_map(|entry| entry.message)
+            .filter(|item| display || is_compaction_message(item))
+            .collect()
+    }
+
+    fn projected_entries(&self, display: bool) -> Vec<ProjectedEntry> {
         let branch = self.branch();
         let Some(compaction) = branch
             .iter()
@@ -434,7 +491,11 @@ impl SessionManager {
         else {
             return branch
                 .into_iter()
-                .filter_map(|entry| entry.message.clone())
+                .map(|entry| ProjectedEntry {
+                    entry_id: entry.id.clone(),
+                    message: entry.message.clone(),
+                    is_compaction: false,
+                })
                 .collect();
         };
         let compaction_index = branch
@@ -442,9 +503,9 @@ impl SessionManager {
             .position(|entry| entry.id == compaction.id)
             .unwrap_or(branch.len());
         let summary = compaction.summary.clone().unwrap_or_default();
-        let mut items = Vec::new();
-        if display {
-            items.push(ChatItem::System {
+        let mut entries = Vec::new();
+        let summary_item = if display {
+            ChatItem::System {
                 name: "compaction".into(),
                 params: format!(
                     "{} -> checkpoint",
@@ -452,12 +513,15 @@ impl SessionManager {
                 ),
                 body: summary.clone(),
                 timing: crate::chat::Timing::new(0, 0),
-            });
+            }
         } else {
-            items.push(ChatItem::User(format!(
-                "Conversation summary from compaction:\n{summary}"
-            )));
-        }
+            ChatItem::User(compaction_summary_text(&summary))
+        };
+        entries.push(ProjectedEntry {
+            entry_id: compaction.id.clone(),
+            message: Some(summary_item),
+            is_compaction: true,
+        });
 
         let first_kept = compaction.first_kept_entry_id.as_deref();
         let mut keeping = first_kept.is_none();
@@ -465,16 +529,166 @@ impl SessionManager {
             if Some(entry.id.as_str()) == first_kept {
                 keeping = true;
             }
-            if keeping && let Some(message) = &entry.message {
-                items.push(message.clone());
+            if keeping {
+                entries.push(ProjectedEntry {
+                    entry_id: entry.id.clone(),
+                    message: if entry.kind == "compaction" {
+                        None
+                    } else {
+                        entry.message.clone()
+                    },
+                    is_compaction: entry.kind == "compaction",
+                });
             }
         }
         for entry in &branch[compaction_index + 1..] {
-            if let Some(message) = &entry.message {
-                items.push(message.clone());
+            entries.push(ProjectedEntry {
+                entry_id: entry.id.clone(),
+                message: if entry.kind == "compaction" {
+                    None
+                } else {
+                    entry.message.clone()
+                },
+                is_compaction: entry.kind == "compaction",
+            });
+        }
+        entries
+    }
+
+    /// System prompt snapshot taken at the latest compaction boundary, if any.
+    /// A snapshot is only reused while the session is still on the model that
+    /// produced it; model switches rebuild the prompt.
+    pub fn compaction_system_prompt(&self) -> Option<String> {
+        let entry = self.latest_compaction()?;
+        match (
+            entry.provider.as_deref(),
+            entry.model_id.as_deref(),
+            self.model(),
+        ) {
+            (Some(provider), Some(model_id), Some((current_provider, current_model)))
+                if provider != current_provider || model_id != current_model =>
+            {
+                None
+            }
+            _ => entry.system_prompt.clone(),
+        }
+    }
+
+    fn latest_compaction(&self) -> Option<&SessionEntry> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "compaction")
+    }
+
+    /// Prepare a pi-style compaction: pick a safe cut in the compacted
+    /// projection and collect only the messages that would be dropped.
+    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<CompactionPreparation> {
+        let active = self.projected_entries(false);
+        let previous = self.latest_compaction();
+        let boundary_start = usize::from(previous.is_some());
+        if active.len() <= boundary_start {
+            return None;
+        }
+        let cut_points = (boundary_start..active.len())
+            .filter(|index| {
+                !active[*index].is_compaction
+                    && active[*index]
+                        .message
+                        .as_ref()
+                        .is_some_and(is_cut_point_message)
+            })
+            .collect::<Vec<_>>();
+        if cut_points.is_empty() {
+            return None;
+        }
+
+        let mut accumulated = 0;
+        let mut cut_index = cut_points[0];
+        for index in (boundary_start..active.len()).rev() {
+            let tokens = active[index]
+                .message
+                .as_ref()
+                .filter(|message| is_compaction_message(message))
+                .map(estimated_message_tokens)
+                .unwrap_or(0);
+            if tokens == 0 {
+                continue;
+            }
+            accumulated += tokens;
+            if accumulated >= keep_tokens {
+                cut_index = cut_points
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate >= index)
+                    .unwrap_or(*cut_points.last().unwrap());
+                break;
             }
         }
-        items
+        if accumulated < keep_tokens {
+            // Not enough dropped history to summarize.
+            return None;
+        }
+
+        while cut_index > boundary_start {
+            let previous_entry = &active[cut_index - 1];
+            if previous_entry.is_compaction
+                || previous_entry
+                    .message
+                    .as_ref()
+                    .is_some_and(is_compaction_message)
+            {
+                break;
+            }
+            cut_index -= 1;
+        }
+
+        let starts_turn = active[cut_index]
+            .message
+            .as_ref()
+            .is_some_and(|message| matches!(message, ChatItem::User(_)));
+        let turn_start = if starts_turn {
+            None
+        } else {
+            (boundary_start..cut_index).rev().find(|index| {
+                active[*index]
+                    .message
+                    .as_ref()
+                    .is_some_and(|message| matches!(message, ChatItem::User(_)))
+            })
+        };
+        let history_end = turn_start.unwrap_or(cut_index);
+        let messages_to_summarize = active[boundary_start..history_end]
+            .iter()
+            .filter_map(|entry| entry.message.clone())
+            .filter(is_compaction_message)
+            .collect::<Vec<_>>();
+        let turn_prefix_messages = turn_start
+            .map(|start| {
+                active[start..cut_index]
+                    .iter()
+                    .filter_map(|entry| entry.message.clone())
+                    .filter(is_compaction_message)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if messages_to_summarize.is_empty() && turn_prefix_messages.is_empty() {
+            return None;
+        }
+        let previous_details = previous.and_then(|entry| entry.details.clone());
+        Some(CompactionPreparation {
+            first_kept_entry_id: active[cut_index].entry_id.clone(),
+            details: compaction::file_operations(
+                previous_details.as_ref(),
+                &messages_to_summarize,
+                &turn_prefix_messages,
+            ),
+            messages_to_summarize,
+            turn_prefix_messages,
+            is_split_turn: turn_start.is_some(),
+            tokens_before: self.context_tokens(),
+            previous_summary: previous.and_then(|entry| entry.summary.clone()),
+        })
     }
 
     pub fn model(&self) -> Option<(String, String)> {
@@ -681,8 +895,8 @@ impl SessionManager {
                 ChatItem::Assistant(text) => {
                     output.push_str(&format!("## Assistant\n\n{text}\n\n"));
                 }
-                ChatItem::Thinking(text) => {
-                    output.push_str(&format!("## Thinking\n\n{text}\n\n"));
+                ChatItem::Thinking(thinking) => {
+                    output.push_str(&format!("## Thinking\n\n{}\n\n", thinking.text));
                 }
                 ChatItem::System {
                     name, params, body, ..
@@ -796,13 +1010,20 @@ impl SessionManager {
             .rposition(|entry| entry.usage.is_some())
             .map(|index| (index, branch[index].usage.unwrap()));
         let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
+        let estimate = || {
+            let mut tokens = estimated_context_tokens(&self.context_items());
+            if let Some(prompt) = self.compaction_system_prompt() {
+                tokens += (prompt.chars().count() as u64).div_ceil(4);
+            }
+            tokens
+        };
         match (latest_usage, latest_compaction) {
             (Some((usage_index, _)), Some(compaction_index)) if compaction_index > usage_index => {
-                estimated_context_tokens(&self.context_items())
+                estimate()
             }
             (Some((_, usage)), _) => usage.context_tokens(),
-            (None, Some(_)) => estimated_context_tokens(&self.context_items()),
-            (None, None) => 0,
+            (None, Some(_)) => estimate(),
+            (None, None) => estimated_context_tokens(&self.context_items()),
         }
     }
 
@@ -811,42 +1032,23 @@ impl SessionManager {
         summary: &str,
         first_kept_entry_id: &str,
         tokens_before: u64,
+        details: crate::compaction::CompactionDetails,
+        system_prompt: Option<&str>,
     ) -> Result<()> {
-        let entry = SessionEntry::compaction(
+        let mut entry = SessionEntry::compaction(
             self.next_id(),
             self.leaf_id.clone(),
             summary.to_owned(),
             first_kept_entry_id.to_owned(),
             tokens_before,
+            details,
+            system_prompt.map(str::to_owned),
         );
+        if let Some((provider, model_id)) = self.model() {
+            entry.provider = Some(provider);
+            entry.model_id = Some(model_id);
+        }
         self.append(entry)
-    }
-
-    /// Pick the oldest recent message to retain for roughly `keep_tokens`.
-    pub fn compaction_cut(&self, keep_tokens: u64) -> Option<(String, u64)> {
-        let messages = self
-            .branch()
-            .into_iter()
-            .filter(|entry| entry.message.is_some())
-            .collect::<Vec<_>>();
-        if messages.is_empty() {
-            return None;
-        }
-        let total = messages
-            .iter()
-            .filter_map(|entry| entry.message.as_ref())
-            .map(estimated_message_tokens)
-            .sum::<u64>();
-        let mut accumulated = 0;
-        let mut first_kept = messages[0].id.clone();
-        for entry in messages.iter().rev() {
-            accumulated += entry.message.as_ref().map_or(0, estimated_message_tokens);
-            first_kept = entry.id.clone();
-            if accumulated >= keep_tokens {
-                break;
-            }
-        }
-        Some((first_kept, total))
     }
 
     pub fn append_usage(&mut self, usage: SessionUsage) -> Result<()> {
@@ -1345,7 +1547,8 @@ fn short_id() -> String {
 
 fn estimated_message_tokens(item: &ChatItem) -> u64 {
     let text = match item {
-        ChatItem::User(text) | ChatItem::Assistant(text) | ChatItem::Thinking(text) => text.clone(),
+        ChatItem::User(text) | ChatItem::Assistant(text) => text.clone(),
+        ChatItem::Thinking(thinking) => thinking.text.clone(),
         ChatItem::System {
             name, params, body, ..
         } => format!("{name} {params} {body}"),
@@ -1420,6 +1623,28 @@ mod tests {
         );
         assert_eq!(loaded.total_cost(), 0.25);
         assert_eq!(loaded.context_tokens(), 18);
+    }
+
+    #[test]
+    fn legacy_and_signed_thinking_entries_round_trip() {
+        let legacy: ChatItem = serde_json::from_str(r#"{"Thinking":"old reasoning"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            ChatItem::Thinking(crate::chat::Thinking::new("old reasoning"))
+        );
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"Thinking":"old reasoning"}"#
+        );
+
+        let signed = ChatItem::Thinking(crate::chat::Thinking::with_replay(
+            "plan",
+            Some("signature".into()),
+            "opencode-go",
+            "deepseek-v4.1-flash",
+        ));
+        let encoded = serde_json::to_string(&signed).unwrap();
+        assert_eq!(serde_json::from_str::<ChatItem>(&encoded).unwrap(), signed);
     }
 
     #[test]
@@ -1567,9 +1792,15 @@ mod tests {
         manager
             .append_message(ChatItem::Assistant("recent reply".into()))
             .unwrap();
-        let (first_kept, tokens_before) = manager.compaction_cut(5).unwrap();
+        let preparation = manager.prepare_compaction(5).unwrap();
         manager
-            .append_compaction("checkpoint summary", &first_kept, tokens_before)
+            .append_compaction(
+                "checkpoint summary",
+                &preparation.first_kept_entry_id,
+                preparation.tokens_before,
+                preparation.details,
+                Some("system prompt"),
+            )
             .unwrap();
 
         let chat = manager.chat_items();
@@ -1614,6 +1845,202 @@ mod tests {
                 .any(|session| session.first_message == "first session")
         );
         assert!(most_recent(&cwd, None).is_ok());
+    }
+
+    #[test]
+    fn compaction_prepares_a_pi_style_cut_and_only_dropped_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        manager
+            .append_message(ChatItem::User("old prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("old reply".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("recent prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("recent reply".into()))
+            .unwrap();
+
+        let preparation = manager.prepare_compaction(5).unwrap();
+        assert!(!preparation.is_split_turn);
+        assert!(preparation.previous_summary.is_none());
+        assert_eq!(preparation.messages_to_summarize.len(), 2);
+        assert!(matches!(
+            &preparation.messages_to_summarize[0],
+            ChatItem::User(text) if text == "old prompt"
+        ));
+        assert!(matches!(
+            &preparation.messages_to_summarize[1],
+            ChatItem::Assistant(text) if text == "old reply"
+        ));
+        assert!(preparation.turn_prefix_messages.is_empty());
+
+        manager
+            .append_compaction(
+                "checkpoint summary",
+                &preparation.first_kept_entry_id,
+                preparation.tokens_before,
+                preparation.details.clone(),
+                Some("system snapshot"),
+            )
+            .unwrap();
+        let context = manager.context_items();
+        assert!(
+            matches!(&context[0], ChatItem::User(text) if text.contains("<summary>") && text.contains("checkpoint summary"))
+        );
+        assert!(manager.compaction_system_prompt().as_deref() == Some("system snapshot"));
+        assert!(
+            manager
+                .context_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "recent prompt"))
+        );
+        assert!(
+            !manager
+                .context_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "old prompt"))
+        );
+    }
+
+    #[test]
+    fn compaction_prepares_a_turn_prefix_when_the_cut_splits_a_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        manager
+            .append_message(ChatItem::User("old request".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("old answer".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("run the command".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                result: "file".into(),
+                is_error: false,
+                timing: crate::chat::Timing::new(0, 0),
+            })
+            .unwrap();
+
+        let preparation = manager.prepare_compaction(1).unwrap();
+        assert!(preparation.is_split_turn);
+        assert!(matches!(
+            &preparation.messages_to_summarize[0],
+            ChatItem::User(text) if text == "old request"
+        ));
+        assert!(matches!(
+            &preparation.turn_prefix_messages[0],
+            ChatItem::User(text) if text == "run the command"
+        ));
+        assert!(matches!(
+            &manager.projected_items(false)[0],
+            ChatItem::User(_)
+        ));
+    }
+
+    #[test]
+    fn subsequent_compaction_reuses_the_previous_summary_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        for (user, assistant) in [
+            ("one", "reply one"),
+            ("two", "reply two"),
+            ("three", "reply three"),
+        ] {
+            manager.append_message(ChatItem::User(user.into())).unwrap();
+            manager
+                .append_message(ChatItem::Assistant(assistant.into()))
+                .unwrap();
+        }
+        let first = manager.prepare_compaction(5).unwrap();
+        manager
+            .append_compaction(
+                "first summary",
+                &first.first_kept_entry_id,
+                first.tokens_before,
+                first.details,
+                None,
+            )
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("four".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("reply four".into()))
+            .unwrap();
+
+        let second = manager.prepare_compaction(5).unwrap();
+        assert_eq!(second.previous_summary.as_deref(), Some("first summary"));
+        assert!(
+            second
+                .messages_to_summarize
+                .iter()
+                .chain(&second.turn_prefix_messages)
+                .all(|item| !matches!(item, ChatItem::User(text) if text == "one"))
+        );
+        assert!(
+            second
+                .messages_to_summarize
+                .iter()
+                .chain(&second.turn_prefix_messages)
+                .any(
+                    |item| matches!(item, ChatItem::User(text) if text == "three" || text == "four")
+                )
+        );
+    }
+
+    #[test]
+    fn compaction_prompt_snapshot_is_model_scoped() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        manager
+            .append_model_change("opencode-go", "deepseek-v4.1-flash")
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("reply".into()))
+            .unwrap();
+        manager
+            .append_compaction(
+                "summary",
+                "missing",
+                10,
+                crate::compaction::CompactionDetails::default(),
+                Some("snapshot"),
+            )
+            .unwrap();
+        assert_eq!(
+            manager.compaction_system_prompt().as_deref(),
+            Some("snapshot")
+        );
+
+        manager
+            .append_model_change("openrouter", "other-model")
+            .unwrap();
+        assert!(manager.compaction_system_prompt().is_none());
+    }
+
+    #[test]
+    fn small_contexts_report_nothing_to_compact() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        manager
+            .append_message(ChatItem::User("only prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("only reply".into()))
+            .unwrap();
+        assert!(manager.prepare_compaction(20_000).is_none());
     }
 
     #[test]

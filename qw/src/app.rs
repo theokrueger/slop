@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -8,16 +9,15 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
-use crate::commands::{self, SlashCommand};
+use crate::commands::SlashCommand;
+use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
 use crate::config::Config;
 use crate::editor::Editor;
 use crate::harness::{
     DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
 };
 use crate::menu::{Menu, MenuAction, MenuKind};
-use crate::providers::{
-    self, ChatMessage, Completion, ModelChoice, ModelVisibility, ProviderStatus,
-};
+use crate::providers::{self, ModelChoice, ModelVisibility, ProviderStatus};
 use crate::session::{self, BranchPoint, SessionInfo, SessionManager, SessionUsage};
 use crate::tree::TreeView;
 
@@ -30,10 +30,11 @@ pub enum AppAction {
     CopyText(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchMode {
-    Branch,
-    Fork,
+struct CompactionRun {
+    outcome: Result<CompactionOutcome, anyhow::Error>,
+    preparation: CompactionPreparation,
+    model: ModelChoice,
+    system_prompt: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,16 +45,14 @@ struct CacheBaseline {
 
 #[derive(Debug)]
 pub(crate) struct BranchView {
-    pub(crate) mode: BranchMode,
     pub(crate) points: Vec<BranchPoint>,
     pub(crate) selected: usize,
     pub(crate) message: Option<String>,
 }
 
 impl BranchView {
-    fn open(mode: BranchMode, points: Vec<BranchPoint>) -> Self {
+    fn open(points: Vec<BranchPoint>) -> Self {
         Self {
-            mode,
             message: None,
             selected: points.len().saturating_sub(1),
             points,
@@ -217,6 +216,8 @@ pub struct App {
     pending_actions: VecDeque<AppAction>,
     menu: Option<Menu>,
     menu_key: Option<(String, usize)>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
     pub(crate) completion_root: PathBuf,
     pub(crate) provider_view: Option<ProviderView>,
     pub(crate) session_view: Option<SessionView>,
@@ -238,7 +239,8 @@ pub struct App {
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
-    compaction: Option<Receiver<(Result<Completion, anyhow::Error>, ModelChoice)>>,
+    live_tool_start: Option<(String, Instant)>,
+    compaction: Option<Receiver<CompactionRun>>,
     should_quit: bool,
 }
 
@@ -268,6 +270,8 @@ impl App {
             pending_actions: VecDeque::new(),
             menu: None,
             menu_key: None,
+            prompt_history_index: None,
+            prompt_history_draft: None,
             completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             provider_view: None,
             session_view: None,
@@ -291,6 +295,7 @@ impl App {
             stream_text_index: None,
             stream_thinking_index: None,
             cache_baseline: None,
+            live_tool_start: None,
             compaction: None,
             should_quit: false,
         }
@@ -344,6 +349,9 @@ impl App {
                     self.push_chat(item);
                     self.chat_scroll.scroll_to_bottom();
                 }
+                StreamUpdate::ToolStart(item) => self.start_live_tool(item),
+                StreamUpdate::ToolOutput { id, delta } => self.update_live_tool(&id, &delta),
+                StreamUpdate::ToolComplete(item) => self.complete_live_tool(item),
             }
         }
         if let Some(items) = self.harness.poll_response() {
@@ -362,6 +370,7 @@ impl App {
             self.chat_scroll.scroll_to_bottom();
             self.maybe_compact();
         }
+        self.tick_live_tool();
     }
 
     fn append_stream_delta(&mut self, delta: &str) {
@@ -384,7 +393,7 @@ impl App {
 
     fn append_stream_thinking(&mut self, delta: &str) {
         self.stream_thinking.push_str(delta);
-        let item = ChatItem::Thinking(self.stream_thinking.clone());
+        let item = ChatItem::Thinking(crate::chat::Thinking::new(self.stream_thinking.clone()));
         if let Some(index) = self
             .stream_thinking_index
             .filter(|index| *index < self.chat.len())
@@ -400,6 +409,135 @@ impl App {
         }
     }
 
+    fn start_live_tool(&mut self, item: ChatItem) {
+        self.finish_streaming();
+        self.live_tool_start = match &item {
+            ChatItem::ToolCall { id, .. } if !id.is_empty() => Some((id.clone(), Instant::now())),
+            _ => None,
+        };
+        self.chat.push(item);
+        self.clear_selection();
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn tick_live_tool(&mut self) {
+        let Some((id, started)) = &self.live_tool_start else {
+            return;
+        };
+        let id = id.clone();
+        let elapsed = started.elapsed();
+        let Some(index) = self.chat.iter().position(
+            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
+        ) else {
+            return;
+        };
+        let Some(ChatItem::ToolCall {
+            id,
+            name,
+            arguments,
+            result,
+            is_error,
+            mut timing,
+        }) = self.chat.get(index).cloned()
+        else {
+            return;
+        };
+        if timing.current == elapsed {
+            return;
+        }
+        timing.current = elapsed;
+        self.chat.replace_at(
+            index,
+            ChatItem::ToolCall {
+                id,
+                name,
+                arguments,
+                result,
+                is_error,
+                timing,
+            },
+        );
+    }
+
+    fn update_live_tool(&mut self, id: &str, delta: &str) {
+        let Some(index) = self.chat.iter().position(
+            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id),
+        ) else {
+            return;
+        };
+        let Some(ChatItem::ToolCall {
+            id,
+            name,
+            arguments,
+            mut result,
+            is_error,
+            mut timing,
+        }) = self.chat.get(index).cloned()
+        else {
+            return;
+        };
+        if let Some((live_id, started)) = &self.live_tool_start
+            && live_id == &id
+        {
+            timing.current = started.elapsed();
+        }
+        result.push_str(delta);
+        trim_live_tool_output(&mut result);
+        self.chat.replace_at(
+            index,
+            ChatItem::ToolCall {
+                id,
+                name,
+                arguments,
+                result,
+                is_error,
+                timing,
+            },
+        );
+        self.clear_selection();
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn complete_live_tool(&mut self, item: ChatItem) {
+        let ChatItem::ToolCall { id, .. } = &item else {
+            self.push_chat(item);
+            return;
+        };
+        if let Some(index) = self.chat.iter().position(
+            |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
+        ) {
+            if let Err(error) = self.session.append_message(item.clone()) {
+                self.chat.push(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Session save failed: {error:#}"),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            let completed_id = match &item {
+                ChatItem::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            if self
+                .live_tool_start
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id) == completed_id.as_ref())
+            {
+                self.live_tool_start = None;
+            }
+            self.chat.replace_at(index, item);
+            self.clear_selection();
+            if self.chat_scroll.offset() == 0 {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        } else {
+            self.push_chat(item);
+        }
+    }
+
     fn finish_streaming(&mut self) {
         let mut previews = [
             self.stream_text_index.take(),
@@ -411,6 +549,7 @@ impl App {
         }
         self.stream_text.clear();
         self.stream_thinking.clear();
+        self.live_tool_start = None;
         self.clear_selection();
     }
 
@@ -419,10 +558,15 @@ impl App {
             return;
         };
         match receiver.try_recv() {
-            Ok((result, model)) => {
+            Ok(run) => {
                 self.compaction = None;
-                match result {
-                    Ok(completion) => self.apply_compaction(completion, model),
+                match run.outcome {
+                    Ok(outcome) => self.apply_compaction(
+                        outcome,
+                        run.preparation,
+                        run.model,
+                        run.system_prompt,
+                    ),
                     Err(error) => {
                         self.status.state = SessionState::Done;
                         self.push_chat(ChatItem::Error {
@@ -454,13 +598,13 @@ impl App {
         if limit == 0 {
             return;
         }
-        if self.status.context_used > limit.saturating_sub(COMPACTION_RESERVE_TOKENS) {
+        if self.status.context_used > limit.saturating_sub(compaction::RESERVE_TOKENS) {
             self.start_compaction(false);
         }
     }
 
     fn start_compaction(&mut self, manual: bool) -> bool {
-        if self.compaction.is_some() || self.harness.is_running() {
+        if self.compaction.is_some() {
             if manual {
                 self.chat.push(ChatItem::System {
                     name: "compaction".into(),
@@ -470,6 +614,14 @@ impl App {
                 });
             }
             return false;
+        }
+        if self.harness.is_running() {
+            if !manual {
+                return false;
+            }
+            // pi treats manual compaction as an interrupt.
+            self.harness.cancel();
+            self.finish_streaming();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -481,46 +633,54 @@ impl App {
             }
             return false;
         };
-        let items = self.session.context_items();
-        if items.len() < 2 {
+        let Some(preparation) = self
+            .session
+            .prepare_compaction(compaction::KEEP_RECENT_TOKENS)
+        else {
             if manual {
                 self.push_chat(ChatItem::System {
                     name: "compaction".into(),
                     params: String::new(),
-                    body: "Nothing to compact.".into(),
+                    body: "Nothing to compact (session too small).".into(),
                     timing: Timing::new(0, 0),
                 });
             }
             return false;
-        }
-        let prompt = compaction_prompt(&items);
-        let messages = vec![ChatMessage::user(prompt)];
+        };
+        let cwd = self.session.cwd().to_owned();
         let data_dir = self.provider_data_dir.clone();
+        let system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model));
+        let thinking_level = self.status.thinking_level.clone();
         let session_id = format!("{}-compact", self.session.id());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = providers::complete_with_options(
+            let result = compaction::summarize(
                 &data_dir,
                 &model,
                 &session_id,
-                &messages,
-                &[],
-                providers::RequestOptions::new(Some(COMPACTION_SYSTEM_PROMPT), "off"),
+                &preparation,
+                &thinking_level,
             );
-            let _ = sender.send((result, model));
+            let _ = sender.send(CompactionRun {
+                outcome: result,
+                preparation,
+                model,
+                system_prompt,
+            });
         });
         self.compaction = Some(receiver);
         self.status.state = SessionState::Compacting;
         true
     }
 
-    fn apply_compaction(&mut self, completion: Completion, model: ModelChoice) {
-        let Some((first_kept, tokens_before)) = self.session.compaction_cut(KEEP_RECENT_TOKENS)
-        else {
-            self.status.state = SessionState::Done;
-            return;
-        };
-        let usage = completion.usage;
+    fn apply_compaction(
+        &mut self,
+        outcome: CompactionOutcome,
+        preparation: CompactionPreparation,
+        model: ModelChoice,
+        system_prompt: String,
+    ) {
+        let usage = outcome.usage;
         let cost_usd = (usage.input_tokens as f64 * model.input_cost
             + usage.output_tokens as f64 * model.output_cost
             + usage.cache_read_tokens as f64 * model.cache_read_cost
@@ -537,10 +697,13 @@ impl App {
                 missed_cost: 0.0,
             });
         }
-        if let Err(error) =
-            self.session
-                .append_compaction(&completion.text, &first_kept, tokens_before)
-        {
+        if let Err(error) = self.session.append_compaction(
+            &outcome.summary,
+            &preparation.first_kept_entry_id,
+            preparation.tokens_before,
+            outcome.details,
+            Some(&system_prompt),
+        ) {
             self.status.state = SessionState::Done;
             self.push_chat(ChatItem::Error {
                 source: "compaction".into(),
@@ -584,6 +747,7 @@ impl App {
 
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
+        self.reset_prompt_history();
         self.harness.cancel();
         self.compaction = None;
         self.finish_streaming();
@@ -996,6 +1160,9 @@ impl App {
                 self.handle_key(key);
             }
             Event::Paste(text) => {
+                if self.provider_view.is_none() && self.session_view.is_none() {
+                    self.reset_prompt_history();
+                }
                 if let Some(input) = self
                     .provider_view
                     .as_mut()
@@ -1064,8 +1231,7 @@ impl App {
             && models_query(self.editor.text(), self.editor.cursor()).is_some()
         {
             self.show_hidden_models = !self.show_hidden_models;
-            self.menu_key = None;
-            self.sync_menu();
+            self.rebuild_menu_preserving_selection();
             return;
         }
         if key.code == KeyCode::Char('s')
@@ -1124,6 +1290,7 @@ impl App {
                 self.select_menu(true);
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.reset_prompt_history();
                 self.editor.newline();
             }
             KeyCode::Enter if self.menu.is_some() => {
@@ -1131,9 +1298,11 @@ impl App {
             }
             KeyCode::Enter => self.submit(),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.reset_prompt_history();
                 self.editor.clear();
             }
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.reset_prompt_history();
                 self.editor.delete_current_line();
             }
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1157,6 +1326,7 @@ impl App {
                 self.editor.move_word_right();
             }
             KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.reset_prompt_history();
                 self.editor.backspace_word();
             }
             KeyCode::Char(character)
@@ -1164,12 +1334,21 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
+                self.reset_prompt_history();
                 self.editor.insert(character);
             }
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Backspace => {
+                self.reset_prompt_history();
+                self.editor.backspace();
+            }
+            KeyCode::Delete => {
+                self.reset_prompt_history();
+                self.editor.delete();
+            }
             KeyCode::Left => self.editor.move_left(),
             KeyCode::Right => self.editor.move_right(),
+            KeyCode::Up if self.at_first_prompt_line() && self.move_prompt_history(false) => {}
+            KeyCode::Down if self.at_last_prompt_line() && self.move_prompt_history(true) => {}
             KeyCode::Up => self.editor.move_up(),
             KeyCode::Down => self.editor.move_down(),
             KeyCode::Home => {
@@ -1181,6 +1360,60 @@ impl App {
                 self.chat_visible_start = self.chat_scroll.top();
             }
             _ => {}
+        }
+    }
+
+    fn reset_prompt_history(&mut self) {
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+    }
+
+    fn prompt_history(&self) -> Vec<String> {
+        self.chat
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::User(prompt) => Some(prompt.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at_first_prompt_line(&self) -> bool {
+        !self.editor.text()[..self.editor.cursor()].contains('\n')
+    }
+
+    fn at_last_prompt_line(&self) -> bool {
+        !self.editor.text()[self.editor.cursor()..].contains('\n')
+    }
+
+    fn move_prompt_history(&mut self, forward: bool) -> bool {
+        let history = self.prompt_history();
+        if forward {
+            let Some(index) = self.prompt_history_index else {
+                return false;
+            };
+            if index + 1 < history.len() {
+                let next = index + 1;
+                self.prompt_history_index = Some(next);
+                self.editor.set_text(&history[next]);
+            } else {
+                self.prompt_history_index = None;
+                self.editor
+                    .set_text(&self.prompt_history_draft.take().unwrap_or_default());
+            }
+            true
+        } else if history.is_empty() {
+            false
+        } else {
+            let next = self
+                .prompt_history_index
+                .map_or(history.len() - 1, |index| index.saturating_sub(1));
+            if self.prompt_history_index.is_none() {
+                self.prompt_history_draft = Some(self.editor.text().to_owned());
+            }
+            self.prompt_history_index = Some(next);
+            self.editor.set_text(&history[next]);
+            true
         }
     }
 
@@ -1308,8 +1541,6 @@ impl App {
     }
 
     fn handle_branch_key(&mut self, key: KeyEvent) {
-        let cwd = self.session.cwd().to_owned();
-        let custom = self.session.custom_session_dir().map(Path::to_owned);
         let Some(mut view) = self.branch_view.take() else {
             return;
         };
@@ -1331,19 +1562,13 @@ impl App {
                     self.branch_view = Some(view);
                     return;
                 };
-                let result = match view.mode {
-                    BranchMode::Branch => self
-                        .session
-                        .branch_at(&point.id)
-                        .map(|()| self.session.clone()),
-                    BranchMode::Fork => self.session.fork_at(&point.id, &cwd, custom.as_deref()),
-                };
+                let result = self
+                    .session
+                    .branch_at(&point.id)
+                    .map(|()| self.session.clone());
                 match result {
                     Ok(mut session) => {
-                        let message = match view.mode {
-                            BranchMode::Branch => format!("Branched at: {}", point.text),
-                            BranchMode::Fork => format!("Forked at: {}", point.text),
-                        };
+                        let message = format!("Branched at: {}", point.text);
                         session
                             .append_message(ChatItem::System {
                                 name: "session".into(),
@@ -1842,8 +2067,7 @@ impl App {
         else {
             return;
         };
-        let key = providers::model_key(&provider, &id);
-        let hidden = !self.model_visibility.hidden_models.contains(&key);
+        let hidden = !self.model_visibility.model_hidden(&provider, &id);
         if let Err(error) =
             providers::set_model_hidden(&self.provider_data_dir, &provider, &id, hidden)
         {
@@ -1854,8 +2078,16 @@ impl App {
             });
         }
         self.model_visibility = providers::model_visibility(&self.provider_data_dir);
+        self.rebuild_menu_preserving_selection();
+    }
+
+    fn rebuild_menu_preserving_selection(&mut self) {
+        let selected = self.menu.as_ref().map(Menu::selected_index).unwrap_or(0);
         self.menu_key = None;
         self.sync_menu();
+        if let Some(menu) = &mut self.menu {
+            menu.select_index(selected);
+        }
     }
 
     fn select_menu(&mut self, forward: bool) {
@@ -1892,6 +2124,7 @@ impl App {
                     insertion.push(' ');
                 }
                 let cursor = start + insertion.len().saturating_sub(cursor_back);
+                self.reset_prompt_history();
                 self.editor.replace_before_cursor(start, &insertion);
                 self.editor.set_cursor(cursor);
                 self.menu = None;
@@ -1955,7 +2188,7 @@ impl App {
             self.open_tree();
         } else if command.name == "resume" {
             self.open_session_picker(false);
-        } else if command.name == "branch" || command.name == "fork" {
+        } else if command.name == "branch" {
             let points = self.session.branch_points();
             if points.is_empty() {
                 self.push_chat(ChatItem::System {
@@ -1965,33 +2198,7 @@ impl App {
                     timing: Timing::new(0, 0),
                 });
             } else {
-                let mode = if command.name == "fork" {
-                    BranchMode::Fork
-                } else {
-                    BranchMode::Branch
-                };
-                self.branch_view = Some(BranchView::open(mode, points));
-            }
-        } else if command.name == "clone" {
-            let cwd = self.session.cwd().to_owned();
-            let custom = self.session.custom_session_dir().map(Path::to_owned);
-            match self.session.clone_current(&cwd, custom.as_deref()) {
-                Ok(mut session) => {
-                    session
-                        .append_message(ChatItem::System {
-                            name: "session".into(),
-                            params: "clone".into(),
-                            body: "Session cloned.".into(),
-                            timing: Timing::new(0, 0),
-                        })
-                        .ok();
-                    self.install_session(session);
-                }
-                Err(error) => self.push_chat(ChatItem::Error {
-                    source: "session".into(),
-                    body: format!("Could not clone session: {error:#}"),
-                    timing: Timing::new(0, 0),
-                }),
+                self.branch_view = Some(BranchView::open(points));
             }
         } else if command.name == "export" {
             let markdown = self.session.markdown();
@@ -2088,9 +2295,6 @@ impl App {
                 self.menu = None;
                 self.menu_key = None;
             }
-        } else {
-            self.push_chat(commands::help());
-            self.chat_scroll.scroll_to_bottom();
         }
     }
 
@@ -2117,6 +2321,7 @@ impl App {
             });
             return;
         }
+        self.reset_prompt_history();
         self.clear_selection();
         let prompt = self.editor.take();
         let prompt = prompt.trim_end().to_owned();
@@ -2130,7 +2335,10 @@ impl App {
         let cwd = self.session.cwd().to_owned();
         let data_dir = self.provider_data_dir.clone();
         let thinking_level = self.status.thinking_level.clone();
-        let system_prompt = crate::system_prompt::build(&cwd, &data_dir, model.as_ref());
+        let system_prompt = self
+            .session
+            .compaction_system_prompt()
+            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, model.as_ref()));
         let responses = self.harness.submit_with_context(HarnessContext {
             prompt: &prompt,
             history: &history,
@@ -2159,44 +2367,6 @@ impl App {
     }
 }
 
-const COMPACTION_SYSTEM_PROMPT: &str =
-    "You summarize conversations into structured context checkpoints for another LLM.";
-const COMPACTION_RESERVE_TOKENS: u64 = 16_384;
-const KEEP_RECENT_TOKENS: u64 = 20_000;
-
-fn compaction_prompt(items: &[ChatItem]) -> String {
-    let mut conversation = String::new();
-    for item in items {
-        match item {
-            ChatItem::User(text) => conversation.push_str(&format!("User:\n{text}\n\n")),
-            ChatItem::Assistant(text) => {
-                conversation.push_str(&format!("Assistant:\n{text}\n\n"));
-            }
-            ChatItem::Thinking(text) => {
-                conversation.push_str(&format!("Thinking:\n{text}\n\n"));
-            }
-            ChatItem::System {
-                name, params, body, ..
-            } => conversation.push_str(&format!("System {name} {params}:\n{body}\n\n")),
-            ChatItem::Error { source, body, .. } => {
-                conversation.push_str(&format!("Error {source}:\n{body}\n\n"));
-            }
-            ChatItem::ToolCall {
-                id: _,
-                name,
-                arguments,
-                result,
-                ..
-            } => conversation.push_str(&format!(
-                "Tool {name}:\nArguments: {arguments}\nResult: {result}\n\n"
-            )),
-        }
-    }
-    format!(
-        "<conversation>\n{conversation}</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this exact format:\n\n## Goal\n[What is the user trying to accomplish?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements]\n\n## Progress\n### Done\n- [x] [Completed work]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Blockers, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered next actions]\n\n## Critical Context\n- [Data, paths, examples, or references needed to continue]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
-    )
-}
-
 fn thinking_levels(model: &ModelChoice) -> Vec<String> {
     if model.thinking_levels.is_empty() {
         providers::DEFAULT_THINKING_LEVELS
@@ -2205,6 +2375,27 @@ fn thinking_levels(model: &ModelChoice) -> Vec<String> {
             .collect()
     } else {
         model.thinking_levels.clone()
+    }
+}
+
+fn trim_live_tool_output(output: &mut String) {
+    const MAX_LIVE_BYTES: usize = 50 * 1024;
+    const MAX_LIVE_LINES: usize = 2_000;
+    if output.len() > MAX_LIVE_BYTES {
+        let mut start = output.len() - MAX_LIVE_BYTES;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        output.drain(..start);
+    }
+    let line_count = output.bytes().filter(|byte| *byte == b'\n').count();
+    if line_count >= MAX_LIVE_LINES
+        && let Some(start) = output
+            .match_indices('\n')
+            .nth(line_count - MAX_LIVE_LINES)
+            .map(|(index, _)| index + 1)
+    {
+        output.drain(..start);
     }
 }
 
@@ -2351,6 +2542,37 @@ mod tests {
     }
 
     #[test]
+    fn prompt_up_down_cycles_history_and_restores_the_draft() {
+        let mut app = App::new("qw".into());
+        app.chat.push(ChatItem::User("first prompt".into()));
+        app.chat.push(ChatItem::User("second prompt".into()));
+        app.editor.set_text("unfinished draft");
+
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "second prompt");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "first prompt");
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "second prompt");
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "unfinished draft");
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "unfinished draft");
+    }
+
+    #[test]
+    fn prompt_history_navigation_preserves_multiline_vertical_editing() {
+        let mut app = App::new("qw".into());
+        app.chat.push(ChatItem::User("old prompt".into()));
+        app.editor.set_text("line one\nline two");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "line one\nline two");
+        assert_eq!(app.editor.cursor(), "line one".len());
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.cursor(), "line one\nline two".len());
+    }
+
+    #[test]
     fn blank_prompts_are_not_submitted() {
         let mut app = App::new("qw".into());
         let initial_items = app.chat.len();
@@ -2490,23 +2712,21 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_filter_and_execute_help() {
+    fn slash_commands_filter_and_execute_tree() {
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/h".into()));
+        app.handle_event(Event::Paste("/tr".into()));
         app.sync_menu();
         let menu = app.menu().unwrap();
-        assert_eq!(menu.items[0].label, "/help");
+        assert_eq!(menu.items[0].label, "/tree");
         assert_eq!(menu.selected_index(), 0);
-        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.menu().unwrap().selected_index(), 0);
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.editor.is_empty());
         assert!(app.menu().is_none());
-        let ChatItem::Assistant(help) = app.chat.last().unwrap() else {
-            panic!("expected help response");
-        };
-        assert!(help.contains("| Key | Action |"));
-        assert!(help.contains("Ctrl+G"));
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::System { name, params, body, .. })
+                if name == "session" && params == "tree" && body.contains("No session entries")
+        ));
     }
 
     #[test]
@@ -2557,17 +2777,19 @@ mod tests {
             default_thinking_level: String::new(),
             apis: std::collections::BTreeMap::new(),
         };
+        let preparation = app.session.prepare_compaction(1).unwrap();
         let (sender, receiver) = mpsc::channel();
         sender
-            .send((
-                Ok(Completion {
-                    text: "checkpoint summary".into(),
-                    thinking: String::new(),
+            .send(CompactionRun {
+                outcome: Ok(CompactionOutcome {
+                    summary: "checkpoint summary".into(),
                     usage: crate::providers::Usage::default(),
-                    tool_calls: Vec::new(),
+                    details: crate::compaction::CompactionDetails::default(),
                 }),
+                preparation,
                 model,
-            ))
+                system_prompt: "system prompt".into(),
+            })
             .unwrap();
         app.status.state = SessionState::Compacting;
         app.compaction = Some(receiver);
@@ -2728,7 +2950,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_fork_clone_export_and_share_commands_work() {
+    fn branch_export_and_share_commands_work() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
         let sessions = directory.path().join("sessions");
@@ -2750,41 +2972,6 @@ mod tests {
         );
         assert!(
             !app.chat
-                .iter()
-                .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
-        );
-
-        let mut app = App::new("qw".into());
-        app.provider_data_dir = data.clone();
-        app.install_session(populated_session(&cwd, &sessions));
-        app.handle_event(Event::Paste("/fork".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        let forked = app.session.file().unwrap().to_owned();
-        assert!(forked.exists());
-        assert!(
-            app.chat
-                .iter()
-                .any(|item| matches!(item, ChatItem::User(text) if text == "one"))
-        );
-        assert!(
-            !app.chat
-                .iter()
-                .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
-        );
-
-        let mut app = App::new("qw".into());
-        app.provider_data_dir = data.clone();
-        app.install_session(populated_session(&cwd, &sessions));
-        let original = app.session.file().unwrap().to_owned();
-        app.handle_event(Event::Paste("/clone".into()));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        let cloned = app.session.file().unwrap().to_owned();
-        assert!(cloned.exists());
-        assert_ne!(cloned, original);
-        assert!(
-            app.chat
                 .iter()
                 .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
         );
@@ -3062,6 +3249,71 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_h_unhides_a_model_inside_a_hidden_provider() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog_with_models(
+            data.path(),
+            &[("alpha", "Alpha Model"), ("beta", "Beta Model")],
+            Some(128_000),
+        );
+        providers::set_provider_hidden(data.path(), "opencode-go", true).unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.show_hidden_models);
+        assert_eq!(app.menu().unwrap().items.len(), 2);
+
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::ALT));
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].label, "Beta Model");
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::ALT));
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items.len(), 2);
+        assert!(menu.items.iter().any(|item| item.label.starts_with("! ")));
+    }
+
+    #[test]
+    fn hiding_a_model_keeps_the_picker_selection_index() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog_with_models(
+            data.path(),
+            &[
+                ("alpha", "Alpha Model"),
+                ("beta", "Beta Model"),
+                ("gamma", "Gamma Model"),
+            ],
+            Some(128_000),
+        );
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.menu().unwrap().items.len(), 3);
+
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.menu().unwrap().selected_index(), 1);
+        assert_eq!(app.menu().unwrap().items[1].label, "Beta Model");
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items.len(), 2);
+        assert_eq!(menu.selected_index(), 1);
+        assert_eq!(menu.items[menu.selected_index()].label, "Gamma Model");
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::ALT));
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items.len(), 3);
+        assert_eq!(menu.selected_index(), 1);
+        assert!(menu.items[1].label.starts_with("! "));
+    }
+
+    #[test]
     fn providers_command_logs_in_and_out_with_stored_auth() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
@@ -3247,6 +3499,91 @@ mod tests {
     }
 
     #[test]
+    fn live_tool_output_updates_one_visible_item_and_persists_completion_once() {
+        let tool = |result: &str, elapsed| ChatItem::ToolCall {
+            id: "call_live".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"printf live"}"#.into(),
+            result: result.into(),
+            is_error: false,
+            timing: Timing::new(elapsed, elapsed),
+        };
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::ToolStart(tool("", 0)),
+                    StreamUpdate::ToolOutput {
+                        id: "call_live".into(),
+                        delta: "live".into(),
+                    },
+                    StreamUpdate::ToolComplete(tool("live", 40)),
+                ]),
+                done: Some(Vec::new()),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("run it".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        app.poll_harness();
+        let tools = app
+            .chat
+            .iter()
+            .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == "call_live"))
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), 1);
+        assert!(
+            matches!(tools[0], ChatItem::ToolCall { result, timing, .. } if result == "live" && timing.current == std::time::Duration::from_millis(40))
+        );
+        let persisted = app
+            .session
+            .chat_items()
+            .iter()
+            .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == "call_live"))
+            .count();
+        assert_eq!(persisted, 1);
+    }
+
+    #[test]
+    fn live_tool_timing_counts_up_and_clears_on_completion() {
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: "call_live".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5","timeout":30}"#.into(),
+            result: String::new(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        }]);
+        app.live_tool_start = Some((
+            "call_live".into(),
+            std::time::Instant::now() - std::time::Duration::from_millis(1_234),
+        ));
+        app.tick_live_tool();
+        let timing = match &app.chat[0] {
+            ChatItem::ToolCall { timing, .. } => *timing,
+            _ => unreachable!(),
+        };
+        assert!(timing.current >= std::time::Duration::from_millis(1_200));
+
+        app.complete_live_tool(ChatItem::ToolCall {
+            id: "call_live".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5","timeout":30}"#.into(),
+            result: "done".into(),
+            is_error: false,
+            timing: Timing::new(1_500, 1_500),
+        });
+        assert!(app.live_tool_start.is_none());
+        assert!(matches!(
+            &app.chat[0],
+            ChatItem::ToolCall { timing, .. } if timing.current == std::time::Duration::from_millis(1_500)
+        ));
+    }
+
+    #[test]
     fn ctrl_o_toggles_tool_content() {
         let mut app = App::new("qw".into());
         assert!(!app.show_tool_content);
@@ -3283,7 +3620,7 @@ mod tests {
     #[test]
     fn arrows_move_the_prompt_cursor_while_the_command_menu_is_open() {
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/h".into()));
+        app.handle_event(Event::Paste("/t".into()));
         app.sync_menu();
         assert!(app.menu().is_some());
         app.handle_event(key(KeyCode::Left, KeyModifiers::NONE));
@@ -3361,7 +3698,7 @@ mod tests {
                     }),
                 ]),
                 done: Some(vec![
-                    ChatItem::Thinking("planning".into()),
+                    ChatItem::Thinking(crate::chat::Thinking::new("planning")),
                     ChatItem::Assistant("finished".into()),
                 ]),
                 running: false,
@@ -3383,11 +3720,9 @@ mod tests {
             .position(|item| matches!(item, ChatItem::Assistant(text) if text == "finished"))
             .unwrap();
         assert!(tool < answer);
-        assert!(
-            app.chat
-                .iter()
-                .any(|item| { matches!(item, ChatItem::Thinking(text) if text == "planning") })
-        );
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::Thinking(thinking) if thinking.text == "planning")
+        }));
         assert!(app.session.chat_items().iter().any(|item| {
             matches!(item, ChatItem::ToolCall { name, timing, .. } if name == "bash" && timing.current == std::time::Duration::from_millis(120))
         }));

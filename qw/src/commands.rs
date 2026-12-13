@@ -1,5 +1,3 @@
-use crate::chat::ChatItem;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommand {
     pub name: &'static str,
@@ -7,10 +5,6 @@ pub struct SlashCommand {
 }
 
 pub const COMMANDS: &[SlashCommand] = &[
-    SlashCommand {
-        name: "help",
-        description: "Show keybindings",
-    },
     SlashCommand {
         name: "tree",
         description: "Browse the session tree",
@@ -38,14 +32,6 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "branch",
         description: "Branch at an earlier prompt",
-    },
-    SlashCommand {
-        name: "fork",
-        description: "Fork a session at an earlier prompt",
-    },
-    SlashCommand {
-        name: "clone",
-        description: "Clone the current session",
     },
     SlashCommand {
         name: "export",
@@ -76,58 +62,17 @@ pub fn candidates(editor_text: &str) -> Vec<&'static SlashCommand> {
         .collect()
 }
 
-pub fn help() -> ChatItem {
-    ChatItem::Assistant(HELP_MARKDOWN.into())
-}
-
-const HELP_MARKDOWN: &str = r#"| Key | Action |
-|:-----|:-------|
-| Enter | Submit prompt |
-| Shift+Enter | Insert newline |
-| Ctrl+G | Open external editor |
-| Ctrl+C | Clear input, cancel model, or quit |
-| Esc | Toggle session tree |
-| Ctrl+A / Ctrl+E | Move to prompt line start / end |
-| Ctrl+U | Clear prompt |
-| Ctrl+K | Delete current prompt line |
-| Ctrl+Left / Ctrl+Right | Move by word |
-| Alt+Backspace | Delete previous word |
-| PageUp / PageDown | Scroll chat by page, or move five items in a list |
-| Ctrl+PageUp / Ctrl+PageDown | Previous / next user prompt |
-| Home / End | Jump to chat top / bottom |
-| Mouse wheel | Scroll one chat line |
-| Left mouse drag | Select chat text |
-| Ctrl+X | Copy selected text |
-| Ctrl+T | Toggle thinking traces |
-| Ctrl+O | Expand / collapse tool results |
-| Shift+Tab | Cycle thinking level |
-| /help | Show this table |
-| /tree | Browse and jump between user queries |
-| /models | Select a model (Ctrl+S saves it as the default) |
-| /resume | Resume a saved session |
-| /new | Start a new session |
-| /clear | Start a new root in the current session |
-| /name <name> | Name the current session |
-| /branch | Branch at an earlier prompt |
-| /fork | Fork into a new session at an earlier prompt |
-| /clone | Clone the current session |
-| /export | Export the session as Markdown |
-| /compact | Compact the conversation into a checkpoint |
-| /share | Copy the session Markdown |
-| /providers | Manage provider login, auth, and cached endpoints |
-| @ | Fuzzy-search and mention a project file |
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn filters_commands_and_help_contains_keybindings() {
-        assert_eq!(candidates("/").len(), 14);
-        assert_eq!(candidates("/he")[0].name, "help");
+    fn filters_available_commands() {
+        assert_eq!(candidates("/").len(), 11);
+        assert_eq!(candidates("/tr")[0].name, "tree");
+        assert!(candidates("/he").is_empty());
+        assert!(candidates("/fork").is_empty());
+        assert!(candidates("/clone").is_empty());
         assert!(candidates("/other").is_empty());
-        assert!(HELP_MARKDOWN.contains("| Key | Action |"));
-        assert!(HELP_MARKDOWN.contains("Ctrl+O"));
     }
 }

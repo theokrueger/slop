@@ -7,14 +7,15 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, BranchMode, BranchView, ProviderView, SessionView};
+use crate::app::{App, BranchView, ProviderView, SessionView};
 use crate::chat::{ChatItem, ChatLog, ChatSelection, Timing};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::{SPINNER_FRAMES, SessionState, Status};
 use crate::menu::Menu;
 use crate::theme::Theme;
-use crate::tree::TreeView;
+use crate::tree::{FlatTreeEntry, TreeEntryKind, TreeView};
 
+const MAX_TOOL_OUTPUT_LINES: usize = 15;
 const MAX_PROMPT_HEIGHT: u16 = 7;
 const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
@@ -211,10 +212,7 @@ fn draw_branches(frame: &mut Frame<'_>, area: Rect, view: &BranchView, theme: &T
     frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
-    let title = match view.mode {
-        BranchMode::Branch => "branch at prompt",
-        BranchMode::Fork => "fork session at prompt",
-    };
+    let title = "branch at prompt";
     frame.render_widget(
         Paragraph::new(title).style(
             Style::default()
@@ -227,10 +225,7 @@ fn draw_branches(frame: &mut Frame<'_>, area: Rect, view: &BranchView, theme: &T
     if area.height < 2 {
         return;
     }
-    let action = match view.mode {
-        BranchMode::Branch => "branch",
-        BranchMode::Fork => "fork",
-    };
+    let action = "branch";
     frame.render_widget(
         Paragraph::new(format!("up/down move | enter {action} | esc close"))
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
@@ -449,8 +444,19 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
     frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
+    let selected = view.selected.min(view.entries.len().saturating_sub(1));
+    let filter = if view.show_tools() { "" } else { " [no-tools]" };
+    let position = if view.entries.is_empty() {
+        0
+    } else {
+        selected + 1
+    };
     frame.render_widget(
-        Paragraph::new(format!("session tree ({} entries)", view.entries.len())).style(
+        Paragraph::new(format!(
+            "Session Tree ({position}/{}){filter}",
+            view.entries.len()
+        ))
+        .style(
             Style::default()
                 .fg(theme.accent)
                 .bg(theme.bg)
@@ -459,7 +465,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("move | space fold | tab tools | enter open | esc close")
+        Paragraph::new("up/down move | space fold | tab tools | enter open | esc close")
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
@@ -484,7 +490,6 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
         return;
     }
 
-    let selected = view.selected.min(view.entries.len() - 1);
     if selected < view.scroll {
         view.scroll = selected;
     }
@@ -501,37 +506,37 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
         .take(height)
         .enumerate()
     {
-        let style = if index == selected {
+        let is_selected = index == selected;
+        let style = if is_selected {
             Style::default().fg(theme.fg).bg(theme.menu_selection)
         } else {
             normal
         };
-        let muted = Style::default()
-            .fg(theme.fg_light)
-            .bg(style.bg.unwrap_or(theme.bg));
-        let fold = if entry.has_children {
-            if entry.collapsed { "[+] " } else { "[-] " }
+        let muted = Style::default().fg(theme.fg_light);
+        let text_style = if is_selected {
+            style.add_modifier(Modifier::BOLD)
         } else {
-            "    "
+            style
         };
-        let line = ellipsize_line(
-            Line::from(vec![
-                Span::styled(if index == selected { "> " } else { "  " }, style),
-                Span::styled("  ".repeat(entry.depth), muted),
-                Span::styled(fold, muted),
-                Span::styled(if entry.is_leaf { "* " } else { "  " }, style),
-                Span::styled(
-                    entry.preview.clone(),
-                    if entry.italic {
-                        style.add_modifier(Modifier::ITALIC)
-                    } else {
-                        style
-                    },
-                ),
-            ]),
-            area.width as usize,
-            theme.fg_light,
-        );
+        let mut spans = vec![
+            Span::styled(
+                if is_selected { "› " } else { "  " },
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(style.bg.unwrap_or(theme.bg)),
+            ),
+            Span::styled(tree_prefix(entry, view.multiple_roots()), muted),
+        ];
+        if entry.on_active_path {
+            spans.push(Span::styled(
+                "• ",
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(style.bg.unwrap_or(theme.bg)),
+            ));
+        }
+        spans.extend(tree_entry_spans(entry, text_style, muted, theme));
+        let line = ellipsize_line(Line::from(spans), area.width as usize, theme.fg_light);
         frame.render_widget(
             Paragraph::new(line).style(style),
             Rect {
@@ -541,6 +546,65 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
             },
         );
     }
+}
+
+fn tree_prefix(entry: &FlatTreeEntry, multiple_roots: bool) -> String {
+    let display_depth = if multiple_roots {
+        entry.depth.saturating_sub(1)
+    } else {
+        entry.depth
+    };
+    let connector_displayed = entry.show_connector && !entry.is_virtual_root_child;
+    let connector_position = connector_displayed.then(|| display_depth.saturating_sub(1));
+    let mut chars = vec![' '; display_depth * 3];
+    for level in 0..display_depth {
+        if let Some(gutter) = entry.gutters.iter().find(|gutter| gutter.position == level) {
+            if gutter.show {
+                chars[level * 3] = '│';
+            }
+        } else if connector_position == Some(level) {
+            chars[level * 3] = if entry.is_last { '└' } else { '├' };
+            chars[level * 3 + 1] = if entry.collapsed {
+                '⊞'
+            } else if entry.has_children {
+                '⊟'
+            } else {
+                '─'
+            };
+        }
+    }
+    let mut prefix = chars.into_iter().collect::<String>();
+    if entry.collapsed && !connector_displayed {
+        prefix.push_str("⊞ ");
+    }
+    prefix
+}
+
+fn tree_entry_spans(
+    entry: &FlatTreeEntry,
+    text_style: Style,
+    muted: Style,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let accent = Style::default().fg(theme.accent);
+    let (label, preview, label_style) = match entry.kind {
+        TreeEntryKind::User => ("user: ", entry.preview.clone(), accent),
+        TreeEntryKind::Assistant => ("assistant: ", entry.preview.clone(), accent),
+        TreeEntryKind::Tool => ("[", format!("{}]", entry.preview), muted),
+        TreeEntryKind::System => ("[system: ", format!("{}]", entry.preview), muted),
+        TreeEntryKind::Error => ("[error: ", format!("{}]", entry.preview), muted),
+        TreeEntryKind::Compaction => ("[compaction: ", format!("{}]", entry.preview), accent),
+        TreeEntryKind::Model => ("[model: ", format!("{}]", entry.preview), muted),
+        TreeEntryKind::ThinkingLevel => ("[thinking: ", format!("{}]", entry.preview), muted),
+        TreeEntryKind::SessionInfo => ("[title: ", format!("{}]", entry.preview), muted),
+        TreeEntryKind::Thinking | TreeEntryKind::Other => ("", entry.preview.clone(), muted),
+    };
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(label.to_owned(), label_style));
+    }
+    spans.push(Span::styled(preview, text_style));
+    spans
 }
 
 struct ChatLine {
@@ -868,8 +932,8 @@ fn extend_chat_layout(
             ChatItem::Assistant(text) => {
                 item_lines.extend(crate::highlight::markdown_lines(text, theme));
             }
-            ChatItem::Thinking(text) => {
-                item_lines.extend(text.split('\n').map(|text| {
+            ChatItem::Thinking(thinking) => {
+                item_lines.extend(thinking.text.split('\n').map(|text| {
                     Line::from(Span::styled(
                         text.to_owned(),
                         Style::default()
@@ -917,15 +981,23 @@ fn extend_chat_layout(
                 is_error: _,
                 timing,
             } => {
-                counter = Some(format_timing(*timing));
+                counter = Some(format_tool_timing(*timing, arguments));
                 if name == "bash" {
                     item_lines.push(styled_heading("$", &bash_command(arguments), theme));
                 } else {
                     item_lines.push(styled_heading(name, arguments, theme));
                 }
-                if show_tool_content {
+                if show_tool_content && !result.is_empty() {
                     let output = result.trim_end_matches(['\n', '\r']);
-                    item_lines.extend(output.split('\n').map(|text| {
+                    let lines = output.split('\n').collect::<Vec<_>>();
+                    let omitted = lines.len().saturating_sub(MAX_TOOL_OUTPUT_LINES);
+                    if omitted > 0 {
+                        item_lines.push(Line::from(Span::styled(
+                            format!("... ({omitted} earlier lines)"),
+                            Style::default().fg(theme.fg_light),
+                        )));
+                    }
+                    item_lines.extend(lines[omitted..].iter().map(|text| {
                         Line::from(Span::styled(
                             text.trim_end_matches('\r').to_owned(),
                             Style::default().fg(theme.fg_light),
@@ -1029,15 +1101,19 @@ fn bash_command(arguments: &str) -> String {
         .as_ref()
         .and_then(|value| value["command"].as_str().map(str::to_owned))
         .unwrap_or_else(|| arguments.to_owned());
-    let mut heading = command.replace(['\n', '\r', '\t'], " ");
-    if let Some(timeout) = value
-        .as_ref()
+    command.replace(['\n', '\r', '\t'], " ")
+}
+
+fn format_tool_timing(timing: Timing, arguments: &str) -> String {
+    let elapsed = format_duration(timing.current);
+    match serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
         .and_then(|value| value["timeout"].as_f64())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
     {
-        heading.push_str(&format!(" (timeout {timeout}s)"));
+        Some(timeout) => format!("{elapsed}/{timeout}s"),
+        None => elapsed,
     }
-    heading
 }
 
 fn timed_counter(timing: Timing) -> Option<String> {
@@ -1991,7 +2067,7 @@ mod tests {
                 id: String::new(),
                 is_error: false,
                 name: "bash".into(),
-                arguments: "x".into(),
+                arguments: r#"{"command":"sleep 1","timeout":5}"#.into(),
                 result: "done".into(),
                 timing: Timing::new(100, 5_000),
             },
@@ -2008,8 +2084,30 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(row(&terminal, 0).ends_with("0.1s/5.0s"));
+        assert!(row(&terminal, 0).ends_with("0.1s/5s"));
+        assert!(!row(&terminal, 0).contains("(timeout"));
         assert!(row(&terminal, 1).ends_with("1.0s/10.0s"));
+    }
+
+    #[test]
+    fn tool_counter_shows_only_elapsed_without_a_timeout() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
+            name: "bash".into(),
+            arguments: r#"{"command":"pwd"}"#.into(),
+            result: "done".into(),
+            timing: Timing::new(1_200, 1_200),
+        }]);
+        let backend = TestBackend::new(30, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 0).ends_with("1.2s"));
+        assert!(!row(&terminal, 0).contains("(timeout"));
     }
 
     #[test]
@@ -2102,7 +2200,8 @@ mod tests {
             .map(|y| row(&terminal, y))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(all.contains("with many"));
+        assert!(all.contains("many"));
+        assert!(all.contains("arguments"));
         assert!(all.contains("expanded result"));
     }
 
@@ -2374,7 +2473,7 @@ third"
         app.show_thinking = true;
         app.set_chat(vec![
             ChatItem::User("question".into()),
-            ChatItem::Thinking("reasoning".into()),
+            ChatItem::Thinking(crate::chat::Thinking::new("reasoning")),
             ChatItem::Assistant("answer".into()),
             ChatItem::User("follow up".into()),
         ]);
@@ -2400,7 +2499,9 @@ third"
     fn hidden_thinking_traces_are_not_rendered() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.set_chat(vec![ChatItem::Thinking("secret reasoning".into())]);
+        app.set_chat(vec![ChatItem::Thinking(crate::chat::Thinking::new(
+            "secret reasoning",
+        ))]);
         app.show_thinking = false;
         let backend = TestBackend::new(40, 6);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2569,48 +2670,84 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(row(&terminal, 0).contains("session tree (3 entries)"));
-        assert!(row(&terminal, 1).contains("first prompt"));
-        assert!(row(&terminal, 2).contains("answer"));
-        assert!(row(&terminal, 3).contains("second prompt"));
+        assert!(row(&terminal, 0).contains("Session Tree (3/3)"));
+        assert!(row(&terminal, 1).contains("user: first prompt"));
+        assert!(row(&terminal, 2).contains("assistant: answer"));
+        assert!(row(&terminal, 3).contains("user: second prompt"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 3)).unwrap().bg,
             theme.menu_selection
         );
         assert!(
-            !terminal
-                .backend()
-                .buffer()
-                .cell((10, 1))
-                .unwrap()
-                .modifier
-                .contains(Modifier::ITALIC)
-        );
-        assert!(
             terminal
-                .backend()
-                .buffer()
-                .cell((10, 2))
-                .unwrap()
-                .modifier
-                .contains(Modifier::ITALIC)
-        );
-        assert!(
-            !terminal
                 .backend()
                 .buffer()
                 .cell((10, 3))
                 .unwrap()
                 .modifier
-                .contains(Modifier::ITALIC)
+                .contains(Modifier::BOLD)
         );
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .cell((10, 2))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn tree_view_draws_connectors_and_the_active_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = crate::session::SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("root".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("root answer".into()))
+            .unwrap();
+        let root = session.tree().remove(0).entry.id;
+        session.branch_at(&root).unwrap();
+        session
+            .append_message(ChatItem::User("fork".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("fork answer".into()))
+            .unwrap();
+
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+        app.handle_event(Event::Paste("/tree".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("Session Tree (3/4)"));
+        assert!(row(&terminal, 1).contains("user: root"));
+        assert!(row(&terminal, 2).contains("├⊟"));
+        assert!(row(&terminal, 2).contains("• user: fork"));
+        assert!(row(&terminal, 3).contains("│"));
+        assert!(row(&terminal, 3).contains("• assistant: fork answer"));
+        assert!(row(&terminal, 4).contains("└─"));
+        assert!(row(&terminal, 4).contains("assistant: root answer"));
     }
 
     #[test]
     fn slash_command_menu_appears_and_disappears_with_filter() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/h".into()));
+        app.handle_event(Event::Paste("/t".into()));
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2621,8 +2758,8 @@ third"
         let commands_header = terminal.backend().buffer().cell((0, 8)).unwrap();
         assert_eq!(commands_header.fg, theme.fg);
         assert_eq!(commands_header.bg, theme.status_bg);
-        assert!(row(&terminal, 9).contains("/help"));
-        assert!(row(&terminal, 9).contains("Show keybindings"));
+        assert!(row(&terminal, 9).contains("/tree"));
+        assert!(row(&terminal, 9).contains("Browse the session tree"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 9)).unwrap().bg,
             theme.menu_selection
@@ -2663,9 +2800,9 @@ third"
             .unwrap();
 
         assert_eq!(row(&terminal, 3).trim(), "commands");
-        assert!(row(&terminal, 4).contains("/help"));
-        assert!(row(&terminal, 13).contains("/clone"));
-        assert!(!row(&terminal, 14).contains("/export"));
+        assert!(row(&terminal, 4).contains("/tree"));
+        assert!(row(&terminal, 13).contains("/share"));
+        assert!(!row(&terminal, 14).contains("/providers"));
     }
 
     #[test]
@@ -2835,6 +2972,36 @@ third"
         assert_eq!(row(&terminal, 1).trim_end(), "one");
         assert_eq!(row(&terminal, 2).trim_end(), "two");
         assert!(row(&terminal, 3).trim().is_empty());
+    }
+
+    #[test]
+    fn expanded_tool_output_shows_only_the_last_fifteen_lines() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.show_tool_content = true;
+        let result = (0..20)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"print lines"}"#.into(),
+            result,
+            is_error: false,
+            timing: Timing::new(10, 10),
+        }]);
+        let backend = TestBackend::new(40, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("$ print lines"));
+        assert_eq!(row(&terminal, 1).trim(), "... (5 earlier lines)");
+        assert_eq!(row(&terminal, 2).trim(), "line 5");
+        assert_eq!(row(&terminal, 16).trim(), "line 19");
+        assert!(row(&terminal, 17).trim().is_empty());
     }
 
     #[test]

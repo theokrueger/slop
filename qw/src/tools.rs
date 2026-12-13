@@ -62,24 +62,35 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
-    execute_inner(call, environment, None)
+    execute_inner(call, environment, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn execute_cancellable(
     call: &ToolCall,
     environment: &ToolEnvironment<'_>,
     cancelled: &AtomicBool,
 ) -> ToolResult {
-    execute_inner(call, environment, Some(cancelled))
+    execute_inner(call, environment, Some(cancelled), None)
+}
+
+pub(crate) fn execute_cancellable_streaming(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: &AtomicBool,
+    on_output: &mut dyn FnMut(&str),
+) -> ToolResult {
+    execute_inner(call, environment, Some(cancelled), Some(on_output))
 }
 
 fn execute_inner(
     call: &ToolCall,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
+    on_output: Option<&mut dyn FnMut(&str)>,
 ) -> ToolResult {
     match call.name.as_str() {
-        "bash" => bash(call, environment, cancelled),
+        "bash" => bash(call, environment, cancelled, on_output),
         other => ToolResult {
             output: format!("Unknown tool: {other}"),
             is_error: true,
@@ -118,6 +129,7 @@ fn bash(
     call: &ToolCall,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
+    on_output: Option<&mut dyn FnMut(&str)>,
 ) -> ToolResult {
     let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
         Ok(arguments) => arguments,
@@ -144,7 +156,7 @@ fn bash(
         };
     };
 
-    run(command, timeout, environment, cancelled)
+    run(command, timeout, environment, cancelled, on_output)
 }
 
 struct ExitInfo {
@@ -157,6 +169,7 @@ fn run(
     timeout: Option<Timeout>,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
+    mut on_output: Option<&mut dyn FnMut(&str)>,
 ) -> ToolResult {
     if !environment.cwd.exists() {
         return ToolResult {
@@ -231,7 +244,12 @@ fn run(
         loop {
             match receiver.try_recv() {
                 Ok(StreamMessage::Data(data)) => {
-                    output.append(&data);
+                    let decoded = output.append(&data);
+                    if !decoded.is_empty()
+                        && let Some(on_output) = on_output.as_deref_mut()
+                    {
+                        on_output(&decoded);
+                    }
                     last_activity = Instant::now();
                 }
                 Ok(StreamMessage::End) => streams_ended += 1,
@@ -294,7 +312,12 @@ fn run(
         } else {
             match receiver.recv_timeout(POLL_INTERVAL) {
                 Ok(StreamMessage::Data(data)) => {
-                    output.append(&data);
+                    let decoded = output.append(&data);
+                    if !decoded.is_empty()
+                        && let Some(on_output) = on_output.as_deref_mut()
+                    {
+                        on_output(&decoded);
+                    }
                     last_activity = Instant::now();
                 }
                 Ok(StreamMessage::End) => streams_ended += 1,
@@ -313,7 +336,12 @@ fn run(
         at: Instant::now(),
     });
 
-    output.finish();
+    let trailing = output.finish();
+    if !trailing.is_empty()
+        && let Some(on_output) = on_output
+    {
+        on_output(&trailing);
+    }
     output.close_temp_file();
     let snapshot = output.snapshot();
 
@@ -518,9 +546,9 @@ impl OutputAccumulator {
         }
     }
 
-    fn append(&mut self, data: &[u8]) {
+    fn append(&mut self, data: &[u8]) -> String {
         if self.finished {
-            return;
+            return String::new();
         }
         self.total_raw_bytes += data.len();
         let text = self.decoder.decode(data);
@@ -533,11 +561,12 @@ impl OutputAccumulator {
         } else if !data.is_empty() {
             self.raw_chunks.push(data.to_vec());
         }
+        text
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> String {
         if self.finished {
-            return;
+            return String::new();
         }
         self.finished = true;
         let text = self.decoder.finish();
@@ -545,6 +574,7 @@ impl OutputAccumulator {
         if self.should_use_temp_file() {
             self.ensure_temp_file();
         }
+        text
     }
 
     fn close_temp_file(&mut self) {
@@ -1042,6 +1072,38 @@ mod tests {
         let result = run_bash(directory.path(), r#"{"command":"printf hello"}"#);
         assert!(!result.is_error);
         assert!(result.output.contains("hello"));
+    }
+
+    #[test]
+    fn bash_streams_output_chunks_before_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "test",
+            session_file: None,
+            provider: "test",
+            model: "test",
+            thinking_level: "",
+        };
+        let call = ToolCall {
+            id: "call_stream".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"printf first; sleep 0.05; printf second"}"#.into(),
+        };
+        let mut chunks = Vec::new();
+        let result = execute_cancellable_streaming(
+            &call,
+            &environment,
+            &AtomicBool::new(false),
+            &mut |chunk| chunks.push(chunk.to_owned()),
+        );
+        assert!(!result.is_error);
+        assert_eq!(chunks.concat(), "firstsecond");
+        assert!(
+            chunks.len() >= 2,
+            "expected live output chunks, got {chunks:?}"
+        );
     }
 
     #[test]

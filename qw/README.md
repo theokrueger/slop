@@ -10,16 +10,19 @@ cargo run
 ## Commands
 
 Start a prompt with `/` to show filtered slash commands. Use Up/Down to select
-and Enter to run. `/help` renders the keybindings as a Markdown table. `/tree`
-opens the full session tree: Up/Down move, Space folds a branch, Tab shows or
-hides tool calls, and Enter navigates there. Thinking entries are omitted.
-Selecting a user message moves to its parent and puts the text back in the editor.
+and Enter to run. `/tree`
+opens the full session tree with pi-style connectors, role labels, and an active
+path marker. Up/Down move, Space folds a branch, Tab toggles the no-tools view,
+and Enter navigates there. Thinking, usage, model, thinking-level, and session
+name entries are hidden by default. Selecting a user message moves to its parent
+and puts the text back in the editor.
 
 `/models` opens the cached model picker. Enter selects a model for the session;
 Ctrl+S saves it as the default. Ctrl+H hides or unhides the selected model, and
-Alt+H includes or excludes hidden models in the list. Hidden entries are marked
-with `!`. If every model is hidden, the picker reveals them automatically so
-they can be restored.
+Alt+H includes or excludes hidden models in the list. Unhiding a model whose
+provider is hidden makes just that model visible; showing the provider clears
+those individual overrides. Hidden entries are marked with `!`. If every model
+is hidden, the picker reveals them automatically so they can be restored.
 
 `/providers` manages provider credentials, catalogs, and visibility: Up/Down
 select, Enter logs in, `h` hides or shows that provider's models in `/models`,
@@ -34,10 +37,17 @@ all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
 session or permanently deletes an archived one. Esc or Ctrl+C closes the picker.
 Enter restores an archive before resuming it. `/new` starts a fresh session, and `/name <name>` names the current
 one. `/clear` resets the leaf so the next prompt becomes a new root in the same
-session. `/branch` continues from an earlier prompt in the same file; `/fork`
-copies that point into a new file. `/clone` copies the current session.
+session. `/branch` continues from an earlier prompt in the same file.
 `/compact` summarizes older context into a checkpoint and also runs automatically
-near the model's context limit. `/export` writes a Markdown transcript under the
+near the model's context limit. Compaction follows pi: it cuts at a user or
+assistant turn boundary in the already-compacted projection, retains roughly the
+last 20k estimated tokens, and summarizes only the messages that will be
+dropped. If the cut splits a turn, the request is summarized separately with a
+turn-prefix checkpoint. A previous checkpoint is updated rather than
+re-summarized, thinking is omitted from the summarization transcript, tool
+results are truncated, and the checkpoint records read and modified files and
+the system-prompt state at the boundary.
+`/export` writes a Markdown transcript under the
 qw data directory; `/share` copies it to the clipboard. Left/Right still move
 through the prompt while a command menu is open, and the prompt cursor remains
 visible.
@@ -51,6 +61,7 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 - **Enter**: submit the prompt to the selected model
 - **Shift+Enter**: insert a newline
 - **Ctrl+G**: edit the prompt in the configured external editor
+- **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
 - **Esc**: toggle the session tree (or close the active completion menu)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
@@ -87,7 +98,11 @@ provider does not advertise them. When a model is selected, the current level is
 coerced to the model's default or nearest available level. The client chooses
 the model's Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, or
 Gemini GenerateContent family, adds the provider's session header, and inserts the
-assistant text into the chat and session history. Provider usage updates the
+assistant text and thinking into the chat and session history. Thinking blocks
+keep their provider replay metadata and are sent back on later turns to the
+model that produced them: Anthropic thinking/signature blocks, Chat Completions
+reasoning fields, Responses reasoning items, and Gemini thought parts. Thinking
+from a different model is dropped, matching pi. Provider usage updates the
 TPS display (output tokens / request time), context used, and session cost
 using the cached base per-million-token rates. Chat Completions, Anthropic
 Messages, OpenAI Responses, and Gemini GenerateContent stream native deltas
@@ -124,13 +139,17 @@ stream in, and reports nonzero exits as tool errors. The timeout is optional
 with no default: a positive number of seconds, rejected outright if non-finite,
 not positive, or above 2147483.647. Output is capped at the last 2000 lines or
 50KB; when truncated, the footer reports the shown line range and the full
-output is saved under `~/.local/share/qw/tool-output/`. A command that is
-aborted reports `Command aborted`, and a timeout reports
-`Command timed out after <seconds> seconds`. Tool calls are committed to the
-chat immediately after each command finishes, with their elapsed timer, before
-the model's next response. Bash entries render as `$ <command>` with an
-optional `(timeout <seconds>s)` suffix and use the error background when the
-command exits nonzero; the loop runs up to 20 rounds. Tools expose
+output is saved under `~/.local/share/qw/tool-output/`. Tool calls appear in the
+chat as execution starts; with detailed tool output enabled, stdout/stderr is
+shown incrementally while the command runs, and expanded logs display only the
+last 15 lines with an omitted-line count. The completed output is persisted
+once the command finishes. A command that is aborted reports `Command aborted`,
+and a timeout reports `Command timed out after <seconds> seconds`. Tool calls
+show a right-aligned counter: `elapsed/timeout` when a timeout is set, or just
+the elapsed time when none is. The elapsed side counts up while the command
+runs, and the right side is the command's configured timeout. Bash entries
+render as `$ <command>` and use the error
+background when the command exits nonzero; the loop runs up to 20 rounds. Tools expose
 `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
 `PI_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run.
@@ -150,7 +169,7 @@ available so project paths containing hyphens remain intact. Explicit permanent
 deletion of an archived session is available from the picker. Entering an
 archived session restores it to the live directory and resumes it. Messages,
 model changes, thinking levels, and session names are restored on resume. Branch
-points reuse the stored tree, so branching and forking never rewrite earlier
+points reuse the stored tree, so branching never rewrites earlier
 entries.
 
 Startup flags:

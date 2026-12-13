@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::chat::{ChatItem, Timing};
+use crate::chat::{ChatItem, Thinking, Timing};
 use crate::providers::{self, ChatMessage, ModelChoice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +122,9 @@ pub enum StreamUpdate {
     Text(String),
     Thinking(String),
     Item(ChatItem),
+    ToolStart(ChatItem),
+    ToolOutput { id: String, delta: String },
+    ToolComplete(ChatItem),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -218,6 +221,9 @@ enum LiveEvent {
     Text(String),
     Thinking(String),
     Item(ChatItem),
+    ToolStart(ChatItem),
+    ToolOutput { id: String, delta: String },
+    ToolComplete(ChatItem),
     Done(LiveRun, Duration, ModelChoice),
 }
 
@@ -256,7 +262,7 @@ impl Harness for LiveHarness {
                 timing: Timing::new(0, 0),
             }];
         };
-        let messages = history_messages(context.history);
+        let messages = history_messages(context.history, model);
         let model = model.clone();
         let session_id = context.session_id.to_owned();
         let session_file = context.session_file.map(Path::to_owned);
@@ -330,7 +336,12 @@ impl Harness for LiveHarness {
                             .saturating_add(completion.usage.cache_write_tokens);
                         if completion.tool_calls.is_empty() {
                             if !completion.thinking.trim().is_empty() {
-                                items.push(ChatItem::Thinking(completion.thinking.clone()));
+                                items.push(ChatItem::Thinking(Thinking::with_replay(
+                                    completion.thinking.clone(),
+                                    completion.thinking_signature.clone(),
+                                    model.provider.clone(),
+                                    model.id.clone(),
+                                )));
                             }
                             if !completion.text.trim().is_empty() {
                                 items.push(ChatItem::Assistant(completion.text.clone()));
@@ -345,7 +356,12 @@ impl Harness for LiveHarness {
                         }
                         if !completion.thinking.trim().is_empty() {
                             let _ = sender.send(LiveEvent::Item(ChatItem::Thinking(
-                                completion.thinking.clone(),
+                                Thinking::with_replay(
+                                    completion.thinking.clone(),
+                                    completion.thinking_signature.clone(),
+                                    model.provider.clone(),
+                                    model.id.clone(),
+                                ),
                             )));
                         }
                         if !completion.text.trim().is_empty() {
@@ -353,19 +369,38 @@ impl Harness for LiveHarness {
                                 completion.text.clone(),
                             )));
                         }
-                        messages.push(ChatMessage::assistant_tools(
+                        messages.push(ChatMessage::assistant_tools_with_thinking(
                             completion.text.clone(),
+                            completion.thinking.clone(),
+                            completion.thinking_signature.clone(),
                             completion.tool_calls.clone(),
                         ));
                         for call in completion.tool_calls {
                             let tool_started = Instant::now();
-                            let result = crate::tools::execute_cancellable(
+                            let _ = sender.send(LiveEvent::ToolStart(ChatItem::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                                result: String::new(),
+                                is_error: false,
+                                timing: Timing::new(0, 0),
+                            }));
+                            let output_sender = sender.clone();
+                            let output_id = call.id.clone();
+                            let mut on_output = move |delta: &str| {
+                                let _ = output_sender.send(LiveEvent::ToolOutput {
+                                    id: output_id.clone(),
+                                    delta: delta.to_owned(),
+                                });
+                            };
+                            let result = crate::tools::execute_cancellable_streaming(
                                 &call,
                                 &environment,
                                 &worker_cancellation,
+                                &mut on_output,
                             );
                             let elapsed = tool_started.elapsed();
-                            let _ = sender.send(LiveEvent::Item(ChatItem::ToolCall {
+                            let _ = sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
                                 arguments: call.arguments.clone(),
@@ -413,6 +448,9 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::Text(text)) => Some(StreamUpdate::Text(text)),
             Ok(LiveEvent::Thinking(text)) => Some(StreamUpdate::Thinking(text)),
             Ok(LiveEvent::Item(item)) => Some(StreamUpdate::Item(item)),
+            Ok(LiveEvent::ToolStart(item)) => Some(StreamUpdate::ToolStart(item)),
+            Ok(LiveEvent::ToolOutput { id, delta }) => Some(StreamUpdate::ToolOutput { id, delta }),
+            Ok(LiveEvent::ToolComplete(item)) => Some(StreamUpdate::ToolComplete(item)),
             Ok(LiveEvent::Done(run, elapsed, model)) => {
                 self.pending = Some((run, elapsed, Some(model)));
                 self.receiver = None;
@@ -499,16 +537,39 @@ fn provider_error_item(error: &anyhow::Error) -> ChatItem {
     }
 }
 
-fn history_messages(history: &[ChatItem]) -> Vec<ChatMessage> {
+fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
+    let mut pending_thinking = String::new();
+    let mut pending_signature: Option<String> = None;
     let mut index = 0;
     while index < history.len() {
         match &history[index] {
+            ChatItem::Thinking(thinking) => {
+                if thinking.is_from(&model.provider, &model.id) {
+                    if !thinking.text.trim().is_empty() {
+                        if !pending_thinking.is_empty() {
+                            pending_thinking.push_str("\n\n");
+                        }
+                        pending_thinking.push_str(&thinking.text);
+                        if thinking.signature.is_some() {
+                            pending_signature = thinking.signature.clone();
+                        }
+                    }
+                } else {
+                    pending_thinking.clear();
+                    pending_signature = None;
+                }
+                index += 1;
+            }
             ChatItem::User(text) => {
+                pending_thinking.clear();
+                pending_signature = None;
                 messages.push(ChatMessage::user(text.clone()));
                 index += 1;
             }
             ChatItem::Assistant(text) => {
+                let thinking = std::mem::take(&mut pending_thinking);
+                let signature = pending_signature.take();
                 let mut calls = Vec::new();
                 let mut results = Vec::new();
                 let mut next = index + 1;
@@ -530,10 +591,19 @@ fn history_messages(history: &[ChatItem]) -> Vec<ChatMessage> {
                 }
                 if calls.is_empty() {
                     if !text.trim().is_empty() {
-                        messages.push(ChatMessage::assistant(text.clone()));
+                        messages.push(ChatMessage::assistant_with_thinking(
+                            text.clone(),
+                            thinking,
+                            signature,
+                        ));
                     }
                 } else {
-                    messages.push(ChatMessage::assistant_tools(text.clone(), calls));
+                    messages.push(ChatMessage::assistant_tools_with_thinking(
+                        text.clone(),
+                        thinking,
+                        signature,
+                        calls,
+                    ));
                     for (id, result) in results {
                         messages.push(ChatMessage::tool(result, id));
                     }
@@ -547,6 +617,8 @@ fn history_messages(history: &[ChatItem]) -> Vec<ChatMessage> {
                 result,
                 ..
             } => {
+                let thinking = std::mem::take(&mut pending_thinking);
+                let signature = pending_signature.take();
                 let mut calls = vec![providers::ToolCall {
                     id: id.clone(),
                     name: name.clone(),
@@ -570,13 +642,19 @@ fn history_messages(history: &[ChatItem]) -> Vec<ChatMessage> {
                     results.push((id.clone(), result.clone()));
                     next += 1;
                 }
-                messages.push(ChatMessage::assistant_tools("", calls));
+                messages.push(ChatMessage::assistant_tools_with_thinking(
+                    "", thinking, signature, calls,
+                ));
                 for (id, result) in results {
                     messages.push(ChatMessage::tool(result, id));
                 }
                 index = next;
             }
-            _ => index += 1,
+            _ => {
+                pending_thinking.clear();
+                pending_signature = None;
+                index += 1;
+            }
         }
     }
     messages
@@ -610,6 +688,95 @@ mod tests {
         assert!(
             matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))
         );
+    }
+
+    #[test]
+    fn history_replays_thinking_only_to_the_model_that_produced_it() {
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "deepseek-v4.1-flash".into(),
+            name: "DeepSeek".into(),
+            context_window: Some(128_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let history = [
+            ChatItem::User("question".into()),
+            ChatItem::Thinking(Thinking::with_replay(
+                "plan",
+                Some("reasoning_content".into()),
+                "opencode-go",
+                "deepseek-v4.1-flash",
+            )),
+            ChatItem::Assistant("answer".into()),
+        ];
+        let messages = history_messages(&history, &model);
+        assert_eq!(messages[1].thinking, "plan");
+        assert_eq!(
+            messages[1].thinking_signature.as_deref(),
+            Some("reasoning_content")
+        );
+
+        let history = [
+            ChatItem::User("question".into()),
+            ChatItem::Thinking(Thinking::with_replay(
+                "plan",
+                Some("reasoning_content".into()),
+                "openrouter",
+                "other-model",
+            )),
+            ChatItem::Assistant("answer".into()),
+        ];
+        let messages = history_messages(&history, &model);
+        assert!(messages[1].thinking.is_empty());
+        assert!(messages[1].thinking_signature.is_none());
+    }
+
+    #[test]
+    fn history_attaches_thinking_to_tool_call_rounds() {
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "deepseek-v4.1-flash".into(),
+            name: "DeepSeek".into(),
+            context_window: Some(128_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let history = [
+            ChatItem::User("run it".into()),
+            ChatItem::Thinking(Thinking::with_replay(
+                "plan",
+                Some("reasoning_content".into()),
+                "opencode-go",
+                "deepseek-v4.1-flash",
+            )),
+            ChatItem::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                result: "ok".into(),
+                is_error: false,
+                timing: Timing::new(0, 0),
+            },
+        ];
+        let messages = history_messages(&history, &model);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].thinking, "plan");
+        assert_eq!(messages[1].tool_calls[0].id, "call_1");
     }
 
     #[test]
