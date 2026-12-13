@@ -113,8 +113,11 @@ impl TerminalSession {
         let mut last_blink = Instant::now();
         while !app.should_quit() {
             app.set_cursor_blink(blink);
+            app.advance_spinner();
+            app.poll_harness();
+            app.poll_compaction();
             self.draw(app, theme)?;
-            if event::poll(Duration::from_millis(100)).context("failed to poll terminal input")? {
+            if event::poll(Duration::from_millis(50)).context("failed to poll terminal input")? {
                 app.handle_event(event::read().context("failed to read terminal input")?);
                 while let Some(action) = app.take_action() {
                     match action {
@@ -126,6 +129,10 @@ impl TerminalSession {
                                 execute!(self.terminal.backend_mut(), Print(osc52(text)))
                                     .context("failed to copy selection to clipboard")?;
                             }
+                        }
+                        AppAction::CopyText(text) => {
+                            execute!(self.terminal.backend_mut(), Print(osc52(&text)))
+                                .context("failed to copy text to clipboard")?;
                         }
                     }
                 }

@@ -70,7 +70,7 @@ impl<'a> Renderer<'a> {
             Event::Rule => {
                 self.finish_line();
                 self.output.push(Line::from(Span::styled(
-                    "────────────────────────────────────────",
+                    "----------------------------------------",
                     Style::default().fg(self.theme.fg_light),
                 )));
                 self.blank();
@@ -320,7 +320,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn quote_prefix(&self) -> String {
-        "│ ".repeat(self.quote_depth)
+        "| ".repeat(self.quote_depth)
     }
 
     fn finish(mut self) -> Vec<Line<'static>> {
@@ -379,12 +379,12 @@ mod tests {
         assert!(lines.iter().any(|line| text(line).starts_with("- two")));
         let quote = lines
             .iter()
-            .find(|line| text(line).starts_with("│ quote"))
+            .find(|line| text(line).starts_with("| quote"))
             .unwrap();
         assert!(quote.spans.iter().any(|span| {
             span.content == "quote" && span.style.add_modifier.contains(Modifier::ITALIC)
         }));
-        assert!(lines.iter().any(|line| text(line).contains("────")));
+        assert!(lines.iter().any(|line| text(line).contains("-----")));
     }
 
     #[test]

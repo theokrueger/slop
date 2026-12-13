@@ -1,0 +1,1502 @@
+//! Append-only JSONL session storage modeled on pi's SessionManager.
+//!
+//! Sessions live under `~/.local/share/qw/sessions/--<encoded-cwd>--/` and
+//! contain a header followed by id/parentId entries. A session file is created
+//! lazily once it contains a user or assistant message, so opening and closing
+//! qw without chatting leaves no empty session behind.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::chat::ChatItem;
+use crate::providers;
+
+pub const CURRENT_SESSION_VERSION: u32 = 1;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeader {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub version: u32,
+    pub id: String,
+    pub timestamp: u64,
+    pub cwd: String,
+    #[serde(
+        rename = "parentSession",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEntry {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<ChatItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SessionUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_kept_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<u64>,
+}
+
+impl SessionEntry {
+    fn message(id: String, parent_id: Option<String>, message: ChatItem) -> Self {
+        Self {
+            kind: "message".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: Some(message),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: None,
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+        }
+    }
+
+    fn model_change(
+        id: String,
+        parent_id: Option<String>,
+        provider: String,
+        model_id: String,
+    ) -> Self {
+        Self {
+            kind: "model_change".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: Some(provider),
+            model_id: Some(model_id),
+            thinking_level: None,
+            name: None,
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+        }
+    }
+
+    fn thinking_level_change(
+        id: String,
+        parent_id: Option<String>,
+        thinking_level: String,
+    ) -> Self {
+        Self {
+            kind: "thinking_level_change".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: None,
+            model_id: None,
+            thinking_level: Some(thinking_level),
+            name: None,
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+        }
+    }
+
+    fn session_info(id: String, parent_id: Option<String>, name: String) -> Self {
+        Self {
+            kind: "session_info".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: Some(name),
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+        }
+    }
+
+    fn usage(id: String, parent_id: Option<String>, usage: SessionUsage) -> Self {
+        Self {
+            kind: "usage".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: None,
+            usage: Some(usage),
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+        }
+    }
+
+    fn compaction(
+        id: String,
+        parent_id: Option<String>,
+        summary: String,
+        first_kept_entry_id: String,
+        tokens_before: u64,
+    ) -> Self {
+        Self {
+            kind: "compaction".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: None,
+            usage: None,
+            summary: Some(summary),
+            first_kept_entry_id: Some(first_kept_entry_id),
+            tokens_before: Some(tokens_before),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub path: PathBuf,
+    pub id: String,
+    pub cwd: String,
+    pub name: Option<String>,
+    pub created: u64,
+    pub modified: u64,
+    pub message_count: usize,
+    pub first_message: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub missed_tokens: u64,
+    #[serde(default)]
+    pub missed_cost: f64,
+}
+
+impl SessionUsage {
+    pub fn context_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionTreeNode {
+    pub entry: SessionEntry,
+    pub children: Vec<SessionTreeNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPoint {
+    pub id: String,
+    pub text: String,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionManager {
+    cwd: PathBuf,
+    session_dir: PathBuf,
+    custom_session_dir: Option<PathBuf>,
+    file: Option<PathBuf>,
+    persist: bool,
+    flushed: bool,
+    header: SessionHeader,
+    entries: Vec<SessionEntry>,
+    leaf_id: Option<String>,
+}
+
+impl SessionManager {
+    /// Start a new session for `cwd`. A custom directory overrides the
+    /// per-project default under the qw data directory.
+    pub fn new(cwd: &Path, custom_dir: Option<&Path>, persist: bool) -> Self {
+        let cwd = cwd.to_owned();
+        let session_dir = custom_dir
+            .map(Path::to_owned)
+            .unwrap_or_else(|| default_session_dir(&cwd));
+        let id = session_id();
+        let timestamp = now();
+        let header = SessionHeader {
+            kind: "session".into(),
+            version: CURRENT_SESSION_VERSION,
+            id: id.clone(),
+            timestamp,
+            cwd: cwd.to_string_lossy().into_owned(),
+            parent_session: None,
+        };
+        let file = persist.then(|| session_dir.join(format!("{timestamp}_{id}.jsonl")));
+        Self {
+            cwd,
+            session_dir: if persist { session_dir } else { PathBuf::new() },
+            custom_session_dir: custom_dir.map(Path::to_owned),
+            file,
+            persist,
+            flushed: false,
+            header,
+            entries: Vec::new(),
+            leaf_id: None,
+        }
+    }
+
+    pub fn in_memory(cwd: &Path) -> Self {
+        Self::new(cwd, None, false)
+    }
+
+    pub fn open(path: &Path, custom_dir: Option<&Path>) -> Result<Self> {
+        let path = path.to_owned();
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read session {}", path.display()))?;
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let header_line = lines.next().context("session file is empty")?;
+        let header: SessionHeader = serde_json::from_str(header_line)
+            .with_context(|| format!("invalid session header in {}", path.display()))?;
+        anyhow::ensure!(
+            header.kind == "session" && !header.id.is_empty(),
+            "not a qw session: {}",
+            path.display()
+        );
+        let mut entries = Vec::new();
+        for line in lines {
+            if let Ok(entry) = serde_json::from_str::<SessionEntry>(line) {
+                entries.push(entry);
+            }
+        }
+        let cwd = if header.cwd.is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(&header.cwd)
+        };
+        let leaf_id = entries.last().map(|entry| entry.id.clone());
+        let session_dir = custom_dir
+            .map(Path::to_owned)
+            .unwrap_or_else(|| default_session_dir(&cwd));
+        Ok(Self {
+            cwd,
+            session_dir,
+            custom_session_dir: custom_dir.map(Path::to_owned),
+            file: Some(path),
+            persist: true,
+            flushed: true,
+            header,
+            entries,
+            leaf_id,
+        })
+    }
+
+    pub fn continue_recent(cwd: &Path, custom_dir: Option<&Path>) -> Result<Self> {
+        match most_recent(cwd, custom_dir)? {
+            Some(session) => Self::open(&session.path, custom_dir),
+            None => Ok(Self::new(cwd, custom_dir, true)),
+        }
+    }
+
+    pub fn resolve(cwd: &Path, custom_dir: Option<&Path>, target: &str) -> Result<Self> {
+        let path = PathBuf::from(target);
+        if path.is_file() {
+            return Self::open(&path, custom_dir);
+        }
+        let sessions = list(cwd, custom_dir, true)?;
+        if let Some(session) = sessions
+            .iter()
+            .find(|session| session.id == target)
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .find(|session| session.id.starts_with(target))
+            })
+        {
+            return Self::open(&session.path, custom_dir);
+        }
+        anyhow::bail!("session not found: {target}")
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    pub fn custom_session_dir(&self) -> Option<&Path> {
+        self.custom_session_dir.as_deref()
+    }
+
+    pub fn is_persisted(&self) -> bool {
+        self.persist
+    }
+
+    pub fn id(&self) -> &str {
+        &self.header.id
+    }
+
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "session_info")
+            .and_then(|entry| entry.name.clone())
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    pub fn chat_items(&self) -> Vec<ChatItem> {
+        self.projected_items(true)
+    }
+
+    /// Model-visible history: the latest compaction summary is represented as a
+    /// user message followed by the retained and newer messages.
+    pub fn context_items(&self) -> Vec<ChatItem> {
+        self.projected_items(false)
+    }
+
+    fn projected_items(&self, display: bool) -> Vec<ChatItem> {
+        let branch = self.branch();
+        let Some(compaction) = branch
+            .iter()
+            .rposition(|entry| entry.kind == "compaction")
+            .map(|index| &branch[index])
+        else {
+            return branch
+                .into_iter()
+                .filter_map(|entry| entry.message.clone())
+                .collect();
+        };
+        let compaction_index = branch
+            .iter()
+            .position(|entry| entry.id == compaction.id)
+            .unwrap_or(branch.len());
+        let summary = compaction.summary.clone().unwrap_or_default();
+        let mut items = Vec::new();
+        if display {
+            items.push(ChatItem::System {
+                name: "compaction".into(),
+                params: format!(
+                    "{} -> checkpoint",
+                    compaction.tokens_before.unwrap_or_default()
+                ),
+                body: summary.clone(),
+                timing: crate::chat::Timing::new(0, 0),
+            });
+        } else {
+            items.push(ChatItem::User(format!(
+                "Conversation summary from compaction:\n{summary}"
+            )));
+        }
+
+        let first_kept = compaction.first_kept_entry_id.as_deref();
+        let mut keeping = first_kept.is_none();
+        for entry in &branch[..compaction_index] {
+            if Some(entry.id.as_str()) == first_kept {
+                keeping = true;
+            }
+            if keeping && let Some(message) = &entry.message {
+                items.push(message.clone());
+            }
+        }
+        for entry in &branch[compaction_index + 1..] {
+            if let Some(message) = &entry.message {
+                items.push(message.clone());
+            }
+        }
+        items
+    }
+
+    pub fn model(&self) -> Option<(String, String)> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "model_change")
+            .and_then(|entry| Some((entry.provider.clone()?, entry.model_id.clone()?)))
+    }
+
+    pub fn thinking_level(&self) -> Option<String> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "thinking_level_change")
+            .and_then(|entry| entry.thinking_level.clone())
+    }
+
+    pub fn tree(&self) -> Vec<SessionTreeNode> {
+        fn build(
+            parent: Option<&str>,
+            entries: &std::collections::HashMap<Option<String>, Vec<&SessionEntry>>,
+        ) -> Vec<SessionTreeNode> {
+            entries
+                .get(&parent.map(str::to_owned))
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|entry| SessionTreeNode {
+                            entry: (*entry).clone(),
+                            children: build(Some(&entry.id), entries),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        let ids = self
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut by_parent: std::collections::HashMap<Option<String>, Vec<&SessionEntry>> =
+            std::collections::HashMap::new();
+        for entry in &self.entries {
+            let parent = entry
+                .parent_id
+                .as_deref()
+                .filter(|parent| ids.contains(parent))
+                .map(str::to_owned);
+            by_parent.entry(parent).or_default().push(entry);
+        }
+        build(None, &by_parent)
+    }
+
+    pub fn effective_leaf_id(&self) -> Option<String> {
+        let mut current = self.leaf_id.as_deref();
+        while let Some(id) = current {
+            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+                break;
+            };
+            if entry.kind != "usage" {
+                return Some(entry.id.clone());
+            }
+            current = entry.parent_id.as_deref();
+        }
+        None
+    }
+
+    pub fn reset_leaf(&mut self) {
+        self.leaf_id = None;
+    }
+
+    /// Move the leaf to an entry, returning editor text when navigating to a
+    /// user message (which moves to its parent so the prompt can be re-edited).
+    pub fn navigate_to(&mut self, entry_id: &str) -> Result<Option<String>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .with_context(|| format!("entry not found: {entry_id}"))?;
+        if let Some(ChatItem::User(text)) = &entry.message {
+            self.leaf_id = entry.parent_id.clone();
+            return Ok(Some(text.clone()));
+        }
+        self.leaf_id = Some(entry.id.clone());
+        Ok(None)
+    }
+
+    pub fn branch_points(&self) -> Vec<BranchPoint> {
+        self.branch()
+            .into_iter()
+            .filter_map(|entry| match &entry.message {
+                Some(ChatItem::User(text)) => Some(BranchPoint {
+                    id: entry.id.clone(),
+                    text: text.lines().next().unwrap_or_default().to_owned(),
+                    timestamp: entry.timestamp,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Move the leaf to an earlier entry. New entries become a child of it.
+    pub fn branch_at(&mut self, entry_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.entries.iter().any(|entry| entry.id == entry_id),
+            "entry not found: {entry_id}"
+        );
+        self.leaf_id = Some(entry_id.to_owned());
+        Ok(())
+    }
+
+    /// Copy the active path into a new session file rooted at `entry_id`.
+    pub fn fork_at(
+        &self,
+        entry_id: &str,
+        target_cwd: &Path,
+        custom_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let entries = self.branch_to(entry_id)?;
+        let mut session = Self::new(target_cwd, custom_dir, self.persist);
+        session.header.parent_session = self
+            .file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        session.entries = entries;
+        session.leaf_id = session.entries.last().map(|entry| entry.id.clone());
+        session.flush_all()?;
+        Ok(session)
+    }
+
+    /// Copy the whole active session into a new file.
+    pub fn clone_current(&self, target_cwd: &Path, custom_dir: Option<&Path>) -> Result<Self> {
+        match self.leaf_id.as_deref() {
+            Some(leaf) => self.fork_at(leaf, target_cwd, custom_dir),
+            None => {
+                let mut session = Self::new(target_cwd, custom_dir, self.persist);
+                session.flush_all()?;
+                Ok(session)
+            }
+        }
+    }
+
+    fn branch_to(&self, entry_id: &str) -> Result<Vec<SessionEntry>> {
+        let mut entries = Vec::new();
+        let mut current = Some(entry_id);
+        while let Some(id) = current {
+            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+                break;
+            };
+            entries.push(entry.clone());
+            current = entry.parent_id.as_deref();
+        }
+        entries.reverse();
+        anyhow::ensure!(
+            entries.last().is_some_and(|entry| entry.id == entry_id),
+            "entry not found: {entry_id}"
+        );
+        Ok(entries)
+    }
+
+    fn flush_all(&mut self) -> Result<()> {
+        if !self.persist {
+            self.flushed = true;
+            return Ok(());
+        }
+        let path = self.file.as_ref().context("session has no file path")?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("failed to create session {}", path.display()))?;
+        let header = serde_json::to_string(&self.header).context("failed to serialize header")?;
+        writeln!(file, "{header}")?;
+        for entry in &self.entries {
+            let line = serde_json::to_string(entry).context("failed to serialize session entry")?;
+            writeln!(file, "{line}")?;
+        }
+        file.sync_all()?;
+        self.flushed = true;
+        Ok(())
+    }
+
+    pub fn markdown(&self) -> String {
+        let name = self.name().unwrap_or_else(|| "session".to_owned());
+        let mut output = format!("# qw session: {name}\n\n");
+        output.push_str(&format!("- id: `{}`\n", self.id()));
+        output.push_str(&format!("- cwd: `{}`\n", self.cwd().display()));
+        if let Some((provider, model)) = self.model() {
+            output.push_str(&format!("- model: `{provider}/{model}`\n"));
+        }
+        if let Some(level) = self.thinking_level() {
+            output.push_str(&format!("- thinking: `{level}`\n"));
+        }
+        output.push('\n');
+        for item in self.chat_items() {
+            match item {
+                ChatItem::User(text) => output.push_str(&format!("## User\n\n{text}\n\n")),
+                ChatItem::Assistant(text) => {
+                    output.push_str(&format!("## Assistant\n\n{text}\n\n"));
+                }
+                ChatItem::Thinking(text) => {
+                    output.push_str(&format!("## Thinking\n\n{text}\n\n"));
+                }
+                ChatItem::System {
+                    name, params, body, ..
+                } => output.push_str(&format!(
+                    "## System: {name}\n\n`{params}`\n\n{body}\n\n"
+                )),
+                ChatItem::Error { source, body, .. } => {
+                    output.push_str(&format!("## Error: {source}\n\n{body}\n\n"));
+                }
+                ChatItem::ToolCall {
+            id: _,
+                    name,
+                    arguments,
+                    result,
+                    ..
+                } => output.push_str(&format!(
+                    "## Tool: {name}\n\nArguments:\n\n```text\n{arguments}\n```\n\nResult:\n\n```text\n{result}\n```\n\n"
+                )),
+            }
+        }
+        output
+    }
+
+    pub fn export_path(&self) -> PathBuf {
+        self.export_path_in(&providers::default_data_dir())
+    }
+
+    pub fn export_path_in(&self, data_dir: &Path) -> PathBuf {
+        data_dir
+            .join("exports")
+            .join(format!("{}_{}.md", now(), self.id()))
+    }
+
+    pub fn usage_totals(&self) -> SessionUsage {
+        let mut totals = SessionUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0.0,
+            missed_tokens: 0,
+            missed_cost: 0.0,
+        };
+        for usage in self.branch().into_iter().filter_map(|entry| entry.usage) {
+            totals.input_tokens += usage.input_tokens;
+            totals.output_tokens += usage.output_tokens;
+            totals.cache_read_tokens += usage.cache_read_tokens;
+            totals.cache_write_tokens += usage.cache_write_tokens;
+            totals.cost_usd += usage.cost_usd;
+            totals.missed_tokens += usage.missed_tokens;
+            totals.missed_cost += usage.missed_cost;
+        }
+        totals
+    }
+
+    /// Baseline for cache-miss detection: (previous prompt tokens, cache was reported).
+    /// Compaction starts a new prompt, so it clears the baseline.
+    pub fn cache_baseline(&self) -> Option<(u64, bool)> {
+        let branch = self.branch();
+        let latest_usage = branch.iter().rposition(|entry| entry.usage.is_some());
+        let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
+        if let (Some(usage_index), Some(compaction_index)) = (latest_usage, latest_compaction)
+            && compaction_index > usage_index
+        {
+            return None;
+        }
+        let usage = branch.get(latest_usage?)?.usage?;
+        let prompt = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens);
+        (prompt > 0).then_some((
+            prompt,
+            usage.cache_read_tokens + usage.cache_write_tokens > 0,
+        ))
+    }
+
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let branch = self.branch();
+        let latest_usage = branch.iter().rposition(|entry| entry.usage.is_some())?;
+        let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
+        if latest_compaction.is_some_and(|compaction| compaction > latest_usage) {
+            return None;
+        }
+        let usage = branch[latest_usage].usage?;
+        let prompt = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens);
+        (prompt > 0).then(|| usage.cache_read_tokens as f64 / prompt as f64 * 100.0)
+    }
+
+    pub fn total_cost(&self) -> f64 {
+        let total = self
+            .branch()
+            .into_iter()
+            .filter_map(|entry| entry.usage)
+            .map(|usage| usage.cost_usd)
+            .sum::<f64>();
+        if total.is_finite() && total > 0.0 {
+            total
+        } else {
+            0.0
+        }
+    }
+
+    pub fn context_tokens(&self) -> u64 {
+        let branch = self.branch();
+        let latest_usage = branch
+            .iter()
+            .rposition(|entry| entry.usage.is_some())
+            .map(|index| (index, branch[index].usage.unwrap()));
+        let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
+        match (latest_usage, latest_compaction) {
+            (Some((usage_index, _)), Some(compaction_index)) if compaction_index > usage_index => {
+                estimated_context_tokens(&self.context_items())
+            }
+            (Some((_, usage)), _) => usage.context_tokens(),
+            (None, Some(_)) => estimated_context_tokens(&self.context_items()),
+            (None, None) => 0,
+        }
+    }
+
+    pub fn append_compaction(
+        &mut self,
+        summary: &str,
+        first_kept_entry_id: &str,
+        tokens_before: u64,
+    ) -> Result<()> {
+        let entry = SessionEntry::compaction(
+            self.next_id(),
+            self.leaf_id.clone(),
+            summary.to_owned(),
+            first_kept_entry_id.to_owned(),
+            tokens_before,
+        );
+        self.append(entry)
+    }
+
+    /// Pick the oldest recent message to retain for roughly `keep_tokens`.
+    pub fn compaction_cut(&self, keep_tokens: u64) -> Option<(String, u64)> {
+        let messages = self
+            .branch()
+            .into_iter()
+            .filter(|entry| entry.message.is_some())
+            .collect::<Vec<_>>();
+        if messages.is_empty() {
+            return None;
+        }
+        let total = messages
+            .iter()
+            .filter_map(|entry| entry.message.as_ref())
+            .map(estimated_message_tokens)
+            .sum::<u64>();
+        let mut accumulated = 0;
+        let mut first_kept = messages[0].id.clone();
+        for entry in messages.iter().rev() {
+            accumulated += entry.message.as_ref().map_or(0, estimated_message_tokens);
+            first_kept = entry.id.clone();
+            if accumulated >= keep_tokens {
+                break;
+            }
+        }
+        Some((first_kept, total))
+    }
+
+    pub fn append_usage(&mut self, usage: SessionUsage) -> Result<()> {
+        let entry = SessionEntry::usage(self.next_id(), self.leaf_id.clone(), usage);
+        self.append(entry)
+    }
+
+    pub fn append_message(&mut self, message: ChatItem) -> Result<()> {
+        let entry = SessionEntry::message(self.next_id(), self.leaf_id.clone(), message);
+        self.append(entry)
+    }
+
+    pub fn append_model_change(&mut self, provider: &str, model_id: &str) -> Result<()> {
+        let entry = SessionEntry::model_change(
+            self.next_id(),
+            self.leaf_id.clone(),
+            provider.to_owned(),
+            model_id.to_owned(),
+        );
+        self.append(entry)
+    }
+
+    pub fn append_thinking_level_change(&mut self, level: &str) -> Result<()> {
+        let entry = SessionEntry::thinking_level_change(
+            self.next_id(),
+            self.leaf_id.clone(),
+            level.to_owned(),
+        );
+        self.append(entry)
+    }
+
+    pub fn set_name(&mut self, name: &str) -> Result<()> {
+        let name = name.replace(['\r', '\n'], " ").trim().to_owned();
+        let entry = SessionEntry::session_info(self.next_id(), self.leaf_id.clone(), name);
+        self.append(entry)
+    }
+
+    fn append(&mut self, entry: SessionEntry) -> Result<()> {
+        let previous_leaf = self.leaf_id.clone();
+        let entry_id = entry.id.clone();
+        self.entries.push(entry.clone());
+        self.leaf_id = Some(entry_id.clone());
+        if let Err(error) = self.persist(entry) {
+            self.entries.pop();
+            self.leaf_id = previous_leaf;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, entry: SessionEntry) -> Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        let path = self.file.as_ref().context("session has no file path")?;
+        if !self.flushed {
+            if !self.has_conversation() {
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("failed to create session {}", path.display()))?;
+            let header =
+                serde_json::to_string(&self.header).context("failed to serialize header")?;
+            writeln!(file, "{header}")?;
+            for existing in &self.entries {
+                let line =
+                    serde_json::to_string(existing).context("failed to serialize session entry")?;
+                writeln!(file, "{line}")?;
+            }
+            file.sync_all()?;
+            self.flushed = true;
+            return Ok(());
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open session {}", path.display()))?;
+        let line = serde_json::to_string(&entry).context("failed to serialize session entry")?;
+        writeln!(file, "{line}")?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn has_conversation(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.kind == "message"
+                && matches!(
+                    entry.message,
+                    Some(ChatItem::User(_) | ChatItem::Assistant(_))
+                )
+        })
+    }
+
+    fn next_id(&self) -> String {
+        let mut id = short_id();
+        while self.entries.iter().any(|entry| entry.id == id) {
+            id = short_id();
+        }
+        id
+    }
+
+    fn branch(&self) -> Vec<&SessionEntry> {
+        let mut branch = Vec::new();
+        let mut current = self.leaf_id.as_deref();
+        while let Some(id) = current {
+            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+                break;
+            };
+            branch.push(entry);
+            current = entry.parent_id.as_deref();
+        }
+        branch.reverse();
+        branch
+    }
+}
+
+pub fn default_sessions_root() -> PathBuf {
+    providers::default_data_dir().join("sessions")
+}
+
+fn encoded_cwd(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-")
+}
+
+pub fn default_session_dir(cwd: &Path) -> PathBuf {
+    default_sessions_root().join(format!("--{}--", encoded_cwd(cwd)))
+}
+
+/// Move a session into the compressed archive instead of deleting it. The
+/// filename carries enough metadata to list archives without decompressing.
+pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
+    let directory = data_dir
+        .join("archive")
+        .join(format!("--{}--", encoded_cwd(Path::new(&info.cwd))));
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("failed to create archive {}", directory.display()))?;
+    let name = info
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&info.first_message);
+    let filename = format!(
+        "{}_{}_{}_{}_{}.jsonl.gz",
+        info.created,
+        info.modified,
+        info.id,
+        info.message_count,
+        slugify(name)
+    );
+    let target = unique_archive_path(&directory, &filename);
+    let mut input = fs::File::open(&info.path)
+        .with_context(|| format!("failed to read session {}", info.path.display()))?;
+    let temporary = tempfile::NamedTempFile::new_in(&directory)
+        .with_context(|| format!("failed to create archive file in {}", directory.display()))?;
+    {
+        let mut encoder =
+            flate2::write::GzEncoder::new(temporary.as_file(), flate2::Compression::default());
+        std::io::copy(&mut input, &mut encoder).context("failed to compress session")?;
+        encoder
+            .finish()
+            .context("failed to finish session archive")?;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .context("failed to sync session archive")?;
+    temporary
+        .persist(&target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to create archive {}", target.display()))?;
+    fs::remove_file(&info.path)
+        .with_context(|| format!("failed to remove archived session {}", info.path.display()))?;
+    Ok(target)
+}
+
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "session".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+fn unique_archive_path(directory: &Path, name: &str) -> PathBuf {
+    let path = directory.join(name);
+    if !path.exists() {
+        return path;
+    }
+    for index in 1.. {
+        let candidate = directory.join(format!("{name}.{index}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+/// List compressed archives without decompressing their contents.
+pub fn list_archived(
+    cwd: &Path,
+    custom_dir: Option<&Path>,
+    all: bool,
+    data_dir: &Path,
+) -> Result<Vec<SessionInfo>> {
+    let root = data_dir.join("archive");
+    let directories = if all && custom_dir.is_none() {
+        fs::read_dir(&root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        vec![root.join(format!("--{}--", encoded_cwd(cwd)))]
+    };
+
+    let mut archives = Vec::new();
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        let display_cwd = if all && custom_dir.is_none() {
+            directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| format!("/{}", name.trim_matches('-').replace('-', "/")))
+                .unwrap_or_else(|| cwd.to_string_lossy().into_owned())
+        } else {
+            cwd.to_string_lossy().into_owned()
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(mut info) = archive_info(&path, &display_cwd) {
+                info.archived = true;
+                archives.push(info);
+            }
+        }
+    }
+    archives.sort_by_key(|session| std::cmp::Reverse(session.modified));
+    Ok(archives)
+}
+
+fn archive_info(path: &Path, cwd: &str) -> Option<SessionInfo> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl.gz")?;
+    let parts = stem.splitn(5, '_').collect::<Vec<_>>();
+    let (created, modified, id, message_count, label) = match parts.as_slice() {
+        [created, modified, id, count, label] => (
+            created.parse::<u64>().ok()?,
+            modified.parse::<u64>().ok()?,
+            (*id).to_owned(),
+            count.parse::<usize>().ok()?,
+            (*label).to_owned(),
+        ),
+        [created, id] => {
+            let created = created.parse::<u64>().ok()?;
+            (
+                created,
+                created,
+                (*id).to_owned(),
+                0,
+                "archived session".to_owned(),
+            )
+        }
+        _ => return None,
+    };
+    Some(SessionInfo {
+        path: path.to_owned(),
+        id,
+        cwd: cwd.to_owned(),
+        name: Some(label.replace('-', " ")),
+        created,
+        modified,
+        message_count,
+        first_message: label.replace('-', " "),
+        archived: true,
+    })
+}
+
+pub fn delete_archive(path: &Path) -> Result<()> {
+    fs::remove_file(path)
+        .with_context(|| format!("failed to permanently delete {}", path.display()))
+}
+
+/// Restore an archive into the live session directory.
+pub fn restore_archive(
+    path: &Path,
+    cwd: &Path,
+    custom_dir: Option<&Path>,
+    _data_dir: &Path,
+) -> Result<PathBuf> {
+    let info = archive_info(path, &cwd.to_string_lossy())
+        .context("archive filename does not contain session metadata")?;
+    let directory = custom_dir
+        .map(Path::to_owned)
+        .unwrap_or_else(|| default_session_dir(cwd));
+    fs::create_dir_all(&directory)?;
+    let target = unique_live_path(&directory, &format!("{}_{}.jsonl", info.created, info.id));
+    let text = read_archive(path)?;
+    fs::write(&target, text)?;
+    fs::remove_file(path)?;
+    Ok(target)
+}
+
+fn unique_live_path(directory: &Path, name: &str) -> PathBuf {
+    let path = directory.join(name);
+    if !path.exists() {
+        return path;
+    }
+    for index in 1.. {
+        let candidate = directory.join(format!("{name}.{index}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+/// Read an archived session back into memory (used by tests and recovery).
+pub fn read_archive(path: &Path) -> Result<String> {
+    let mut decoder = flate2::read::GzDecoder::new(fs::File::open(path)?);
+    let mut output = String::new();
+    decoder.read_to_string(&mut output)?;
+    Ok(output)
+}
+
+pub fn list(cwd: &Path, custom_dir: Option<&Path>, all: bool) -> Result<Vec<SessionInfo>> {
+    let root = custom_dir
+        .map(Path::to_owned)
+        .unwrap_or_else(|| default_session_dir(cwd));
+    let directories = if all && custom_dir.is_none() {
+        fs::read_dir(default_sessions_root())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        vec![root]
+    };
+
+    let mut sessions = Vec::new();
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "jsonl")
+            {
+                continue;
+            }
+            if let Some(info) = read_info(&path) {
+                if custom_dir.is_some() && !all && Path::new(&info.cwd) != cwd {
+                    continue;
+                }
+                sessions.push(info);
+            }
+        }
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.modified));
+    Ok(sessions)
+}
+
+pub fn most_recent(cwd: &Path, custom_dir: Option<&Path>) -> Result<Option<SessionInfo>> {
+    Ok(list(cwd, custom_dir, false)?.into_iter().next())
+}
+
+fn read_info(path: &Path) -> Option<SessionInfo> {
+    let manager = SessionManager::open(path, None).ok()?;
+    let header = &manager.header;
+    let message_count = manager
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "message")
+        .count();
+    let first_message = manager
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.message {
+            Some(ChatItem::User(text)) => Some(text.lines().next().unwrap_or_default().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "(no messages)".to_owned());
+    let modified = manager
+        .entries
+        .iter()
+        .map(|entry| entry.timestamp)
+        .max()
+        .unwrap_or(header.timestamp);
+    Some(SessionInfo {
+        path: path.to_owned(),
+        id: header.id.clone(),
+        cwd: header.cwd.clone(),
+        name: manager.name(),
+        created: header.timestamp,
+        modified,
+        message_count,
+        first_message,
+        archived: false,
+    })
+}
+
+fn session_id() -> String {
+    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    format!("{nanos:016x}{counter:016x}")
+}
+
+fn short_id() -> String {
+    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    format!(
+        "{:08x}",
+        (nanos as u32) ^ ((nanos >> 32) as u32) ^ counter as u32
+    )
+}
+
+fn estimated_message_tokens(item: &ChatItem) -> u64 {
+    let text = match item {
+        ChatItem::User(text) | ChatItem::Assistant(text) | ChatItem::Thinking(text) => text.clone(),
+        ChatItem::System {
+            name, params, body, ..
+        } => format!("{name} {params} {body}"),
+        ChatItem::Error { source, body, .. } => format!("{source} {body}"),
+        ChatItem::ToolCall {
+            id: _,
+            name,
+            arguments,
+            result,
+            ..
+        } => format!("{name} {arguments} {result}"),
+    };
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+fn estimated_context_tokens(items: &[ChatItem]) -> u64 {
+    items.iter().map(estimated_message_tokens).sum()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(text: &str) -> ChatItem {
+        ChatItem::User(text.into())
+    }
+
+    #[test]
+    fn creates_lazily_persists_and_reloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        let path = manager.file().unwrap().to_owned();
+
+        manager.append_thinking_level_change("high").unwrap();
+        assert!(!path.exists());
+        manager.append_message(message("hello")).unwrap();
+        assert!(path.exists());
+
+        manager
+            .append_model_change("opencode-go", "kimi-k3")
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("hi".into()))
+            .unwrap();
+        manager
+            .append_usage(SessionUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 2,
+                cache_write_tokens: 1,
+                cost_usd: 0.25,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            })
+            .unwrap();
+        drop(manager);
+
+        let loaded = SessionManager::open(&path, Some(&sessions)).unwrap();
+        assert_eq!(loaded.chat_items().len(), 2);
+        assert_eq!(loaded.thinking_level().as_deref(), Some("high"));
+        assert_eq!(
+            loaded.model(),
+            Some(("opencode-go".into(), "kimi-k3".into()))
+        );
+        assert_eq!(loaded.total_cost(), 0.25);
+        assert_eq!(loaded.context_tokens(), 18);
+    }
+
+    #[test]
+    fn branches_forks_clones_and_exports() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager
+            .append_message(ChatItem::User("first".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("first reply".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("second".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("second reply".into()))
+            .unwrap();
+
+        let markdown = manager.markdown();
+        assert!(markdown.contains("qw session"));
+        assert!(markdown.contains("second reply"));
+
+        let points = manager.branch_points();
+        assert_eq!(points.len(), 2);
+        manager.branch_at(&points[0].id).unwrap();
+        assert_eq!(manager.chat_items().len(), 1);
+
+        let forked = manager
+            .fork_at(&points[0].id, &cwd, Some(&sessions))
+            .unwrap();
+        assert_eq!(forked.chat_items().len(), 1);
+        assert!(forked.file().unwrap().exists());
+        assert!(forked.file().unwrap() != manager.file().unwrap());
+
+        let cloned = manager.clone_current(&cwd, Some(&sessions)).unwrap();
+        assert!(cloned.file().unwrap().exists());
+    }
+
+    #[test]
+    fn archiving_compresses_instead_of_deleting() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager
+            .append_message(ChatItem::User("keep me".into()))
+            .unwrap();
+        let path = manager.file().unwrap().to_owned();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let info = list(&cwd, Some(&sessions), false).unwrap().remove(0);
+
+        let archived = archive(&info, &data).unwrap();
+        assert!(!path.exists());
+        assert!(archived.exists());
+        assert_eq!(
+            archived.extension().and_then(|value| value.to_str()),
+            Some("gz")
+        );
+        assert_eq!(read_archive(&archived).unwrap(), original);
+        let listed = list_archived(&cwd, None, false, &data).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message_count, 1);
+        assert!(listed[0].archived);
+
+        let restored = restore_archive(&archived, &cwd, Some(&sessions), &data).unwrap();
+        assert!(restored.exists());
+        assert!(!archived.exists());
+        assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compaction_projects_summary_and_retained_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager
+            .append_message(ChatItem::User("old prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("old reply".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::User("recent prompt".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("recent reply".into()))
+            .unwrap();
+        let (first_kept, tokens_before) = manager.compaction_cut(5).unwrap();
+        manager
+            .append_compaction("checkpoint summary", &first_kept, tokens_before)
+            .unwrap();
+
+        let chat = manager.chat_items();
+        assert!(
+            matches!(&chat[0], ChatItem::System { name, body, .. } if name == "compaction" && body == "checkpoint summary")
+        );
+        assert!(
+            chat.iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "recent prompt"))
+        );
+
+        let context = manager.context_items();
+        assert!(matches!(&context[0], ChatItem::User(text) if text.contains("checkpoint summary")));
+        assert!(
+            context
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "recent prompt"))
+        );
+        assert!(
+            !context
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "old prompt"))
+        );
+        assert!(manager.context_tokens() > 0);
+    }
+
+    #[test]
+    fn lists_sessions_and_finds_recent() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut first = SessionManager::new(&cwd, Some(&sessions), true);
+        first.append_message(message("first session")).unwrap();
+        let mut second = SessionManager::new(&cwd, Some(&sessions), true);
+        second.append_message(message("second session")).unwrap();
+
+        let sessions = list(&cwd, Some(&sessions), false).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            sessions
+                .iter()
+                .any(|session| session.first_message == "first session")
+        );
+        assert!(most_recent(&cwd, None).is_ok());
+    }
+
+    #[test]
+    fn in_memory_sessions_never_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(directory.path());
+        manager.append_message(message("hello")).unwrap();
+        assert!(manager.file().is_none());
+    }
+}

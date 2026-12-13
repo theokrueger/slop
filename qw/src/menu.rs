@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::{self, SlashCommand};
+use crate::providers::ModelChoice;
 
 const MAX_RESULTS: usize = 100;
 const MAX_SUGGESTIONS: usize = 20;
@@ -16,6 +17,7 @@ const MAX_SUGGESTIONS: usize = 20;
 pub enum MenuKind {
     Commands,
     Files,
+    Models,
 }
 
 impl MenuKind {
@@ -23,6 +25,7 @@ impl MenuKind {
         match self {
             Self::Commands => "commands",
             Self::Files => "files",
+            Self::Models => "models",
         }
     }
 }
@@ -35,6 +38,13 @@ pub enum MenuAction {
         value: String,
         append_space: bool,
         cursor_back: usize,
+    },
+    Model {
+        provider: String,
+        provider_name: String,
+        id: String,
+        name: String,
+        context_window: Option<u64>,
     },
 }
 
@@ -81,6 +91,62 @@ impl Menu {
         }
         Some(Self {
             kind: MenuKind::Commands,
+            items,
+            selected: 0,
+        })
+    }
+
+    /// Build a model picker. `default` marks the configured default model.
+    pub fn models(
+        models: &[ModelChoice],
+        query: &str,
+        default: Option<(&str, &str)>,
+    ) -> Option<Self> {
+        let tokens = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let items = models
+            .iter()
+            .filter(|model| {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    model.name, model.id, model.provider, model.provider_name
+                )
+                .to_lowercase();
+                tokens.iter().all(|token| haystack.contains(token))
+            })
+            .map(|model| {
+                let is_default = default
+                    .is_some_and(|(provider, id)| provider == model.provider && id == model.id);
+                let label = if is_default {
+                    format!("* {}", model.name)
+                } else {
+                    model.name.clone()
+                };
+                let description = if is_default {
+                    format!("{} | {} | default", model.provider_name, model.id)
+                } else {
+                    format!("{} | {}", model.provider_name, model.id)
+                };
+                MenuItem {
+                    label,
+                    description,
+                    action: MenuAction::Model {
+                        provider: model.provider.clone(),
+                        provider_name: model.provider_name.clone(),
+                        id: model.id.clone(),
+                        name: model.name.clone(),
+                        context_window: model.context_window,
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kind: MenuKind::Models,
             items,
             selected: 0,
         })
@@ -506,6 +572,7 @@ fn walk(base: &Path) -> Vec<FileEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn at_prefix_works_anywhere_in_the_prompt() {
@@ -566,6 +633,49 @@ mod tests {
             &item.action,
             MenuAction::InsertFile { value, .. } if value == "@\"my dir/a.rs\""
         ));
+    }
+
+    #[test]
+    fn model_menu_filters_and_marks_the_default() {
+        let models = vec![
+            ModelChoice {
+                provider: "opencode-go".into(),
+                provider_name: "OpenCode Go".into(),
+                id: "kimi-k3".into(),
+                name: "Kimi K3".into(),
+                context_window: Some(256_000),
+                max_tokens: None,
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+                apis: BTreeMap::new(),
+            },
+            ModelChoice {
+                provider: "opencode-go".into(),
+                provider_name: "OpenCode Go".into(),
+                id: "deepseek-v4.1-flash".into(),
+                name: "DeepSeek V4.1 Flash".into(),
+                context_window: Some(1_000_000),
+                max_tokens: None,
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+                apis: BTreeMap::new(),
+            },
+        ];
+        let menu = Menu::models(&models, "deep", Some(("opencode-go", "kimi-k3"))).unwrap();
+        assert_eq!(menu.kind, MenuKind::Models);
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[0].label, "DeepSeek V4.1 Flash");
+
+        let all = Menu::models(&models, "", Some(("opencode-go", "kimi-k3"))).unwrap();
+        assert!(all.items.iter().any(|item| item.label == "* Kimi K3"));
     }
 
     #[test]

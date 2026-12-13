@@ -16,6 +16,7 @@ pub struct Config {
     pub general: GeneralConfig,
     pub theme: ThemeConfig,
     pub syntax: SyntaxConfig,
+    pub model: ModelConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,20 @@ impl Default for GeneralConfig {
         Self {
             editor: "emacs -nw".to_owned(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    pub provider: String,
+    pub id: String,
+}
+
+impl ModelConfig {
+    pub fn reference(&self) -> Option<(&str, &str)> {
+        (!self.provider.is_empty() && !self.id.is_empty())
+            .then_some((self.provider.as_str(), self.id.as_str()))
     }
 }
 
@@ -62,8 +77,8 @@ impl Default for ThemeConfig {
             cursor: Rgb::new(0xff, 0x00, 0x00),
             highlight: Rgb::new(0x66, 0xcd, 0xaa),
             fg_light: Rgb::new(0x5f, 0x6b, 0x70),
-            tool_bg: Rgb::new(0xc0, 0xc0, 0xc0),
-            user_bg: Rgb::new(0xb1, 0xe2, 0xb1),
+            tool_bg: Rgb::new(0xb1, 0xe2, 0xb1),
+            user_bg: Rgb::new(0xc0, 0xc0, 0xc0),
             sys_bg: Rgb::new(0xce, 0xaf, 0xce),
             err_bg: Rgb::new(0xed, 0xc8, 0xce),
             status_bg: Rgb::new(0xee, 0xe8, 0xaa),
@@ -260,6 +275,51 @@ impl Config {
         Ok(status)
     }
 
+    /// Persist the default model while preserving the rest of the config.
+    pub fn set_default_model(provider: &str, id: &str) -> anyhow::Result<PathBuf> {
+        let path =
+            Self::default_path().context("could not determine the default configuration path")?;
+        Self::set_default_model_at(&path, provider, id)?;
+        Ok(path)
+    }
+
+    pub(crate) fn set_default_model_at(
+        path: &Path,
+        provider: &str,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        let mut config = if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read config {}", path.display()))?;
+            Self::from_toml(&text)
+                .with_context(|| format!("failed to load config {}", path.display()))?
+        } else {
+            Self::default()
+        };
+        config.model = ModelConfig {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+        };
+        let text = toml::to_string_pretty(&config).context("failed to serialize config")?;
+        let parent = path
+            .parent()
+            .context("configuration path must have a parent directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+            format!("failed to create temporary config in {}", parent.display())
+        })?;
+        temporary
+            .write_all(text.as_bytes())
+            .and_then(|()| temporary.as_file().sync_all())
+            .with_context(|| format!("failed to write temporary config for {}", path.display()))?;
+        temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to replace config {}", path.display()))?;
+        Ok(())
+    }
+
     fn load_from(path: &Path) -> anyhow::Result<Self> {
         Self::ensure_default_file(path)?;
         let text = std::fs::read_to_string(path)
@@ -406,6 +466,23 @@ mod tests {
         let python = config.syntax.colors_for(["python"]);
         assert_eq!(python.string, defaults.string);
         assert_eq!(python.storage, defaults.storage);
+    }
+
+    #[test]
+    fn default_model_is_persisted_without_losing_other_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+        std::fs::write(
+            &path,
+            "[general]\neditor = \"custom\"\n[theme]\naccent = \"#010203\"\n",
+        )
+        .unwrap();
+
+        Config::set_default_model_at(&path, "opencode-go", "kimi-k3").unwrap();
+        let config = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.general.editor, "custom");
+        assert_eq!(config.theme.accent, Rgb::new(1, 2, 3));
+        assert_eq!(config.model.reference(), Some(("opencode-go", "kimi-k3")));
     }
 
     #[test]

@@ -1,0 +1,3 @@
+- style: clean, clear, concise, direct.
+- code: use static analysis, linting, and formatters.
+- git: read-only operations are solely permitted.

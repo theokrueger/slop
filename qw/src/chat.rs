@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timing {
     pub current: Duration,
     pub total: Duration,
@@ -17,7 +19,7 @@ impl Timing {
 
 /// Presentation-only chat items. The future harness can map its event stream
 /// onto these variants without changing the renderer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatItem {
     User(String),
     Assistant(String),
@@ -34,9 +36,13 @@ pub enum ChatItem {
         timing: Timing,
     },
     ToolCall {
+        #[serde(default)]
+        id: String,
         name: String,
         arguments: String,
         result: String,
+        #[serde(default)]
+        is_error: bool,
         timing: Timing,
     },
 }
@@ -75,6 +81,23 @@ impl ChatLog {
     pub fn push(&mut self, item: ChatItem) {
         self.items.push(item);
         self.bump();
+    }
+
+    pub fn replace_last(&mut self, item: ChatItem) {
+        if let Some(last) = self.items.last_mut() {
+            *last = item;
+            self.epoch = self.epoch.wrapping_add(1);
+            self.bump();
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<ChatItem> {
+        let item = self.items.pop();
+        if item.is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.bump();
+        }
+        item
     }
 
     pub fn extend(&mut self, items: impl IntoIterator<Item = ChatItem>) {

@@ -1,23 +1,189 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 
-use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection};
+use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
 use crate::commands::{self, SlashCommand};
+use crate::config::Config;
 use crate::editor::Editor;
-use crate::harness::{self, DummyHarness, Harness, Status};
-use crate::menu::{Menu, MenuAction};
+use crate::harness::{
+    self, DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
+};
+use crate::menu::{Menu, MenuAction, MenuKind};
+use crate::providers::{self, ChatMessage, Completion, ModelChoice, ProviderStatus};
+use crate::session::{self, BranchPoint, SessionInfo, SessionManager, SessionUsage};
+use crate::tree::TreeView;
 
 const MOUSE_SCROLL_LINES: usize = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     OpenExternalEditor,
     CopySelection,
+    CopyText(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchMode {
+    Branch,
+    Fork,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CacheBaseline {
+    prompt_tokens: u64,
+    reported: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct BranchView {
+    pub(crate) mode: BranchMode,
+    pub(crate) points: Vec<BranchPoint>,
+    pub(crate) selected: usize,
+    pub(crate) message: Option<String>,
+}
+
+impl BranchView {
+    fn open(mode: BranchMode, points: Vec<BranchPoint>) -> Self {
+        Self {
+            mode,
+            message: None,
+            selected: points.len().saturating_sub(1),
+            points,
+        }
+    }
+
+    fn select(&mut self, forward: bool) {
+        if self.points.is_empty() {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % self.points.len()
+        } else {
+            self.selected
+                .checked_sub(1)
+                .unwrap_or(self.points.len() - 1)
+        };
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionView {
+    pub(crate) sessions: Vec<SessionInfo>,
+    pub(crate) selected: usize,
+    pub(crate) all: bool,
+    pub(crate) show_archived: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) input: Option<String>,
+    pub(crate) rename_path: Option<PathBuf>,
+}
+
+impl SessionView {
+    fn open(cwd: &Path, custom: Option<&Path>, all: bool, data_dir: &Path) -> Self {
+        let mut view = Self {
+            sessions: Vec::new(),
+            selected: 0,
+            all,
+            show_archived: false,
+            message: None,
+            input: None,
+            rename_path: None,
+        };
+        view.reload(cwd, custom, data_dir);
+        view
+    }
+
+    fn reload(&mut self, cwd: &Path, custom: Option<&Path>, data_dir: &Path) {
+        match session::list(cwd, custom, self.all) {
+            Ok(mut sessions) => {
+                if self.show_archived
+                    && let Ok(mut archived) =
+                        session::list_archived(cwd, custom, self.all, data_dir)
+                {
+                    sessions.append(&mut archived);
+                }
+                self.sessions = sessions;
+                self.message = None;
+            }
+            Err(error) => {
+                self.sessions.clear();
+                self.message = Some(format!("Could not list sessions: {error:#}"));
+            }
+        }
+        self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
+    }
+
+    fn select(&mut self, forward: bool) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % self.sessions.len()
+        } else {
+            self.selected
+                .checked_sub(1)
+                .unwrap_or(self.sessions.len() - 1)
+        };
+    }
+
+    fn selected(&self) -> Option<&SessionInfo> {
+        self.sessions.get(self.selected)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProviderView {
+    pub(crate) statuses: Vec<ProviderStatus>,
+    pub(crate) selected: usize,
+    pub(crate) input: Option<String>,
+    pub(crate) message: Option<String>,
+}
+
+impl ProviderView {
+    fn open(data_dir: &Path) -> Self {
+        Self {
+            statuses: providers::statuses(data_dir),
+            selected: 0,
+            input: None,
+            message: None,
+        }
+    }
+
+    fn reload(&mut self, data_dir: &Path) {
+        let selected = self.selected_id();
+        self.statuses = providers::statuses(data_dir);
+        if let Some(id) = selected
+            && let Some(index) = self.statuses.iter().position(|status| status.id == id)
+        {
+            self.selected = index;
+            return;
+        }
+        self.selected = self.selected.min(self.statuses.len().saturating_sub(1));
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.statuses
+            .get(self.selected)
+            .map(|status| status.id.clone())
+    }
+
+    fn select(&mut self, forward: bool) {
+        if self.statuses.is_empty() {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % self.statuses.len()
+        } else {
+            self.selected
+                .checked_sub(1)
+                .unwrap_or(self.statuses.len() - 1)
+        };
+    }
 }
 
 #[derive(Debug)]
@@ -39,10 +205,25 @@ pub struct App {
     menu: Option<Menu>,
     menu_key: Option<(String, usize)>,
     pub(crate) completion_root: PathBuf,
-    pub(crate) tree_selection: Option<usize>,
-    pub(crate) tree_scroll: usize,
+    pub(crate) provider_view: Option<ProviderView>,
+    pub(crate) session_view: Option<SessionView>,
+    pub(crate) branch_view: Option<BranchView>,
+    pub(crate) provider_data_dir: PathBuf,
+    pub(crate) session: SessionManager,
+    pub(crate) config_path: PathBuf,
+    default_model: Option<(String, String)>,
+    model_choices: Vec<ModelChoice>,
+    pub(crate) current_model: Option<ModelChoice>,
+    pub(crate) tree_view: Option<TreeView>,
     focused: bool,
     cursor_blink: bool,
+    spinner_frame: usize,
+    stream_text: String,
+    stream_thinking: String,
+    streaming_active: bool,
+    thinking_streaming_active: bool,
+    cache_baseline: Option<CacheBaseline>,
+    compaction: Option<Receiver<(Result<Completion, anyhow::Error>, ModelChoice)>>,
     should_quit: bool,
 }
 
@@ -70,10 +251,27 @@ impl App {
             menu: None,
             menu_key: None,
             completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            tree_selection: None,
-            tree_scroll: 0,
+            provider_view: None,
+            session_view: None,
+            branch_view: None,
+            provider_data_dir: providers::default_data_dir(),
+            session: SessionManager::in_memory(
+                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
+            config_path: Config::default_path().unwrap_or_else(|| PathBuf::from("qw.toml")),
+            default_model: None,
+            model_choices: Vec::new(),
+            current_model: None,
+            tree_view: None,
             focused: true,
             cursor_blink: true,
+            spinner_frame: 0,
+            stream_text: String::new(),
+            stream_thinking: String::new(),
+            streaming_active: false,
+            thinking_streaming_active: false,
+            cache_baseline: None,
+            compaction: None,
             should_quit: false,
         }
     }
@@ -101,14 +299,242 @@ impl App {
         self.cursor_blink = visible;
     }
 
+    pub(crate) fn spinner_frame(&self) -> usize {
+        self.spinner_frame
+    }
+
+    pub(crate) fn advance_spinner(&mut self) {
+        if matches!(
+            self.status.state,
+            SessionState::Working | SessionState::Compacting
+        ) {
+            self.spinner_frame = (self.spinner_frame + 1) % crate::harness::SPINNER_FRAMES.len();
+        }
+    }
+
+    /// Collect streamed deltas and a completed background provider response.
+    pub fn poll_harness(&mut self) {
+        while let Some(update) = self.harness.poll_stream() {
+            match update {
+                StreamUpdate::Text(delta) => self.append_stream_delta(&delta),
+                StreamUpdate::Thinking(delta) => self.append_stream_thinking(&delta),
+                StreamUpdate::Item(item) => {
+                    self.finish_streaming();
+                    self.push_chat(item);
+                    self.chat_scroll.scroll_to_bottom();
+                }
+            }
+        }
+        if let Some(items) = self.harness.poll_response() {
+            self.finish_streaming();
+            for item in items {
+                self.push_chat(item);
+            }
+            if let Some(metrics) = self.harness.take_metrics() {
+                self.apply_metrics(metrics);
+            }
+            self.status.state = if self.chat.is_empty() {
+                SessionState::New
+            } else {
+                SessionState::Done
+            };
+            self.chat_scroll.scroll_to_bottom();
+            self.maybe_compact();
+        }
+    }
+
+    fn append_stream_delta(&mut self, delta: &str) {
+        self.stream_text.push_str(delta);
+        let item = ChatItem::Assistant(self.stream_text.clone());
+        if self.streaming_active {
+            self.chat.replace_last(item);
+        } else {
+            self.chat.push(item);
+            self.streaming_active = true;
+        }
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn append_stream_thinking(&mut self, delta: &str) {
+        self.stream_thinking.push_str(delta);
+        if !self.streaming_active {
+            let item = ChatItem::Thinking(self.stream_thinking.clone());
+            if self.thinking_streaming_active {
+                self.chat.replace_last(item);
+            } else {
+                self.chat.push(item);
+                self.thinking_streaming_active = true;
+            }
+            if self.chat_scroll.offset() == 0 {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
+    }
+
+    fn finish_streaming(&mut self) {
+        if self.streaming_active {
+            self.chat.pop();
+            self.streaming_active = false;
+        }
+        if self.thinking_streaming_active {
+            self.chat.pop();
+            self.thinking_streaming_active = false;
+        }
+        self.stream_text.clear();
+        self.stream_thinking.clear();
+    }
+
+    pub fn poll_compaction(&mut self) {
+        let Some(receiver) = &self.compaction else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((result, model)) => {
+                self.compaction = None;
+                match result {
+                    Ok(completion) => self.apply_compaction(completion, model),
+                    Err(error) => {
+                        self.status.state = SessionState::Done;
+                        self.push_chat(ChatItem::Error {
+                            source: "compaction".into(),
+                            body: format!("Compaction failed: {error:#}"),
+                            timing: Timing::new(0, 0),
+                        });
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.compaction = None;
+                self.status.state = SessionState::Done;
+                self.push_chat(ChatItem::Error {
+                    source: "compaction".into(),
+                    body: "Compaction ended unexpectedly.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            }
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.compaction.is_some() || self.status.state != SessionState::Done {
+            return;
+        }
+        let limit = self.status.context_limit;
+        if limit == 0 {
+            return;
+        }
+        if self.status.context_used > limit.saturating_sub(COMPACTION_RESERVE_TOKENS) {
+            self.start_compaction(false);
+        }
+    }
+
+    fn start_compaction(&mut self, manual: bool) -> bool {
+        if self.compaction.is_some() || self.harness.is_running() {
+            if manual {
+                self.chat.push(ChatItem::System {
+                    name: "compaction".into(),
+                    params: String::new(),
+                    body: "Compaction is already running.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            return false;
+        }
+        let Some(model) = self.current_model.clone() else {
+            if manual {
+                self.push_chat(ChatItem::Error {
+                    source: "compaction".into(),
+                    body: "Select a model before compacting.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            return false;
+        };
+        let items = self.session.context_items();
+        if items.len() < 2 {
+            if manual {
+                self.push_chat(ChatItem::System {
+                    name: "compaction".into(),
+                    params: String::new(),
+                    body: "Nothing to compact.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            return false;
+        }
+        let prompt = compaction_prompt(&items);
+        let messages = vec![ChatMessage::user(prompt)];
+        let data_dir = self.provider_data_dir.clone();
+        let session_id = format!("{}-compact", self.session.id());
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = providers::complete(
+                &data_dir,
+                &model,
+                &session_id,
+                &messages,
+                &[],
+                Some(COMPACTION_SYSTEM_PROMPT),
+            );
+            let _ = sender.send((result, model));
+        });
+        self.compaction = Some(receiver);
+        self.status.state = SessionState::Compacting;
+        true
+    }
+
+    fn apply_compaction(&mut self, completion: Completion, model: ModelChoice) {
+        let Some((first_kept, tokens_before)) = self.session.compaction_cut(KEEP_RECENT_TOKENS)
+        else {
+            self.status.state = SessionState::Done;
+            return;
+        };
+        let usage = completion.usage;
+        let cost_usd = (usage.input_tokens as f64 * model.input_cost
+            + usage.output_tokens as f64 * model.output_cost
+            + usage.cache_read_tokens as f64 * model.cache_read_cost
+            + usage.cache_write_tokens as f64 * model.cache_write_cost)
+            / 1_000_000.0;
+        if cost_usd > 0.0 {
+            let _ = self.session.append_usage(SessionUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            });
+        }
+        if let Err(error) =
+            self.session
+                .append_compaction(&completion.text, &first_kept, tokens_before)
+        {
+            self.status.state = SessionState::Done;
+            self.push_chat(ChatItem::Error {
+                source: "compaction".into(),
+                body: format!("Could not save compaction: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+        let session = self.session.clone();
+        self.install_session(session);
+        self.status.state = SessionState::Done;
+        self.chat_scroll.scroll_to_bottom();
+    }
+
     /// Add a runtime-produced item. ChatScroll preserves the current anchor
     /// when scrolled and continues following output when at the bottom.
     pub fn push_chat_item(&mut self, item: ChatItem) {
-        self.chat.push(item);
+        self.push_chat(item);
     }
 
     pub fn show_error(&mut self, message: impl Into<String>) {
-        self.chat.push(ChatItem::Error {
+        self.push_chat(ChatItem::Error {
             source: "external editor".into(),
             body: message.into(),
             timing: crate::chat::Timing::new(0, 0),
@@ -124,16 +550,373 @@ impl App {
         self.pending_actions.pop_front()
     }
 
-    pub fn tree_entries(&self) -> Vec<crate::tree::TreeEntry> {
-        crate::tree::entries(&self.chat, &self.user_prompt_rows)
-    }
-
-    pub fn selected_tree_entry(&self) -> Option<usize> {
-        self.tree_selection
-    }
-
     pub fn menu(&self) -> Option<&Menu> {
         self.menu.as_ref()
+    }
+
+    /// Replace the active session and restore its chat, model, and thinking state.
+    pub fn install_session(&mut self, session: SessionManager) {
+        let items = session.chat_items();
+        let model = session.model();
+        let thinking = session.thinking_level();
+        self.session = session;
+        self.session_view = None;
+        self.stream_text.clear();
+        self.stream_thinking.clear();
+        self.streaming_active = false;
+        self.thinking_streaming_active = false;
+        self.chat = ChatLog::from_items(items);
+        self.chat_layout = crate::ui::ChatLayout::default();
+        self.chat_visible_start = 0;
+        self.chat_scroll = ChatScroll::default();
+        self.clear_selection();
+        let totals = self.session.usage_totals();
+        self.status.cost_usd = totals.cost_usd.max(0.0);
+        self.status.input_tokens = totals.input_tokens;
+        self.status.output_tokens = totals.output_tokens;
+        self.status.cache_read_tokens = totals.cache_read_tokens;
+        self.status.cache_write_tokens = totals.cache_write_tokens;
+        self.status.cache_missed_tokens = totals.missed_tokens;
+        self.status.cache_missed_cost = totals.missed_cost;
+        self.status.cache_hit_rate = self.session.cache_hit_rate();
+        self.cache_baseline = self
+            .session
+            .cache_baseline()
+            .map(|(prompt_tokens, reported)| CacheBaseline {
+                prompt_tokens,
+                reported,
+            });
+        self.status.context_used = self.session.context_tokens();
+        self.status.tokens_per_second = 0.0;
+        if let Some(level) = thinking {
+            self.status.thinking_level = level;
+        }
+        self.status.state = if self.chat.is_empty() {
+            SessionState::New
+        } else {
+            SessionState::Done
+        };
+        if let Some((provider, id)) = model {
+            let model = providers::models(&self.provider_data_dir)
+                .into_iter()
+                .find(|model| model.provider == provider && model.id == id);
+            match model {
+                Some(model) => self.apply_model(model),
+                None => {
+                    self.status.model = id.clone();
+                    self.status.context_limit = 0;
+                    self.current_model = Some(ModelChoice {
+                        provider,
+                        provider_name: String::new(),
+                        id,
+                        name: String::new(),
+                        context_window: None,
+                        max_tokens: None,
+                        input_cost: 0.0,
+                        output_cost: 0.0,
+                        cache_read_cost: 0.0,
+                        cache_write_cost: 0.0,
+                        thinking_levels: Vec::new(),
+                        default_thinking_level: String::new(),
+                        apis: std::collections::BTreeMap::new(),
+                    });
+                }
+            }
+        }
+        self.chat_scroll.scroll_to_bottom();
+    }
+
+    pub fn open_session_picker(&mut self, all: bool) {
+        let cwd = self.session.cwd().to_owned();
+        let custom = self.session.custom_session_dir().map(Path::to_owned);
+        self.session_view = Some(SessionView::open(
+            &cwd,
+            custom.as_deref(),
+            all,
+            &self.provider_data_dir,
+        ));
+    }
+
+    fn start_new_session(&mut self) {
+        let cwd = self.session.cwd().to_owned();
+        let custom = self.session.custom_session_dir().map(Path::to_owned);
+        let persist = self.session.is_persisted();
+        self.install_session(SessionManager::new(&cwd, custom.as_deref(), persist));
+        self.status.state = SessionState::New;
+    }
+
+    fn push_chat(&mut self, item: ChatItem) {
+        if let Err(error) = self.session.append_message(item.clone()) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Session save failed: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+        self.chat.push(item);
+    }
+
+    fn select_model(&mut self, model: ModelChoice) {
+        let provider = model.provider.clone();
+        let id = model.id.clone();
+        let previous_level = self.status.thinking_level.clone();
+        self.apply_model(model);
+        if self.status.thinking_level != previous_level {
+            self.record_thinking_level();
+        }
+        if let Err(error) = self.session.append_model_change(&provider, &id) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Could not record model change: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+    }
+
+    fn apply_metrics(&mut self, metrics: RunMetrics) {
+        let seconds = metrics.elapsed.as_secs_f64();
+        self.status.tokens_per_second = if seconds > 0.0 {
+            metrics.output_tokens as f64 / seconds
+        } else {
+            0.0
+        };
+        self.status.context_used = metrics.context_tokens();
+        self.status.cost_usd = (self.status.cost_usd + metrics.cost_usd).max(0.0);
+        self.status.input_tokens += metrics.input_tokens;
+        self.status.output_tokens += metrics.output_tokens;
+        self.status.cache_read_tokens += metrics.cache_read_tokens;
+        self.status.cache_write_tokens += metrics.cache_write_tokens;
+        if let Some(context) = self
+            .current_model
+            .as_ref()
+            .and_then(|model| model.context_window)
+        {
+            self.status.context_limit = context;
+        }
+
+        let prompt_tokens = metrics
+            .input_tokens
+            .saturating_add(metrics.cache_read_tokens)
+            .saturating_add(metrics.cache_write_tokens);
+        self.status.cache_hit_rate = (prompt_tokens > 0)
+            .then(|| metrics.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0);
+
+        let mut missed_tokens = 0;
+        let mut missed_cost = 0.0;
+        if prompt_tokens > 0
+            && let Some(previous) = self.cache_baseline
+            && (metrics.cache_read_tokens + metrics.cache_write_tokens > 0 || previous.reported)
+        {
+            let missed = previous
+                .prompt_tokens
+                .min(prompt_tokens)
+                .saturating_sub(metrics.cache_read_tokens);
+            if missed > 1024 {
+                missed_tokens = missed;
+                if let Some(model) = &self.current_model {
+                    missed_cost = missed as f64
+                        * (model.input_cost - model.cache_read_cost).max(0.0)
+                        / 1_000_000.0;
+                }
+                self.status.cache_missed_tokens += missed_tokens;
+                self.status.cache_missed_cost += missed_cost;
+            }
+        }
+        self.cache_baseline = Some(CacheBaseline {
+            prompt_tokens,
+            reported: metrics.cache_read_tokens + metrics.cache_write_tokens > 0
+                || self
+                    .cache_baseline
+                    .is_some_and(|baseline| baseline.reported),
+        });
+
+        let usage = SessionUsage {
+            input_tokens: metrics.input_tokens,
+            output_tokens: metrics.output_tokens,
+            cache_read_tokens: metrics.cache_read_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
+            cost_usd: metrics.cost_usd,
+            missed_tokens,
+            missed_cost,
+        };
+        if let Err(error) = self.session.append_usage(usage) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Could not record usage: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+        if missed_tokens > 1024 {
+            self.push_chat(ChatItem::System {
+                name: "cache".into(),
+                params: "miss".into(),
+                body: format!(
+                    "Cache miss: {} prompt tokens re-billed (~${missed_cost:.3}).",
+                    crate::harness::format_context_size(missed_tokens)
+                ),
+                timing: Timing::new(0, 0),
+            });
+        }
+    }
+
+    fn record_thinking_level(&mut self) {
+        let level = self.status.thinking_level.clone();
+        if let Err(error) = self.session.append_thinking_level_change(&level) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Could not record thinking level: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+    }
+
+    pub fn current_model(&self) -> Option<&ModelChoice> {
+        self.current_model.as_ref()
+    }
+
+    /// Apply the configured default model, resolving its display name from the
+    /// cached provider catalog when available.
+    pub fn set_configured_model(&mut self, provider: &str, id: &str) {
+        self.default_model = Some((provider.to_owned(), id.to_owned()));
+        if let Some(model) = providers::models(&self.provider_data_dir)
+            .into_iter()
+            .find(|model| model.provider == provider && model.id == id)
+        {
+            self.apply_model(model);
+        } else {
+            self.status.model = id.to_owned();
+        }
+    }
+
+    fn apply_model(&mut self, model: ModelChoice) {
+        self.status.model = if model.name.is_empty() {
+            model.id.clone()
+        } else {
+            model.name.clone()
+        };
+        if let Some(context) = model.context_window {
+            self.status.context_limit = context;
+            self.status.context_used = 0;
+        }
+        let levels = thinking_levels(&model);
+        if !levels
+            .iter()
+            .any(|level| level == &self.status.thinking_level)
+        {
+            let preferred = if levels
+                .iter()
+                .any(|level| level == &model.default_thinking_level)
+            {
+                model.default_thinking_level.clone()
+            } else if levels.iter().any(|level| level == "medium") {
+                "medium".to_owned()
+            } else if levels.iter().any(|level| level == "high") {
+                "high".to_owned()
+            } else {
+                levels[0].clone()
+            };
+            self.status.thinking_level = preferred;
+        }
+        self.current_model = Some(model);
+    }
+
+    fn cycle_thinking_level(&mut self) {
+        let levels = self
+            .current_model
+            .as_ref()
+            .map(thinking_levels)
+            .unwrap_or_else(|| {
+                providers::DEFAULT_THINKING_LEVELS
+                    .iter()
+                    .map(|level| (*level).to_owned())
+                    .collect()
+            });
+        if levels.is_empty() {
+            return;
+        }
+        let current = levels
+            .iter()
+            .position(|level| level == &self.status.thinking_level)
+            .unwrap_or(levels.len() - 1);
+        let next = levels[(current + 1) % levels.len()].clone();
+        if next != self.status.thinking_level {
+            self.status.thinking_level = next;
+            self.record_thinking_level();
+        }
+    }
+
+    fn default_model_reference(&self) -> Option<(&str, &str)> {
+        self.default_model
+            .as_ref()
+            .map(|(provider, id)| (provider.as_str(), id.as_str()))
+    }
+
+    fn save_default_model(&mut self) {
+        let Some(MenuAction::Model {
+            provider,
+            provider_name,
+            id,
+            name,
+            context_window,
+        }) = self
+            .menu
+            .as_ref()
+            .and_then(Menu::selected_item)
+            .map(|item| item.action.clone())
+        else {
+            return;
+        };
+
+        let model = self
+            .model_choices
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .cloned()
+            .unwrap_or_else(|| ModelChoice {
+                provider: provider.clone(),
+                provider_name: provider_name.clone(),
+                id: id.clone(),
+                name: name.clone(),
+                context_window,
+                max_tokens: None,
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+                apis: std::collections::BTreeMap::new(),
+            });
+        self.default_model = Some((provider.clone(), id.clone()));
+        self.select_model(model);
+        self.editor.clear();
+        self.model_choices.clear();
+        self.close_menu();
+
+        let (item, scroll) = match Config::set_default_model_at(&self.config_path, &provider, &id) {
+            Ok(()) => (
+                ChatItem::System {
+                    name: "models".into(),
+                    params: id.clone(),
+                    body: format!("Default model set to {name} ({provider_name}/{id})."),
+                    timing: Timing::new(0, 0),
+                },
+                true,
+            ),
+            Err(error) => (
+                ChatItem::Error {
+                    source: "models".into(),
+                    body: format!("Could not save default model: {error:#}"),
+                    timing: Timing::new(0, 0),
+                },
+                true,
+            ),
+        };
+        self.push_chat(item);
+        if scroll {
+            self.chat_scroll.scroll_to_bottom();
+            self.clear_selection();
+        }
     }
 
     pub(crate) fn sync_menu(&mut self) {
@@ -141,11 +924,13 @@ impl App {
         if self.menu_key.as_ref() == Some(&key) {
             return;
         }
-        self.menu = Menu::build(
-            self.editor.text(),
-            self.editor.cursor(),
-            &self.completion_root,
-        );
+        let text = self.editor.text();
+        let cursor = self.editor.cursor();
+        self.menu = if let Some(query) = models_query(text, cursor) {
+            Menu::models(&self.model_choices, query, self.default_model_reference())
+        } else {
+            Menu::build(text, cursor, &self.completion_root)
+        };
         self.menu_key = Some(key);
     }
 
@@ -156,14 +941,35 @@ impl App {
 
     pub fn handle_event(&mut self, event: Event) {
         self.sync_menu();
-        if self.tree_selection.is_some() && matches!(event, Event::Mouse(_)) {
+        if (self.tree_view.is_some()
+            || self.provider_view.is_some()
+            || self.session_view.is_some()
+            || self.branch_view.is_some())
+            && matches!(event, Event::Mouse(_))
+        {
             return;
         }
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.handle_key(key);
             }
-            Event::Paste(text) => self.editor.insert_str(&text),
+            Event::Paste(text) => {
+                if let Some(input) = self
+                    .provider_view
+                    .as_mut()
+                    .and_then(|view| view.input.as_mut())
+                {
+                    input.push_str(&text);
+                } else if let Some(input) = self
+                    .session_view
+                    .as_mut()
+                    .and_then(|view| view.input.as_mut())
+                {
+                    input.push_str(&text);
+                } else {
+                    self.editor.insert_str(&text);
+                }
+            }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Resize(_, _) => self.clear_selection(),
             Event::FocusGained => self.focused = true,
@@ -173,8 +979,20 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        if self.tree_selection.is_some() {
+        if self.tree_view.is_some() {
             self.handle_tree_key(key);
+            return;
+        }
+        if self.provider_view.is_some() {
+            self.handle_provider_key(key);
+            return;
+        }
+        if self.branch_view.is_some() {
+            self.handle_branch_key(key);
+            return;
+        }
+        if self.session_view.is_some() {
+            self.handle_session_key(key);
             return;
         }
         if key.code == KeyCode::Esc {
@@ -187,6 +1005,16 @@ impl App {
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.cancel();
+            return;
+        }
+        if key.code == KeyCode::Char('s')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.kind == MenuKind::Models)
+        {
+            self.save_default_model();
             return;
         }
 
@@ -211,7 +1039,7 @@ impl App {
                 }
             }
             KeyCode::BackTab | KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.status.cycle_thinking_level();
+                self.cycle_thinking_level();
             }
             KeyCode::PageUp if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.jump_to_user_prompt(false);
@@ -379,11 +1207,348 @@ impl App {
         })
     }
 
+    fn handle_branch_key(&mut self, key: KeyEvent) {
+        let cwd = self.session.cwd().to_owned();
+        let custom = self.session.custom_session_dir().map(Path::to_owned);
+        let Some(mut view) = self.branch_view.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Up => view.select(false),
+            KeyCode::Down => view.select(true),
+            KeyCode::Enter => {
+                let Some(point) = view.points.get(view.selected).cloned() else {
+                    self.branch_view = Some(view);
+                    return;
+                };
+                let result = match view.mode {
+                    BranchMode::Branch => self
+                        .session
+                        .branch_at(&point.id)
+                        .map(|()| self.session.clone()),
+                    BranchMode::Fork => self.session.fork_at(&point.id, &cwd, custom.as_deref()),
+                };
+                match result {
+                    Ok(mut session) => {
+                        let message = match view.mode {
+                            BranchMode::Branch => format!("Branched at: {}", point.text),
+                            BranchMode::Fork => format!("Forked at: {}", point.text),
+                        };
+                        session
+                            .append_message(ChatItem::System {
+                                name: "session".into(),
+                                params: String::new(),
+                                body: message,
+                                timing: Timing::new(0, 0),
+                            })
+                            .ok();
+                        self.install_session(session);
+                        return;
+                    }
+                    Err(error) => view.message = Some(format!("Could not branch: {error:#}")),
+                }
+            }
+            _ => {}
+        }
+        self.branch_view = Some(view);
+    }
+
+    fn handle_session_key(&mut self, key: KeyEvent) {
+        let cwd = self.session.cwd().to_owned();
+        let custom = self.session.custom_session_dir().map(Path::to_owned);
+        let data_dir = self.provider_data_dir.clone();
+        let Some(mut view) = self.session_view.take() else {
+            return;
+        };
+
+        if let Some(input) = view.input.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    view.input = None;
+                    view.rename_path = None;
+                }
+                KeyCode::Enter => {
+                    let name = std::mem::take(input);
+                    let path = view.rename_path.take();
+                    let message = if let Some(path) = path {
+                        let result = SessionManager::open(&path, custom.as_deref())
+                            .and_then(|mut session| session.set_name(&name));
+                        Some(match result {
+                            Ok(()) => format!("Renamed session to {name}."),
+                            Err(error) => format!("Could not rename session: {error:#}"),
+                        })
+                    } else {
+                        None
+                    };
+                    view.input = None;
+                    view.reload(&cwd, custom.as_deref(), &data_dir);
+                    view.message = message;
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input.push(character);
+                }
+                _ => {}
+            }
+            self.session_view = Some(view);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Up => view.select(false),
+            KeyCode::Down => view.select(true),
+            KeyCode::Tab => {
+                view.all = !view.all;
+                view.selected = 0;
+                view.reload(&cwd, custom.as_deref(), &data_dir);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                view.show_archived = !view.show_archived;
+                view.selected = 0;
+                let showing = view.show_archived;
+                view.reload(&cwd, custom.as_deref(), &data_dir);
+                view.message = Some(if showing {
+                    "Showing archived sessions.".into()
+                } else {
+                    "Hiding archived sessions.".into()
+                });
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                view.reload(&cwd, custom.as_deref(), &data_dir)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.start_new_session();
+                return;
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if let Some(info) = view.selected().cloned() {
+                    if info.archived {
+                        view.message = Some("Archived sessions cannot be renamed.".into());
+                    } else if Some(info.path.as_path()) == self.session.file() {
+                        view.message = Some("Cannot rename the active session.".into());
+                    } else {
+                        view.input = Some(info.name.unwrap_or_default());
+                        view.rename_path = Some(info.path);
+                    }
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if let Some(info) = view.selected().cloned() {
+                    if info.archived {
+                        let message = match session::delete_archive(&info.path) {
+                            Ok(()) => "Archived session permanently deleted.".into(),
+                            Err(error) => format!("Could not delete archive: {error:#}"),
+                        };
+                        view.reload(&cwd, custom.as_deref(), &data_dir);
+                        view.message = Some(message);
+                    } else if Some(info.path.as_path()) == self.session.file() {
+                        view.message = Some("Cannot archive the active session.".into());
+                    } else {
+                        let message = match session::archive(&info, &data_dir) {
+                            Ok(path) => format!("Session archived to {}.", path.display()),
+                            Err(error) => format!("Could not archive session: {error:#}"),
+                        };
+                        view.reload(&cwd, custom.as_deref(), &data_dir);
+                        view.message = Some(message);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(info) = view.selected().cloned() {
+                    if info.archived {
+                        let archive_cwd = PathBuf::from(&info.cwd);
+                        let restore_custom = if archive_cwd == cwd {
+                            custom.as_deref()
+                        } else {
+                            None
+                        };
+                        match session::restore_archive(
+                            &info.path,
+                            &archive_cwd,
+                            restore_custom,
+                            &data_dir,
+                        )
+                        .and_then(|path| SessionManager::open(&path, restore_custom))
+                        {
+                            Ok(session) => {
+                                self.install_session(session);
+                                return;
+                            }
+                            Err(error) => {
+                                view.message = Some(format!("Could not restore archive: {error:#}"))
+                            }
+                        }
+                    } else {
+                        match SessionManager::open(&info.path, custom.as_deref()) {
+                            Ok(session) => {
+                                self.install_session(session);
+                                return;
+                            }
+                            Err(error) => {
+                                view.message = Some(format!("Could not open session: {error:#}"))
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.session_view = Some(view);
+    }
+
+    fn handle_provider_key(&mut self, key: KeyEvent) {
+        if self
+            .provider_view
+            .as_ref()
+            .is_some_and(|view| view.input.is_some())
+        {
+            self.handle_provider_login_key(key);
+            return;
+        }
+
+        let data_dir = self.provider_data_dir.clone();
+        let Some(view) = self.provider_view.as_ref() else {
+            return;
+        };
+        let provider = view.statuses.get(view.selected).cloned();
+        let mut message = None;
+
+        match key.code {
+            KeyCode::Esc => {
+                self.provider_view = None;
+                return;
+            }
+            KeyCode::Up => {
+                if let Some(view) = self.provider_view.as_mut() {
+                    view.select(false);
+                }
+                return;
+            }
+            KeyCode::Down => {
+                if let Some(view) = self.provider_view.as_mut() {
+                    view.select(true);
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(view) = self.provider_view.as_mut() {
+                    view.input = Some(String::new());
+                    view.message = None;
+                }
+                return;
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                if let Some(provider) = provider {
+                    if !provider.logged_in {
+                        message = Some(format!("{} is not logged in", provider.name));
+                    } else {
+                        message = Some(match providers::logout(&data_dir, &provider.id) {
+                            Ok(()) => format!("Logged out of {}", provider.name),
+                            Err(error) => format!("Logout failed: {error:#}"),
+                        });
+                    }
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if let Some(provider) = provider {
+                    message = Some(match providers::refresh(&data_dir, &provider.id) {
+                        Ok(report) => format!(
+                            "Refreshed {} | {} models from {}",
+                            provider.name, report.model_count, report.endpoint
+                        ),
+                        Err(error) => format!("Refresh failed: {error:#}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(view) = self.provider_view.as_mut() {
+            view.reload(&data_dir);
+            view.message = message;
+        }
+    }
+
+    fn handle_provider_login_key(&mut self, key: KeyEvent) {
+        let data_dir = self.provider_data_dir.clone();
+        let mut submit = None;
+        {
+            let Some(view) = self.provider_view.as_mut() else {
+                return;
+            };
+            let Some(input) = view.input.as_mut() else {
+                return;
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    view.input = None;
+                    view.message = None;
+                }
+                KeyCode::Enter => {
+                    submit = Some(std::mem::take(input));
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input.push(character);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(api_key) = submit {
+            let Some(mut view) = self.provider_view.take() else {
+                return;
+            };
+            let provider = view.selected_id().and_then(|id| {
+                view.statuses
+                    .iter()
+                    .find(|status| status.id == id)
+                    .map(|status| status.name.clone())
+            });
+            let result = view
+                .selected_id()
+                .map(|id| providers::login(&data_dir, &id, &api_key));
+            view.input = None;
+            view.reload(&data_dir);
+            view.message = match (provider, result) {
+                (Some(name), Some(Ok(()))) => {
+                    Some(format!("Logged in to {name} | press r to refresh"))
+                }
+                (Some(_), Some(Err(error))) => Some(format!("Login failed: {error:#}")),
+                _ => Some("Login failed: no provider selected".to_owned()),
+            };
+            self.provider_view = Some(view);
+        }
+    }
+
     fn cancel(&mut self) {
         if !self.editor.is_empty() {
             self.editor.clear();
         } else if self.harness.is_running() {
             self.harness.cancel();
+            self.finish_streaming();
+            self.status.state = if self.chat.is_empty() {
+                SessionState::New
+            } else {
+                SessionState::Done
+            };
+        } else if self.compaction.is_some() {
+            self.compaction = None;
+            self.status.state = SessionState::Done;
         } else {
             self.should_quit = true;
         }
@@ -398,44 +1563,36 @@ impl App {
     }
 
     fn handle_tree_key(&mut self, key: KeyEvent) {
-        let count = self.tree_entries().len();
+        let Some(mut view) = self.tree_view.take() else {
+            return;
+        };
         match key.code {
-            KeyCode::Esc => self.tree_selection = None,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.tree_selection = None;
-            }
-            KeyCode::Up => {
-                if let Some(selected) = &mut self.tree_selection {
-                    *selected = selected.saturating_sub(1);
-                }
-            }
-            KeyCode::Down => {
-                if let Some(selected) = &mut self.tree_selection {
-                    *selected = (*selected + 1).min(count.saturating_sub(1));
-                }
-            }
-            KeyCode::PageUp => {
-                if let Some(selected) = &mut self.tree_selection {
-                    *selected = selected.saturating_sub(5);
-                }
-            }
-            KeyCode::PageDown => {
-                if let Some(selected) = &mut self.tree_selection {
-                    *selected = (*selected + 5).min(count.saturating_sub(1));
-                }
-            }
-            KeyCode::Home => self.tree_selection = Some(0),
-            KeyCode::End => self.tree_selection = Some(count.saturating_sub(1)),
+            KeyCode::Esc => return,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
+            KeyCode::Up => view.move_selection(false),
+            KeyCode::Down => view.move_selection(true),
+            KeyCode::PageUp => view.select(view.selected.saturating_sub(5)),
+            KeyCode::PageDown => view.select(view.selected.saturating_add(5)),
+            KeyCode::Home => view.select(0),
+            KeyCode::End => view.select(view.entries.len().saturating_sub(1)),
+            KeyCode::Char(' ') => view.toggle_selected(&self.session),
             KeyCode::Enter => {
-                let selected = self.tree_selection.unwrap_or(0);
-                if let Some(entry) = self.tree_entries().get(selected) {
-                    self.chat_scroll.scroll_to(entry.row);
-                    self.chat_visible_start = entry.row;
+                let Some(id) = view.selected_id().map(str::to_owned) else {
+                    self.tree_view = Some(view);
+                    return;
+                };
+                if let Ok(editor_text) = self.session.navigate_to(&id) {
+                    let session = self.session.clone();
+                    self.install_session(session);
+                    if let Some(text) = editor_text {
+                        self.editor.set_text(&text);
+                    }
+                    return;
                 }
-                self.tree_selection = None;
             }
             _ => {}
         }
+        self.tree_view = Some(view);
     }
 
     fn select_menu(&mut self, forward: bool) {
@@ -470,18 +1627,184 @@ impl App {
                 self.editor.set_cursor(cursor);
                 self.close_menu();
             }
+            MenuAction::Model {
+                provider,
+                id,
+                name,
+                context_window,
+                ..
+            } => {
+                let model = self
+                    .model_choices
+                    .iter()
+                    .find(|model| model.provider == provider && model.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| ModelChoice {
+                        provider,
+                        provider_name: String::new(),
+                        id,
+                        name,
+                        context_window,
+                        max_tokens: None,
+                        input_cost: 0.0,
+                        output_cost: 0.0,
+                        cache_read_cost: 0.0,
+                        cache_write_cost: 0.0,
+                        thinking_levels: Vec::new(),
+                        default_thinking_level: String::new(),
+                        apis: std::collections::BTreeMap::new(),
+                    });
+                self.select_model(model);
+                self.editor.clear();
+                self.model_choices.clear();
+                self.close_menu();
+            }
         }
     }
 
     fn execute_command(&mut self, command: &'static SlashCommand) {
+        let full_text = self.editor.text().to_owned();
         self.editor.clear();
         self.close_menu();
         if command.name == "tree" {
-            let count = self.tree_entries().len();
-            self.tree_selection = Some(count.saturating_sub(1));
-            self.tree_scroll = 0;
+            self.tree_view = TreeView::open(&self.session);
+            if self.tree_view.is_none() {
+                self.push_chat(ChatItem::System {
+                    name: "session".into(),
+                    params: "tree".into(),
+                    body: "No session entries to show.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            }
+        } else if command.name == "resume" {
+            self.open_session_picker(false);
+        } else if command.name == "branch" || command.name == "fork" {
+            let points = self.session.branch_points();
+            if points.is_empty() {
+                self.push_chat(ChatItem::System {
+                    name: "session".into(),
+                    params: command.name.into(),
+                    body: "No user prompts to branch from.".into(),
+                    timing: Timing::new(0, 0),
+                });
+            } else {
+                let mode = if command.name == "fork" {
+                    BranchMode::Fork
+                } else {
+                    BranchMode::Branch
+                };
+                self.branch_view = Some(BranchView::open(mode, points));
+            }
+        } else if command.name == "clone" {
+            let cwd = self.session.cwd().to_owned();
+            let custom = self.session.custom_session_dir().map(Path::to_owned);
+            match self.session.clone_current(&cwd, custom.as_deref()) {
+                Ok(mut session) => {
+                    session
+                        .append_message(ChatItem::System {
+                            name: "session".into(),
+                            params: "clone".into(),
+                            body: "Session cloned.".into(),
+                            timing: Timing::new(0, 0),
+                        })
+                        .ok();
+                    self.install_session(session);
+                }
+                Err(error) => self.push_chat(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Could not clone session: {error:#}"),
+                    timing: Timing::new(0, 0),
+                }),
+            }
+        } else if command.name == "export" {
+            let markdown = self.session.markdown();
+            let path = self.session.export_path_in(&self.provider_data_dir);
+            let result = (|| -> std::io::Result<()> {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, markdown)
+            })();
+            match result {
+                Ok(()) => self.push_chat(ChatItem::System {
+                    name: "session".into(),
+                    params: "export".into(),
+                    body: format!("Session exported to {}.", path.display()),
+                    timing: Timing::new(0, 0),
+                }),
+                Err(error) => self.push_chat(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Could not export session: {error}"),
+                    timing: Timing::new(0, 0),
+                }),
+            }
+        } else if command.name == "compact" {
+            self.start_compaction(true);
+        } else if command.name == "share" {
+            let markdown = self.session.markdown();
+            self.pending_actions
+                .push_back(AppAction::CopyText(markdown));
+            self.push_chat(ChatItem::System {
+                name: "session".into(),
+                params: "share".into(),
+                body: "Session Markdown copied to the clipboard.".into(),
+                timing: Timing::new(0, 0),
+            });
+        } else if command.name == "new" {
+            self.start_new_session();
+        } else if command.name == "clear" {
+            self.session.reset_leaf();
+            let session = self.session.clone();
+            self.install_session(session);
+            self.status.state = SessionState::New;
+        } else if command.name == "name" {
+            let name = full_text
+                .strip_prefix("/name")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                self.push_chat(ChatItem::System {
+                    name: "session".into(),
+                    params: "name".into(),
+                    body: "Usage: /name <session name>".into(),
+                    timing: Timing::new(0, 0),
+                });
+            } else {
+                match self.session.set_name(&name) {
+                    Ok(()) => self.push_chat(ChatItem::System {
+                        name: "session".into(),
+                        params: name.clone(),
+                        body: format!("Session named {name}."),
+                        timing: Timing::new(0, 0),
+                    }),
+                    Err(error) => self.push_chat(ChatItem::Error {
+                        source: "session".into(),
+                        body: format!("Could not name session: {error:#}"),
+                        timing: Timing::new(0, 0),
+                    }),
+                }
+            }
+        } else if command.name == "providers" {
+            self.provider_view = Some(ProviderView::open(&self.provider_data_dir));
+        } else if command.name == "models" {
+            let choices = providers::models(&self.provider_data_dir);
+            if choices.is_empty() {
+                self.push_chat(ChatItem::System {
+                    name: "models".into(),
+                    params: "models".into(),
+                    body: "No cached models. Run /providers and press r to refresh.".into(),
+                    timing: Timing::new(0, 0),
+                });
+                self.chat_scroll.scroll_to_bottom();
+            } else {
+                self.model_choices = choices;
+                self.editor.set_text("/models ");
+                self.menu = None;
+                self.menu_key = None;
+            }
         } else {
-            self.chat.push(commands::execute(command));
+            self.push_chat(commands::execute(command));
             self.chat_scroll.scroll_to_bottom();
         }
     }
@@ -490,14 +1813,109 @@ impl App {
         if self.editor.text().trim().is_empty() {
             return;
         }
+        if self.compaction.is_some() {
+            self.chat.push(ChatItem::System {
+                name: "compaction".into(),
+                params: String::new(),
+                body: "Wait for compaction to finish before sending another prompt.".into(),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
         self.clear_selection();
         let prompt = self.editor.take();
         let prompt = prompt.trim_end().to_owned();
-        self.chat.push(ChatItem::User(prompt.clone()));
+        self.push_chat(ChatItem::User(prompt.clone()));
         self.chat_scroll.scroll_to_bottom();
-        let responses = self.harness.submit(&prompt);
-        self.chat.extend(responses);
+        self.status.state = SessionState::Working;
+        let history = self.chat.to_vec();
+        let model = self.current_model.clone();
+        let session_id = self.session.id().to_owned();
+        let session_file = self.session.file().map(Path::to_owned);
+        let cwd = self.session.cwd().to_owned();
+        let data_dir = self.provider_data_dir.clone();
+        let thinking_level = self.status.thinking_level.clone();
+        let system_prompt = crate::system_prompt::build(&cwd, &data_dir, model.as_ref());
+        let responses = self.harness.submit_with_context(HarnessContext {
+            prompt: &prompt,
+            history: &history,
+            model: model.as_ref(),
+            session_id: &session_id,
+            session_file: session_file.as_deref(),
+            cwd: &cwd,
+            data_dir: &data_dir,
+            thinking_level: &thinking_level,
+            system_prompt: &system_prompt,
+        });
+        for response in responses {
+            self.push_chat(response);
+        }
+        if let Some(metrics) = self.harness.take_metrics() {
+            self.apply_metrics(metrics);
+        }
+        self.status.state = if self.harness.is_running() {
+            SessionState::Working
+        } else {
+            SessionState::Done
+        };
+        if self.status.state == SessionState::Done {
+            self.maybe_compact();
+        }
     }
+}
+
+const COMPACTION_SYSTEM_PROMPT: &str =
+    "You summarize conversations into structured context checkpoints for another LLM.";
+const COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+const KEEP_RECENT_TOKENS: u64 = 20_000;
+
+fn compaction_prompt(items: &[ChatItem]) -> String {
+    let mut conversation = String::new();
+    for item in items {
+        match item {
+            ChatItem::User(text) => conversation.push_str(&format!("User:\n{text}\n\n")),
+            ChatItem::Assistant(text) => {
+                conversation.push_str(&format!("Assistant:\n{text}\n\n"));
+            }
+            ChatItem::Thinking(text) => {
+                conversation.push_str(&format!("Thinking:\n{text}\n\n"));
+            }
+            ChatItem::System {
+                name, params, body, ..
+            } => conversation.push_str(&format!("System {name} {params}:\n{body}\n\n")),
+            ChatItem::Error { source, body, .. } => {
+                conversation.push_str(&format!("Error {source}:\n{body}\n\n"));
+            }
+            ChatItem::ToolCall {
+                id: _,
+                name,
+                arguments,
+                result,
+                ..
+            } => conversation.push_str(&format!(
+                "Tool {name}:\nArguments: {arguments}\nResult: {result}\n\n"
+            )),
+        }
+    }
+    format!(
+        "<conversation>\n{conversation}</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this exact format:\n\n## Goal\n[What is the user trying to accomplish?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements]\n\n## Progress\n### Done\n- [x] [Completed work]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Blockers, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered next actions]\n\n## Critical Context\n- [Data, paths, examples, or references needed to continue]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+    )
+}
+
+fn thinking_levels(model: &ModelChoice) -> Vec<String> {
+    if model.thinking_levels.is_empty() {
+        providers::DEFAULT_THINKING_LEVELS
+            .iter()
+            .map(|level| (*level).to_owned())
+            .collect()
+    } else {
+        model.thinking_levels.clone()
+    }
+}
+
+fn models_query(text: &str, cursor: usize) -> Option<&str> {
+    let before = &text[..cursor.min(text.len())];
+    before.strip_prefix("/models ")
 }
 
 #[cfg(test)]
@@ -513,6 +1931,99 @@ mod tests {
     impl Harness for RunningHarness {
         fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
             Vec::new()
+        }
+
+        fn cancel(&mut self) {
+            self.running = false;
+        }
+
+        fn is_running(&self) -> bool {
+            self.running
+        }
+    }
+
+    #[derive(Debug)]
+    struct MetricsHarness {
+        metrics: Option<RunMetrics>,
+    }
+
+    impl Harness for MetricsHarness {
+        fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+            vec![ChatItem::Assistant("measured".into())]
+        }
+
+        fn cancel(&mut self) {}
+
+        fn is_running(&self) -> bool {
+            false
+        }
+
+        fn take_metrics(&mut self) -> Option<RunMetrics> {
+            self.metrics.take()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct AsyncHarness {
+        pending: Option<Vec<ChatItem>>,
+        running: bool,
+    }
+
+    impl Harness for AsyncHarness {
+        fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+            Vec::new()
+        }
+
+        fn submit_with_context(&mut self, _context: HarnessContext<'_>) -> Vec<ChatItem> {
+            self.running = true;
+            Vec::new()
+        }
+
+        fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
+            if self.running {
+                self.running = false;
+                self.pending.take()
+            } else {
+                None
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.running = false;
+        }
+
+        fn is_running(&self) -> bool {
+            self.running
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct StreamHarness {
+        updates: std::collections::VecDeque<StreamUpdate>,
+        done: Option<Vec<ChatItem>>,
+        running: bool,
+    }
+
+    impl Harness for StreamHarness {
+        fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+            Vec::new()
+        }
+
+        fn submit_with_context(&mut self, _context: HarnessContext<'_>) -> Vec<ChatItem> {
+            self.running = true;
+            Vec::new()
+        }
+
+        fn poll_stream(&mut self) -> Option<StreamUpdate> {
+            self.updates.pop_front()
+        }
+
+        fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
+            let done = self.done.take();
+            if done.is_some() {
+                self.running = false;
+            }
+            done
         }
 
         fn cancel(&mut self) {
@@ -704,25 +2215,570 @@ mod tests {
     }
 
     #[test]
-    fn tree_navigates_and_jumps_to_a_user_query() {
-        let mut app = App::new("qw".into());
-        app.user_prompt_rows = vec![2, 8, 15];
-        app.handle_event(Event::Paste("/tree".into()));
+    fn state_moves_from_working_to_done_and_advances_the_spinner() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(AsyncHarness {
+                pending: Some(vec![ChatItem::Assistant("later".into())]),
+                running: false,
+            }),
+        );
+        assert_eq!(app.status.state, SessionState::New);
+        app.handle_event(Event::Paste("hello".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.selected_tree_entry(), Some(4));
-        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.selected_tree_entry(), Some(3));
-        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE));
-        assert_eq!(app.selected_tree_entry(), Some(0));
-        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.selected_tree_entry(), None);
-        assert_eq!(app.chat_visible_start, 2);
+        assert_eq!(app.status.state, SessionState::Working);
+        let frame = app.spinner_frame();
+        app.advance_spinner();
+        assert_ne!(app.spinner_frame(), frame);
 
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Done);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "later"))
+        );
+    }
+
+    #[test]
+    fn compaction_result_updates_the_session_and_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut app = App::new("qw".into());
+        app.install_session(populated_session(&cwd, &sessions));
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test Model".into(),
+            context_window: Some(1_000_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send((
+                Ok(Completion {
+                    text: "checkpoint summary".into(),
+                    thinking: String::new(),
+                    usage: crate::providers::Usage::default(),
+                    tool_calls: Vec::new(),
+                }),
+                model,
+            ))
+            .unwrap();
+        app.status.state = SessionState::Compacting;
+        app.compaction = Some(receiver);
+        app.poll_compaction();
+
+        assert_eq!(app.status.state, SessionState::Done);
+        assert!(app.session.chat_items().iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. } if name == "compaction" && body == "checkpoint summary")
+        }));
+        assert!(
+            app.chat.iter().any(|item| {
+                matches!(item, ChatItem::System { name, .. } if name == "compaction")
+            })
+        );
+    }
+
+    #[test]
+    fn cache_misses_are_detected_and_persisted() {
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000_000),
+            max_tokens: None,
+            input_cost: 2.0,
+            output_cost: 6.0,
+            cache_read_cost: 0.2,
+            cache_write_cost: 0.0,
+            thinking_levels: vec!["off".into(), "high".into()],
+            default_thinking_level: "high".into(),
+            apis: std::collections::BTreeMap::new(),
+        });
+
+        app.apply_metrics(RunMetrics {
+            input_tokens: 0,
+            output_tokens: 10,
+            cache_read_tokens: 2_000,
+            cache_write_tokens: 0,
+            elapsed: std::time::Duration::from_secs(1),
+            cost_usd: 0.001,
+        });
+        assert_eq!(app.status.cache_hit_rate, Some(100.0));
+
+        app.apply_metrics(RunMetrics {
+            input_tokens: 2_000,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            elapsed: std::time::Duration::from_secs(1),
+            cost_usd: 0.004,
+        });
+        assert_eq!(app.status.cache_missed_tokens, 2_000);
+        assert!((app.status.cache_missed_cost - 0.0036).abs() < 1e-9);
+        assert_eq!(app.session.usage_totals().missed_tokens, 2_000);
+        assert_eq!(app.session.usage_totals().cache_read_tokens, 2_000);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| { matches!(item, ChatItem::System { name, .. } if name == "cache") })
+        );
+    }
+
+    #[test]
+    fn usage_updates_tps_context_cost_and_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(MetricsHarness {
+                metrics: Some(RunMetrics {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: 20,
+                    cache_write_tokens: 10,
+                    elapsed: std::time::Duration::from_secs(2),
+                    cost_usd: 0.0123,
+                }),
+            }),
+        );
+        app.install_session(SessionManager::new(&cwd, Some(&sessions), true));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test Model".into(),
+            context_window: Some(1_000_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        });
+
+        app.handle_event(Event::Paste("measure me".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!((app.status.tokens_per_second - 25.0).abs() < 0.001);
+        assert_eq!(app.status.context_used, 180);
+        assert_eq!(app.status.context_limit, 1_000_000);
+        assert!((app.status.cost_usd - 0.0123).abs() < 1e-9);
+        assert!((app.session.total_cost() - 0.0123).abs() < 1e-9);
+        assert_eq!(app.session.context_tokens(), 180);
+
+        let path = app.session.file().unwrap().to_owned();
+        let mut resumed = App::new("qw".into());
+        resumed.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
+        assert!((resumed.status.cost_usd - 0.0123).abs() < 1e-9);
+        assert_eq!(resumed.status.context_used, 180);
+    }
+
+    #[test]
+    fn chat_is_persisted_and_restored_by_a_new_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut app = App::new("qw".into());
+        app.session = SessionManager::new(&cwd, Some(&sessions), true);
+
+        app.handle_event(Event::Paste("persist me".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let path = app.session.file().unwrap().to_owned();
+        assert!(path.exists());
+
+        let mut resumed = App::new("qw".into());
+        resumed.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
+        assert!(
+            resumed
+                .chat
+                .iter()
+                .any(|item| { matches!(item, ChatItem::User(text) if text == "persist me") })
+        );
+        assert!(resumed.chat.iter().any(|item| {
+            matches!(item, ChatItem::Assistant(text) if text.contains("dummy response"))
+        }));
+    }
+
+    fn populated_session(cwd: &Path, sessions: &Path) -> SessionManager {
+        let mut session = SessionManager::new(cwd, Some(sessions), true);
+        session
+            .append_message(ChatItem::User("one".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("first reply".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::User("two".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("second reply".into()))
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn branch_fork_clone_export_and_share_commands_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.clone();
+        app.install_session(populated_session(&cwd, &sessions));
+        app.handle_event(Event::Paste("/branch".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.branch_view.is_some());
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.branch_view.is_none());
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "one"))
+        );
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
+        );
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.clone();
+        app.install_session(populated_session(&cwd, &sessions));
+        app.handle_event(Event::Paste("/fork".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let forked = app.session.file().unwrap().to_owned();
+        assert!(forked.exists());
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "one"))
+        );
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
+        );
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.clone();
+        app.install_session(populated_session(&cwd, &sessions));
+        let original = app.session.file().unwrap().to_owned();
+        app.handle_event(Event::Paste("/clone".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let cloned = app.session.file().unwrap().to_owned();
+        assert!(cloned.exists());
+        assert_ne!(cloned, original);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "two"))
+        );
+
+        app.handle_event(Event::Paste("/export".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let exports = std::fs::read_dir(data.join("exports")).unwrap().count();
+        assert_eq!(exports, 1);
+
+        app.handle_event(Event::Paste("/share".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(app.take_action(), Some(AppAction::CopyText(text)) if text.contains("qw session"))
+        );
+    }
+
+    #[test]
+    fn session_picker_renames_and_archives_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut alpha = SessionManager::new(&cwd, Some(&sessions), true);
+        alpha
+            .append_message(ChatItem::User("alpha".into()))
+            .unwrap();
+        alpha.set_name("Alpha").unwrap();
+        let mut beta = SessionManager::new(&cwd, Some(&sessions), true);
+        beta.append_message(ChatItem::User("beta".into())).unwrap();
+        beta.set_name("Beta").unwrap();
+
+        let data = directory.path().join("data");
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.clone();
+        app.session = SessionManager::new(&cwd, Some(&sessions), true);
+        app.open_session_picker(false);
+        assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 2);
+
+        app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app.session_view.as_ref().unwrap().input.is_some());
+        app.session_view.as_mut().unwrap().input = Some("Renamed".into());
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.session_view
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|session| session.name.as_deref() == Some("Renamed"))
+        );
+
+        app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 1);
+        assert!(
+            app.session_view
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("archived")
+        );
+        let archives = data.join("archive");
+        assert!(walks(&archives));
+
+        app.handle_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        let view = app.session_view.as_ref().unwrap();
+        assert!(view.show_archived);
+        assert_eq!(view.sessions.len(), 2);
+        let archived = view
+            .sessions
+            .iter()
+            .position(|session| session.archived)
+            .unwrap();
+        app.session_view.as_mut().unwrap().selected = archived;
+        app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 1);
+        assert!(!walks(&archives));
+        assert!(
+            app.session_view
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("permanently deleted")
+        );
+    }
+
+    fn walks(path: &Path) -> bool {
+        std::fs::read_dir(path)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.path().is_dir() && walks(&entry.path())
+                        || entry.path().extension().is_some_and(|ext| ext == "gz")
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn session_picker_loads_a_saved_session_and_name_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut saved = SessionManager::new(&cwd, Some(&sessions), true);
+        saved
+            .append_message(ChatItem::User("saved prompt".into()))
+            .unwrap();
+        saved.set_name("saved session").unwrap();
+
+        let mut app = App::new("qw".into());
+        app.session = SessionManager::new(&cwd, Some(&sessions), true);
+        app.open_session_picker(false);
+        let view = app.session_view.as_ref().unwrap();
+        assert_eq!(view.sessions.len(), 1);
+        assert_eq!(view.sessions[0].name.as_deref(), Some("saved session"));
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.session_view.is_none());
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| { matches!(item, ChatItem::User(text) if text == "saved prompt") })
+        );
+
+        app.handle_event(Event::Paste("/name renamed".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.session.name().as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn models_command_selects_and_sets_the_default() {
+        let data = tempfile::tempdir().unwrap();
+        providers::save_cache(
+            data.path(),
+            &providers::CachedCatalog {
+                provider: "opencode-go".into(),
+                endpoint: "https://opencode.ai/inference/go/v1/models".into(),
+                fetched_at: 1,
+                models: vec![
+                    providers::ModelEndpoint {
+                        id: "alpha".into(),
+                        name: "Alpha Model".into(),
+                        apis: std::collections::BTreeMap::new(),
+                        context_window: Some(128_000),
+                        max_tokens: None,
+                        input_cost: 0.0,
+                        output_cost: 0.0,
+                        cache_read_cost: 0.0,
+                        cache_write_cost: 0.0,
+                        thinking_levels: Vec::new(),
+                        default_thinking_level: String::new(),
+                    },
+                    providers::ModelEndpoint {
+                        id: "beta".into(),
+                        name: "Beta Model".into(),
+                        apis: std::collections::BTreeMap::new(),
+                        context_window: Some(256_000),
+                        max_tokens: None,
+                        input_cost: 0.0,
+                        output_cost: 0.0,
+                        cache_read_cost: 0.0,
+                        cache_write_cost: 0.0,
+                        thinking_levels: Vec::new(),
+                        default_thinking_level: String::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_path = config_dir.path().join("qw.toml");
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.config_path = config_path.clone();
+
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/models ");
+        app.sync_menu();
+        assert_eq!(app.menu().unwrap().kind, MenuKind::Models);
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.current_model().unwrap().id, "alpha");
+        assert_eq!(app.status.model, "Alpha Model");
+        assert_eq!(app.status.context_limit, 128_000);
+        assert!(app.editor.is_empty());
+
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let saved = Config::from_toml(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved.model.reference(), Some(("opencode-go", "alpha")));
+        assert!(app.editor.is_empty());
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn providers_command_logs_in_and_out_with_stored_auth() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.handle_event(Event::Paste("/providers".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.provider_view.is_some());
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.provider_view.as_ref().unwrap().input.as_deref(),
+            Some("")
+        );
+        app.handle_event(Event::Paste("oc_test_key".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.input.is_none());
+        assert!(view.statuses[0].logged_in);
+        assert!(view.message.as_deref().unwrap().contains("Logged in"));
+        assert!(directory.path().join("auth.json").exists());
+
+        app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(!view.statuses[0].logged_in);
+        assert!(view.message.as_deref().unwrap().contains("Logged out"));
+    }
+
+    #[test]
+    fn tree_navigates_collapses_and_re_edits_a_user_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("first prompt".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("answer".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::User("second prompt".into()))
+            .unwrap();
+
+        let mut app = App::new("qw".into());
+        app.install_session(session);
         app.handle_event(Event::Paste("/tree".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(app.selected_tree_entry(), None);
-        assert!(!app.should_quit());
+        let view = app.tree_view.as_ref().unwrap();
+        assert_eq!(view.entries.len(), 3);
+        assert_eq!(view.selected, 2);
+
+        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.tree_view.as_ref().unwrap().selected, 0);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.tree_view.as_ref().unwrap().entries[0].collapsed);
+        assert_eq!(app.tree_view.as_ref().unwrap().entries.len(), 1);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.tree_view.as_ref().unwrap().entries.len(), 3);
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.tree_view.is_none());
+        assert_eq!(app.editor.text(), "first prompt");
+        assert!(app.chat.is_empty());
+    }
+
+    #[test]
+    fn clear_creates_a_new_root_in_the_same_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("old root".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("old answer".into()))
+            .unwrap();
+
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+        app.handle_event(Event::Paste("/clear".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("new root".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.session.tree().len(), 2);
+        assert_eq!(
+            app.session.tree()[1].entry.message,
+            Some(ChatItem::User("new root".into()))
+        );
     }
 
     #[test]
@@ -809,6 +2865,111 @@ mod tests {
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.editor.text(), "look at @src/main.rs ");
         assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn streaming_updates_the_preview_without_duplicating_the_final_message() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Text("hel".into()),
+                    StreamUpdate::Text("lo".into()),
+                ]),
+                done: Some(vec![ChatItem::Assistant("hello".into())]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hi".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+
+        let assistants = app
+            .chat
+            .iter()
+            .filter(|item| matches!(item, ChatItem::Assistant(_)))
+            .count();
+        assert_eq!(assistants, 1);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "hello"))
+        );
+        assert_eq!(app.status.state, SessionState::Done);
+    }
+
+    #[test]
+    fn streamed_tool_items_commit_before_the_final_answer() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Thinking("planning".into()),
+                    StreamUpdate::Item(ChatItem::ToolCall {
+                        id: "call_1".into(),
+                        name: "bash".into(),
+                        arguments: "{}".into(),
+                        result: "ok".into(),
+                        is_error: false,
+                        timing: Timing::new(120, 120),
+                    }),
+                ]),
+                done: Some(vec![ChatItem::Assistant("finished".into())]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("run it".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+
+        let tool = app
+            .chat
+            .iter()
+            .position(|item| matches!(item, ChatItem::ToolCall { .. }))
+            .unwrap();
+        let answer = app
+            .chat
+            .iter()
+            .position(|item| matches!(item, ChatItem::Assistant(text) if text == "finished"))
+            .unwrap();
+        assert!(tool < answer);
+        assert!(app.session.chat_items().iter().any(|item| {
+            matches!(item, ChatItem::ToolCall { name, timing, .. } if name == "bash" && timing.current == std::time::Duration::from_millis(120))
+        }));
+    }
+
+    #[test]
+    fn thinking_levels_follow_the_selected_model() {
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: vec!["off".into(), "high".into(), "max".into()],
+            default_thinking_level: "high".into(),
+            apis: std::collections::BTreeMap::new(),
+        });
+        app.status.thinking_level = "medium".into();
+        let model = app.current_model.clone().unwrap();
+        app.apply_model(model);
+        assert_eq!(app.status.thinking_level, "high");
+
+        app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.status.thinking_level, "max");
+        app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.status.thinking_level, "off");
+        app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.status.thinking_level, "high");
     }
 
     #[test]

@@ -1,6 +1,10 @@
 [general]
 editor = "emacs -nw"
 
+[model]
+provider = ""
+id = ""
+
 [theme]
 fg = "#000000"
 bg = "#add8e6"
@@ -8,8 +12,8 @@ accent = "#0000cd"
 cursor = "#ff0000"
 highlight = "#66cdaa"
 fg_light = "#5f6b70"
-tool_bg = "#c0c0c0"
-user_bg = "#b1e2b1"
+tool_bg = "#b1e2b1"
+user_bg = "#c0c0c0"
 sys_bg = "#ceafce"
 err_bg = "#edc8ce"
 status_bg = "#eee8aa"

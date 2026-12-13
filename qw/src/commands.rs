@@ -16,28 +16,52 @@ pub const COMMANDS: &[SlashCommand] = &[
         description: "Browse the session tree",
     },
     SlashCommand {
-        name: "dummy1",
-        description: "Dummy command 1",
+        name: "models",
+        description: "Select the model",
     },
     SlashCommand {
-        name: "dummy2",
-        description: "Dummy command 2",
+        name: "resume",
+        description: "Resume a saved session",
     },
     SlashCommand {
-        name: "dummy3",
-        description: "Dummy command 3",
+        name: "new",
+        description: "Start a new session",
     },
     SlashCommand {
-        name: "dummy4",
-        description: "Dummy command 4",
+        name: "clear",
+        description: "Start a new root in this session",
     },
     SlashCommand {
-        name: "dummy5",
-        description: "Dummy command 5",
+        name: "name",
+        description: "Name the current session",
     },
     SlashCommand {
-        name: "dummy6",
-        description: "Dummy command 6",
+        name: "branch",
+        description: "Branch at an earlier prompt",
+    },
+    SlashCommand {
+        name: "fork",
+        description: "Fork a session at an earlier prompt",
+    },
+    SlashCommand {
+        name: "clone",
+        description: "Clone the current session",
+    },
+    SlashCommand {
+        name: "export",
+        description: "Export the session as Markdown",
+    },
+    SlashCommand {
+        name: "compact",
+        description: "Compact the conversation",
+    },
+    SlashCommand {
+        name: "share",
+        description: "Copy the session Markdown",
+    },
+    SlashCommand {
+        name: "providers",
+        description: "Manage model providers",
     },
 ];
 
@@ -55,16 +79,82 @@ pub fn candidates(editor_text: &str) -> Vec<&'static SlashCommand> {
 pub fn execute(command: &SlashCommand) -> ChatItem {
     match command.name {
         "help" => ChatItem::Assistant(HELP_MARKDOWN.into()),
-        name if name.starts_with("dummy") => ChatItem::System {
-            name: "dummy".into(),
-            params: command.name.into(),
-            body: format!("Dummy command `{name}` executed."),
-            timing: Timing::new(0, 0),
-        },
         "tree" => ChatItem::System {
             name: "commands".into(),
             params: "tree".into(),
             body: "Use the session tree to navigate user queries.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "models" => ChatItem::System {
+            name: "commands".into(),
+            params: "models".into(),
+            body: "Select a model from the provider catalogs.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "providers" => ChatItem::System {
+            name: "commands".into(),
+            params: "providers".into(),
+            body: "Manage provider login, logout, and endpoint refresh.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "branch" => ChatItem::System {
+            name: "commands".into(),
+            params: "branch".into(),
+            body: "Branch at an earlier prompt.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "fork" => ChatItem::System {
+            name: "commands".into(),
+            params: "fork".into(),
+            body: "Fork a session at an earlier prompt.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "clone" => ChatItem::System {
+            name: "commands".into(),
+            params: "clone".into(),
+            body: "Clone the current session.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "export" => ChatItem::System {
+            name: "commands".into(),
+            params: "export".into(),
+            body: "Export the session as Markdown.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "compact" => ChatItem::System {
+            name: "commands".into(),
+            params: "compact".into(),
+            body: "Compact the conversation into a context checkpoint.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "share" => ChatItem::System {
+            name: "commands".into(),
+            params: "share".into(),
+            body: "Copy the session Markdown to the clipboard.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "resume" => ChatItem::System {
+            name: "commands".into(),
+            params: "resume".into(),
+            body: "Resume a saved session.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "clear" => ChatItem::System {
+            name: "commands".into(),
+            params: "clear".into(),
+            body: "Start a new root in the current session.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "new" => ChatItem::System {
+            name: "commands".into(),
+            params: "new".into(),
+            body: "Start a new session.".into(),
+            timing: Timing::new(0, 0),
+        },
+        "name" => ChatItem::System {
+            name: "commands".into(),
+            params: "name".into(),
+            body: "Set the current session name.".into(),
             timing: Timing::new(0, 0),
         },
         _ => ChatItem::System {
@@ -99,6 +189,18 @@ const HELP_MARKDOWN: &str = r#"| Key | Action |
 | Shift+Tab | Cycle thinking level |
 | /help | Show this table |
 | /tree | Browse and jump between user queries |
+| /models | Select a model (Ctrl+S saves it as the default) |
+| /resume | Resume a saved session |
+| /new | Start a new session |
+| /clear | Start a new root in the current session |
+| /name <name> | Name the current session |
+| /branch | Branch at an earlier prompt |
+| /fork | Fork into a new session at an earlier prompt |
+| /clone | Clone the current session |
+| /export | Export the session as Markdown |
+| /compact | Compact the conversation into a checkpoint |
+| /share | Copy the session Markdown |
+| /providers | Manage provider login, auth, and cached endpoints |
 | @ | Fuzzy-search and mention a project file |
 "#;
 
@@ -108,7 +210,7 @@ mod tests {
 
     #[test]
     fn filters_commands_and_help_contains_keybindings() {
-        assert_eq!(candidates("/").len(), 8);
+        assert_eq!(candidates("/").len(), 14);
         assert_eq!(candidates("/he")[0].name, "help");
         assert!(candidates("/other").is_empty());
         assert!(HELP_MARKDOWN.contains("| Key | Action |"));

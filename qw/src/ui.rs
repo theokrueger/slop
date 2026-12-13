@@ -7,12 +7,13 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::App;
+use crate::app::{App, BranchMode, BranchView, ProviderView, SessionView};
 use crate::chat::{ChatItem, ChatLog, ChatSelection, Timing};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
-use crate::harness::Status;
+use crate::harness::{SPINNER_FRAMES, SessionState, Status};
 use crate::menu::Menu;
 use crate::theme::Theme;
+use crate::tree::TreeView;
 
 const MAX_PROMPT_HEIGHT: u16 = 7;
 
@@ -22,8 +23,20 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if area.is_empty() {
         return;
     }
-    if app.tree_selection.is_some() {
-        draw_tree(frame, area, app, theme);
+    if let Some(view) = &mut app.tree_view {
+        draw_tree(frame, area, view, theme);
+        return;
+    }
+    if let Some(view) = &app.provider_view {
+        draw_providers(frame, area, view, theme);
+        return;
+    }
+    if let Some(view) = &app.session_view {
+        draw_sessions(frame, area, view, app.session.file(), theme);
+        return;
+    }
+    if let Some(view) = &app.branch_view {
+        draw_branches(frame, area, view, theme);
         return;
     }
 
@@ -34,7 +47,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if area.height == 1 {
         app.chat_area = Rect::ZERO;
         app.chat_visible_start = 0;
-        draw_status(frame, area, &app.status, theme);
+        draw_status(frame, area, &app.status, app.spinner_frame(), theme);
         return;
     }
 
@@ -71,17 +84,352 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if let (Some(menu_area), Some(menu)) = (menu_area, menu.as_ref()) {
         draw_menu(frame, menu_area, menu, theme);
     }
-    draw_status(frame, status_area, &app.status, theme);
+    draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
     draw_prompt(frame, prompt_area, &wrapped, theme, app.cursor_visible());
 }
 
-fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
+fn draw_sessions(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &SessionView,
+    current: Option<&std::path::Path>,
+    theme: &Theme,
+) {
     frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
-    let entries = app.tree_entries();
+    let scope = if view.all { "all" } else { "current folder" };
     frame.render_widget(
-        Paragraph::new(format!("session tree ({} queries)", entries.len())).style(
+        Paragraph::new(format!("resume session ({scope})")).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect { height: 1, ..area },
+    );
+    if area.height < 2 {
+        return;
+    }
+    let help = if view.input.is_some() {
+        "enter save | esc cancel"
+    } else {
+        "up/down move | enter resume/restore | e rename | d archive/delete | a archived | tab all/current | n new | r reload | esc close"
+    };
+    frame.render_widget(
+        Paragraph::new(help).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+
+    let height = area.height.saturating_sub(3) as usize;
+    if height > 0 {
+        if view.sessions.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no sessions").style(normal),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else {
+            let selected = view.selected.min(view.sessions.len() - 1);
+            let start = selected
+                .saturating_sub(height.saturating_sub(1))
+                .min(view.sessions.len().saturating_sub(height));
+            for (index, info) in view.sessions.iter().enumerate().skip(start).take(height) {
+                let background = if index == selected {
+                    theme.menu_selection
+                } else {
+                    theme.bg
+                };
+                let style = Style::default().fg(theme.fg).bg(background);
+                let name_style = Style::default().fg(theme.menu_command).bg(background);
+                let marker = if info.archived {
+                    "A "
+                } else if Some(info.path.as_path()) == current {
+                    "* "
+                } else {
+                    "- "
+                };
+                let label = info
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(&info.first_message);
+                let details = format!(
+                    "  {}{} | {} msgs | {}",
+                    if info.archived { "archived | " } else { "" },
+                    cache_age(info.modified),
+                    info.message_count,
+                    info.cwd
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(marker, style),
+                        Span::styled(label.to_owned(), name_style),
+                        Span::styled(details, style),
+                    ]))
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                    Rect {
+                        y: area.y + 1 + (index - start) as u16,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+
+    if area.height >= 3 {
+        let status = view
+            .input
+            .as_ref()
+            .map(|input| format!("name: {input}"))
+            .or_else(|| view.message.clone());
+        if let Some(status) = status {
+            frame.render_widget(
+                Paragraph::new(status).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Rect {
+                    y: area.y + area.height.saturating_sub(2),
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+    }
+}
+
+fn draw_branches(frame: &mut Frame<'_>, area: Rect, view: &BranchView, theme: &Theme) {
+    frame.buffer_mut().reset();
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    frame.render_widget(Block::default().style(normal), area);
+    let title = match view.mode {
+        BranchMode::Branch => "branch at prompt",
+        BranchMode::Fork => "fork session at prompt",
+    };
+    frame.render_widget(
+        Paragraph::new(title).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect { height: 1, ..area },
+    );
+    if area.height < 2 {
+        return;
+    }
+    let action = match view.mode {
+        BranchMode::Branch => "branch",
+        BranchMode::Fork => "fork",
+    };
+    frame.render_widget(
+        Paragraph::new(format!("up/down move | enter {action} | esc close"))
+            .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+    let height = area.height.saturating_sub(3) as usize;
+    if height > 0 {
+        if view.points.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no user prompts").style(normal),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else {
+            let selected = view.selected.min(view.points.len() - 1);
+            let start = selected
+                .saturating_sub(height.saturating_sub(1))
+                .min(view.points.len().saturating_sub(height));
+            for (index, point) in view.points.iter().enumerate().skip(start).take(height) {
+                let background = if index == selected {
+                    theme.menu_selection
+                } else {
+                    theme.bg
+                };
+                let style = Style::default().fg(theme.fg).bg(background);
+                let text_style = Style::default().fg(theme.menu_command).bg(background);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(if index == selected { "> " } else { "  " }, style),
+                        Span::styled(point.text.clone(), text_style),
+                        Span::styled(format!("  {}", cache_age(point.timestamp)), style),
+                    ]))
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                    Rect {
+                        y: area.y + 1 + (index - start) as u16,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+    if area.height >= 3
+        && let Some(message) = &view.message
+    {
+        frame.render_widget(
+            Paragraph::new(message.clone()).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+            Rect {
+                y: area.y + area.height.saturating_sub(2),
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
+fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme: &Theme) {
+    frame.buffer_mut().reset();
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    frame.render_widget(Block::default().style(normal), area);
+    frame.render_widget(
+        Paragraph::new(format!("providers ({})", view.statuses.len())).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect { height: 1, ..area },
+    );
+    if area.height < 2 {
+        return;
+    }
+
+    let help = if view.input.is_some() {
+        "enter save | esc cancel"
+    } else {
+        "up/down move | enter login | l logout | r refresh | esc close"
+    };
+    frame.render_widget(
+        Paragraph::new(help).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+
+    let height = area.height.saturating_sub(3) as usize;
+    if height > 0 {
+        if view.statuses.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no providers").style(normal),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else {
+            let selected = view.selected.min(view.statuses.len() - 1);
+            let start = selected
+                .saturating_sub(height.saturating_sub(1))
+                .min(view.statuses.len().saturating_sub(height));
+            for (index, status) in view.statuses.iter().enumerate().skip(start).take(height) {
+                let background = if index == selected {
+                    theme.menu_selection
+                } else {
+                    theme.bg
+                };
+                let style = Style::default().fg(theme.fg).bg(background);
+                let name_style = Style::default().fg(theme.menu_command).bg(background);
+                let marker = if status.logged_in { "* " } else { "- " };
+                let login = if status.logged_in {
+                    "logged in".to_owned()
+                } else if let Some(env) = &status.env_source {
+                    format!("not logged in | {env} set")
+                } else {
+                    "not logged in".to_owned()
+                };
+                let cache = status.fetched_at.map_or_else(
+                    || " | never refreshed".to_owned(),
+                    |fetched| format!(" | cached {}", cache_age(fetched)),
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(marker, style),
+                        Span::styled(status.name.clone(), name_style),
+                        Span::styled(
+                            format!("  {login} | {} models{cache}", status.model_count),
+                            style,
+                        ),
+                    ]))
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                    Rect {
+                        y: area.y + 1 + (index - start) as u16,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+
+    if area.height < 3 {
+        return;
+    }
+    let status_row = area.y + area.height.saturating_sub(2);
+    if let Some(input) = &view.input {
+        let masked = "*".repeat(input.chars().count());
+        frame.render_widget(
+            Paragraph::new(format!("api key: {masked}"))
+                .style(Style::default().fg(theme.accent).bg(theme.bg)),
+            Rect {
+                y: status_row,
+                height: 1,
+                ..area
+            },
+        );
+    } else if let Some(message) = &view.message {
+        frame.render_widget(
+            Paragraph::new(message.clone()).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+            Rect {
+                y: status_row,
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
+fn cache_age(fetched_at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let age = now.saturating_sub(fetched_at);
+    if age < 60 {
+        "just now".to_owned()
+    } else if age < 3_600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86_400 {
+        format!("{}h ago", age / 3_600)
+    } else {
+        format!("{}d ago", age / 86_400)
+    }
+}
+
+fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &Theme) {
+    frame.buffer_mut().reset();
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    frame.render_widget(Block::default().style(normal), area);
+    frame.render_widget(
+        Paragraph::new(format!("session tree ({} entries)", view.entries.len())).style(
             Style::default()
                 .fg(theme.accent)
                 .bg(theme.bg)
@@ -90,7 +438,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ move · enter jump · esc close")
+        Paragraph::new("up/down move | space fold | enter navigate | esc close")
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
@@ -103,9 +451,9 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     if height == 0 {
         return;
     }
-    if entries.is_empty() {
+    if view.entries.is_empty() {
         frame.render_widget(
-            Paragraph::new("no user prompts").style(normal),
+            Paragraph::new("no session entries").style(normal),
             Rect {
                 y: area.y + 1,
                 height: 1,
@@ -115,45 +463,43 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
 
-    let selected = app
-        .selected_tree_entry()
-        .unwrap_or(0)
-        .min(entries.len() - 1);
-    if selected < app.tree_scroll {
-        app.tree_scroll = selected;
+    let selected = view.selected.min(view.entries.len() - 1);
+    if selected < view.scroll {
+        view.scroll = selected;
     }
-    if selected >= app.tree_scroll + height {
-        app.tree_scroll = selected + 1 - height;
+    if selected >= view.scroll + height {
+        view.scroll = selected + 1 - height;
     }
-    app.tree_scroll = app.tree_scroll.min(entries.len().saturating_sub(height));
+    view.scroll = view.scroll.min(view.entries.len().saturating_sub(height));
 
-    for (display, (index, entry)) in entries
+    for (display, (index, entry)) in view
+        .entries
         .iter()
         .enumerate()
-        .skip(app.tree_scroll)
+        .skip(view.scroll)
         .take(height)
         .enumerate()
     {
-        let last = index + 1 == entries.len();
-        let branch = if last { "└─ " } else { "├─ " };
         let style = if index == selected {
-            Style::default().fg(theme.fg).bg(theme.cursor)
+            Style::default().fg(theme.fg).bg(theme.menu_selection)
         } else {
             normal
         };
+        let muted = Style::default()
+            .fg(theme.fg_light)
+            .bg(style.bg.unwrap_or(theme.bg));
+        let fold = if entry.has_children {
+            if entry.collapsed { "[+] " } else { "[-] " }
+        } else {
+            "    "
+        };
         let line = ellipsize_line(
             Line::from(vec![
-                Span::styled(
-                    branch,
-                    Style::default()
-                        .fg(theme.fg_light)
-                        .bg(style.bg.unwrap_or(theme.bg)),
-                ),
-                Span::styled(
-                    format!("Q{} ", entry.query),
-                    style.add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(entry.text.clone(), style),
+                Span::styled(if index == selected { "> " } else { "  " }, style),
+                Span::styled("  ".repeat(entry.depth), muted),
+                Span::styled(fold, muted),
+                Span::styled(if entry.is_leaf { "* " } else { "  " }, style),
+                Span::styled(entry.preview.clone(), style),
             ]),
             area.width as usize,
             theme.fg_light,
@@ -457,7 +803,11 @@ fn extend_chat_layout(
         };
         let background = match item {
             ChatItem::User(_) => Some(theme.user_bg),
-            ChatItem::ToolCall { .. } => Some(theme.tool_bg),
+            ChatItem::ToolCall { is_error, .. } => Some(if *is_error {
+                theme.err_bg
+            } else {
+                theme.tool_bg
+            }),
             ChatItem::System { .. } => Some(theme.sys_bg),
             ChatItem::Error { .. } => Some(theme.err_bg),
             _ => None,
@@ -502,7 +852,7 @@ fn extend_chat_layout(
                 body,
                 timing,
             } => {
-                counter = Some(format_timing(*timing));
+                counter = timed_counter(*timing);
                 item_lines.push(styled_heading("error", source, theme));
                 item_lines.extend(body.split('\n').map(|text| {
                     Line::from(Span::styled(
@@ -512,18 +862,27 @@ fn extend_chat_layout(
                 }));
             }
             ChatItem::ToolCall {
+                id: _,
                 name,
                 arguments,
                 result,
+                is_error: _,
                 timing,
             } => {
                 counter = Some(format_timing(*timing));
-                item_lines.push(styled_heading(name, arguments, theme));
+                if name == "bash" {
+                    item_lines.push(styled_heading("$", &bash_command(arguments), theme));
+                } else {
+                    item_lines.push(styled_heading(name, arguments, theme));
+                }
                 if show_tool_content {
-                    item_lines.push(Line::from(Span::styled(
-                        result.clone(),
-                        Style::default().fg(theme.fg_light),
-                    )));
+                    let output = result.trim_end_matches(['\n', '\r']);
+                    item_lines.extend(output.split('\n').map(|text| {
+                        Line::from(Span::styled(
+                            text.trim_end_matches('\r').to_owned(),
+                            Style::default().fg(theme.fg_light),
+                        ))
+                    }));
                 }
             }
         }
@@ -610,6 +969,19 @@ fn extend_chat_layout(
     layout.last_update_item_count = chat.len() - start_index;
     layout.last_was_model = previous_was_model;
     layout.total_height = total_height;
+}
+
+fn bash_command(arguments: &str) -> String {
+    let command = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| value["command"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| arguments.to_owned());
+    command.replace(['\n', '\r', '\t'], " ")
+}
+
+fn timed_counter(timing: Timing) -> Option<String> {
+    (timing.current > std::time::Duration::ZERO || timing.total > std::time::Duration::ZERO)
+        .then(|| format_timing(timing))
 }
 
 fn format_timing(timing: Timing) -> String {
@@ -728,7 +1100,13 @@ fn trim_decimal_zeros(value: &str) -> String {
     )
 }
 
-fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme) {
+fn draw_status(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    status: &Status,
+    spinner_frame: usize,
+    theme: &Theme,
+) {
     if area.is_empty() {
         return;
     }
@@ -743,7 +1121,13 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme
     project_style.underline_color = Some(theme.status_highlight);
     frame.render_widget(Block::default().style(normal), area);
 
-    let session = format!("{} ", status.session_status);
+    let spinner = match status.state {
+        SessionState::Working | SessionState::Compacting => {
+            SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()]
+        }
+        SessionState::New | SessionState::Done => " ",
+    };
+    let session = format!("{spinner} {:<5} ", status.state.abbreviation());
     let project = status.directory.clone();
     let context = format!(
         "{}%/{} ",
@@ -751,7 +1135,12 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, status: &Status, theme: &Theme
         status.formatted_context_limit()
     );
     let speed = format!("{} ", format_tps(status.tokens_per_second));
-    let cost = format!("${:.3} ", status.cost_usd);
+    let cost_value = if status.cost_usd.is_finite() && status.cost_usd > 0.0 {
+        status.cost_usd
+    } else {
+        0.0
+    };
+    let cost = format!("${cost_value:.3} ");
     let left_width =
         session.width() + project.width() + context.width() + speed.width() + cost.width();
     let left = Paragraph::new(Line::from(vec![
@@ -904,6 +1293,58 @@ mod tests {
     }
 
     #[test]
+    fn status_clamps_negative_and_negative_zero_cost() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let backend = TestBackend::new(60, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for value in [-0.0, -1.25] {
+            app.status.cost_usd = value;
+            terminal
+                .draw(|frame| draw(frame, &mut app, &theme))
+                .unwrap();
+            let status = row(&terminal, 4);
+            assert!(status.contains("$0.000"), "{status}");
+            assert!(!status.contains("$-"), "{status}");
+        }
+    }
+
+    #[test]
+    fn status_renders_new_done_and_working_states() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let backend = TestBackend::new(40, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).starts_with("  new"));
+
+        app.status.state = SessionState::Done;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).starts_with("  done"));
+
+        app.status.state = SessionState::Working;
+        app.advance_spinner();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).starts_with(SPINNER_FRAMES[1]));
+        assert!(row(&terminal, 4).contains("work"));
+
+        app.status.state = SessionState::Compacting;
+        app.advance_spinner();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).contains("comp"));
+    }
+
+    #[test]
     fn status_uses_one_line_with_left_priority_and_model_on_the_right() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("slop/qw".into());
@@ -914,14 +1355,14 @@ mod tests {
             .unwrap();
 
         let status = row(&terminal, 4);
-        assert!(status.starts_with("new slop/qw 42%/130k 42.8TPS $0.137 "));
+        assert!(status.starts_with("  new   slop/qw 42%/130k 42.8TPS $0.137 "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
-        let project_cell = terminal.backend().buffer().cell((4, 4)).unwrap();
+        let project_cell = terminal.backend().buffer().cell((8, 4)).unwrap();
         assert_eq!(project_cell.fg, theme.fg);
         assert_eq!(project_cell.bg, theme.status_bg);
         assert!(project_cell.modifier.contains(Modifier::UNDERLINED));
         assert_eq!(project_cell.underline_color, theme.status_highlight);
-        let project_padding = terminal.backend().buffer().cell((11, 4)).unwrap();
+        let project_padding = terminal.backend().buffer().cell((15, 4)).unwrap();
         assert_eq!(project_padding.bg, theme.status_bg);
         assert_eq!(project_padding.fg, theme.fg);
         let status_cell = terminal.backend().buffer().cell((0, 4)).unwrap();
@@ -970,6 +1411,8 @@ mod tests {
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::User("pinned prompt".into())]);
         app.extend_chat((0..20).map(|index| ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: format!("tool{index}"),
             arguments: "argument".into(),
             result: "result".into(),
@@ -1248,6 +1691,8 @@ mod tests {
         app.show_tool_content = true;
         app.set_chat(vec![
             ChatItem::ToolCall {
+                id: String::new(),
+                is_error: false,
                 name: "read".into(),
                 arguments: "src/main.rs".into(),
                 result: "done".into(),
@@ -1340,6 +1785,8 @@ mod tests {
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::ToolCall {
+                id: String::new(),
+                is_error: false,
                 name: "bash".into(),
                 arguments: "x".into(),
                 result: "done".into(),
@@ -1385,6 +1832,8 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "bash".into(),
             arguments: "a command with many arguments".into(),
             result: "expanded result".into(),
@@ -1403,8 +1852,12 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert!(!row(&terminal, 0).contains("..."));
-        assert!(row(&terminal, 2).contains("with many"));
-        assert!(row(&terminal, 4).contains("expanded result"));
+        let all = (0..8)
+            .map(|y| row(&terminal, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("with many"));
+        assert!(all.contains("expanded result"));
     }
 
     #[test]
@@ -1425,6 +1878,8 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "bash".into(),
             arguments: "cargo test".into(),
             result: "all tests passed".into(),
@@ -1435,7 +1890,7 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 0).starts_with("bash cargo test"));
+        assert!(row(&terminal, 0).starts_with("$ cargo test"));
         assert!(!row(&terminal, 1).contains("all tests passed"));
 
         app.handle_event(Event::Key(KeyEvent::new(
@@ -1463,6 +1918,8 @@ mod tests {
         app.set_chat(vec![
             ChatItem::User("question".into()),
             ChatItem::ToolCall {
+                id: String::new(),
+                is_error: false,
                 name: "bash".into(),
                 arguments: "cargo test".into(),
                 result: "expanded tool result".into(),
@@ -1625,28 +2082,140 @@ mod tests {
     }
 
     #[test]
-    fn tree_view_shows_queries_and_selected_entry() {
+    fn branch_view_lists_user_prompts() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = crate::session::SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("first prompt".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("reply".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::User("second prompt".into()))
+            .unwrap();
+
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.set_chat(vec![
-            ChatItem::User("first prompt".into()),
-            ChatItem::Assistant("answer".into()),
-            ChatItem::User("second prompt".into()),
-        ]);
-        app.user_prompt_rows = vec![0, 3];
-        app.tree_selection = Some(1);
-        let backend = TestBackend::new(50, 8);
+        app.install_session(session);
+        app.handle_event(Event::Paste("/branch".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let backend = TestBackend::new(60, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(row(&terminal, 0).contains("session tree (2 queries)"));
-        assert!(row(&terminal, 1).contains("Q1 first prompt"));
-        assert!(row(&terminal, 2).contains("Q2 second prompt"));
+        assert!(row(&terminal, 0).contains("branch at prompt"));
+        assert!(row(&terminal, 1).contains("first prompt"));
+        assert!(row(&terminal, 2).contains("second prompt"));
+        assert!(row(&terminal, 9).contains("enter branch"));
+    }
+
+    #[test]
+    fn session_view_lists_saved_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut saved = crate::session::SessionManager::new(&cwd, Some(&sessions), true);
+        saved
+            .append_message(ChatItem::User("saved prompt".into()))
+            .unwrap();
+        saved.set_name("saved session").unwrap();
+
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.session = crate::session::SessionManager::new(&cwd, Some(&sessions), true);
+        app.open_session_picker(false);
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("resume session (current folder)"));
+        assert!(row(&terminal, 1).contains("saved session"));
+        assert!(row(&terminal, 1).contains("1 msgs"));
+        assert!(row(&terminal, 9).contains("enter resume"));
+    }
+
+    #[test]
+    fn providers_view_lists_status_and_login_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.handle_event(Event::Paste("/providers".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim(), "providers (1)");
+        assert!(row(&terminal, 1).contains("OpenCode Go"));
+        assert!(row(&terminal, 1).contains("not logged in"));
+        assert!(row(&terminal, 9).contains("refresh"));
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(Event::Paste("secret".into()));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 8).contains("api key: ******"));
+        assert!(row(&terminal, 9).contains("enter save"));
+    }
+
+    #[test]
+    fn tree_view_shows_session_entries_and_uses_menu_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = crate::session::SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("first prompt".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::Assistant("answer".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::User("second prompt".into()))
+            .unwrap();
+
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+        app.handle_event(Event::Paste("/tree".into()));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let backend = TestBackend::new(60, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("session tree (3 entries)"));
+        assert!(row(&terminal, 1).contains("Q: first prompt"));
+        assert!(row(&terminal, 2).contains("A: answer"));
+        assert!(row(&terminal, 3).contains("Q: second prompt"));
         assert_eq!(
-            terminal.backend().buffer().cell((0, 2)).unwrap().bg,
-            theme.cursor
+            terminal.backend().buffer().cell((0, 3)).unwrap().bg,
+            theme.menu_selection
         );
     }
 
@@ -1716,29 +2285,6 @@ mod tests {
         let label = terminal.backend().buffer().cell((2, 9)).unwrap();
         assert_eq!(label.fg, theme.menu_command);
         assert_eq!(label.bg, theme.menu_selection);
-    }
-
-    #[test]
-    fn command_menu_scrolls_to_keep_selection_visible() {
-        let theme = Theme::from(&Config::default());
-        let mut app = App::new("qw".into());
-        app.handle_event(Event::Paste("/dummy".into()));
-        for _ in 0..5 {
-            app.handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
-        }
-        let backend = TestBackend::new(40, 14);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| draw(frame, &mut app, &theme))
-            .unwrap();
-
-        assert!(row(&terminal, 7).contains("/dummy2"));
-        assert!(row(&terminal, 11).contains("/dummy6"));
-        assert!(!row(&terminal, 7).contains("/dummy1"));
-        assert_eq!(
-            terminal.backend().buffer().cell((0, 11)).unwrap().bg,
-            theme.menu_selection
-        );
     }
 
     #[test]
@@ -1819,6 +2365,92 @@ mod tests {
         assert_eq!(
             terminal.backend().buffer().cell((2, 5)).unwrap().bg,
             theme.cursor
+        );
+    }
+
+    #[test]
+    fn errors_without_timing_do_not_render_a_counter() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Error {
+            source: "provider".into(),
+            body: "failed without timing".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let backend = TestBackend::new(60, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("error provider"));
+        assert!(row(&terminal, 1).contains("failed without timing"));
+        assert!(!row(&terminal, 0).contains("0.1s"));
+        assert!(!row(&terminal, 1).contains("0.1s"));
+    }
+
+    #[test]
+    fn expanded_bash_output_renders_newlines_as_rows() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.show_tool_content = true;
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"printf 'one\ntwo'"}"#.into(),
+            result: "one\ntwo\n".into(),
+            is_error: false,
+            timing: Timing::new(10, 10),
+        }]);
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("$ printf 'one two'"));
+        assert_eq!(row(&terminal, 1).trim_end(), "one");
+        assert_eq!(row(&terminal, 2).trim_end(), "two");
+        assert!(row(&terminal, 3).trim().is_empty());
+    }
+
+    #[test]
+    fn bash_tool_uses_command_heading_and_error_background() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"printf hi"}"#.into(),
+                result: "hi".into(),
+                is_error: false,
+                timing: Timing::new(10, 10),
+            },
+            ChatItem::ToolCall {
+                id: "call_2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"exit 2"}"#.into(),
+                result: "Command exited with code 2".into(),
+                is_error: true,
+                timing: Timing::new(10, 10),
+            },
+        ]);
+        let backend = TestBackend::new(50, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("$ printf hi"));
+        assert!(row(&terminal, 1).starts_with("$ exit 2"));
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 0)).unwrap().bg,
+            theme.tool_bg
+        );
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 1)).unwrap().bg,
+            theme.err_bg
         );
     }
 

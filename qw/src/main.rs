@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Parser;
 use qw::app::App;
 use qw::config::{Config, InitConfigStatus};
+use qw::harness::LiveHarness;
+use qw::session::SessionManager;
 use qw::theme::Theme;
 
 #[derive(Debug, Parser)]
@@ -14,6 +16,26 @@ struct Cli {
     /// Create or reset ~/.config/qw.toml without starting the TUI
     #[arg(long)]
     init_config: bool,
+
+    /// Continue the most recent session for the current directory
+    #[arg(short = 'c', long = "continue")]
+    continue_session: bool,
+
+    /// Pick a saved session to resume
+    #[arg(short = 'r', long)]
+    resume: bool,
+
+    /// Open a session by file path or full/partial ID
+    #[arg(long, value_name = "PATH|ID")]
+    session: Option<String>,
+
+    /// Session storage directory
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<PathBuf>,
+
+    /// Do not save this session
+    #[arg(long)]
+    no_session: bool,
 }
 
 fn main() -> Result<()> {
@@ -36,7 +58,32 @@ fn main() -> Result<()> {
 
     let config = Config::load()?;
     let theme = Theme::from(&config);
-    let mut app = App::new(project_directory());
+    let cwd = std::env::current_dir()?;
+    let custom_session_dir = cli.session_dir.as_deref();
+    let session = if cli.no_session {
+        SessionManager::in_memory(&cwd)
+    } else if let Some(target) = cli.session.as_deref() {
+        SessionManager::resolve(&cwd, custom_session_dir, target)?
+    } else if cli.continue_session {
+        SessionManager::continue_recent(&cwd, custom_session_dir)?
+    } else {
+        SessionManager::new(&cwd, custom_session_dir, true)
+    };
+    let mut app = App::with_harness(project_directory(), Box::new(LiveHarness::default()));
+    app.install_session(session);
+    if app.current_model().is_none()
+        && let Some((provider, id)) = config.model.reference()
+    {
+        app.set_configured_model(provider, id);
+    }
+    if app.current_model().is_none() {
+        app.status.model = "no model".into();
+        app.status.context_used = 0;
+        app.status.context_limit = 0;
+    }
+    if cli.resume {
+        app.open_session_picker(false);
+    }
     qw::runtime::run(&mut app, &theme, &config.general.editor)
 }
 
@@ -68,6 +115,24 @@ mod tests {
             project_directory_from(Path::new("/home/me/code/slop/qw")),
             "slop/qw"
         );
+    }
+
+    #[test]
+    fn parses_session_flags() {
+        let cli = Cli::try_parse_from([
+            "qw",
+            "--continue",
+            "--resume",
+            "--session-dir",
+            "/tmp/sessions",
+        ])
+        .unwrap();
+        assert!(cli.continue_session);
+        assert!(cli.resume);
+        assert_eq!(cli.session_dir.as_deref(), Some(Path::new("/tmp/sessions")));
+        let cli = Cli::try_parse_from(["qw", "--no-session", "--session", "abc"]).unwrap();
+        assert!(cli.no_session);
+        assert_eq!(cli.session.as_deref(), Some("abc"));
     }
 
     #[test]

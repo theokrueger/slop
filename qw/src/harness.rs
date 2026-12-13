@@ -2,31 +2,55 @@
 //! streaming, accounting, and tool execution when the backend is implemented.
 
 use std::fmt::Debug;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use crate::chat::{ChatItem, Timing};
+use crate::providers::{self, ChatMessage, ModelChoice};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    New,
+    Working,
+    Compacting,
+    Done,
+}
+
+impl SessionState {
+    pub fn abbreviation(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Working => "work",
+            Self::Compacting => "comp",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Single-cell rotating quadrant frames; they stay inside the reserved column.
+pub const SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 #[derive(Debug, Clone)]
 pub struct Status {
-    pub session_status: String,
+    pub state: SessionState,
     pub tokens_per_second: f64,
     pub directory: String,
     pub context_used: u64,
     pub context_limit: u64,
     pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_hit_rate: Option<f64>,
+    pub cache_missed_tokens: u64,
+    pub cache_missed_cost: f64,
     pub model: String,
     pub thinking_level: String,
 }
 
 impl Status {
-    pub fn cycle_thinking_level(&mut self) {
-        const LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
-        let current = LEVELS
-            .iter()
-            .position(|level| *level == self.thinking_level)
-            .unwrap_or(LEVELS.len() - 1);
-        self.thinking_level = LEVELS[(current + 1) % LEVELS.len()].to_owned();
-    }
-
     pub fn context_percent(&self) -> u64 {
         if self.context_limit == 0 {
             return 0;
@@ -39,7 +63,7 @@ impl Status {
     }
 }
 
-fn format_context_size(value: u64) -> String {
+pub(crate) fn format_context_size(value: u64) -> String {
     let value = round_significant(value, 2);
     let (divisor, suffix) = if value >= 1_000_000 {
         (1_000_000.0, "M")
@@ -74,12 +98,19 @@ fn round_significant(value: u64, significant_digits: u32) -> u64 {
 
 pub fn dummy_status(directory: String) -> Status {
     Status {
-        session_status: "new".to_owned(),
+        state: SessionState::New,
         tokens_per_second: 42.8,
         directory,
         context_used: 54_000,
         context_limit: 128_000,
         cost_usd: 0.137,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_hit_rate: None,
+        cache_missed_tokens: 0,
+        cache_missed_cost: 0.0,
         model: "claude-sonnet-4.5".to_owned(),
         thinking_level: "high".to_owned(),
     }
@@ -95,13 +126,15 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
         },
         ChatItem::User("Inspect the project and explain how the interface is organized.".into()),
         ChatItem::Thinking(
-            "I’ll look at the entry point first, then trace the UI and configuration modules."
+            "I'll look at the entry point first, then trace the UI and configuration modules."
                 .into(),
         ),
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "read".into(),
             arguments: "src/main.rs".into(),
-            result: "Read 42 lines · the terminal session starts the event loop.".into(),
+            result: "Read 42 lines - the terminal session starts the event loop.".into(),
             timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
@@ -109,9 +142,11 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
                 .into(),
         ),
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "bash".into(),
             arguments: "cargo test".into(),
-            result: "✓ all tests passed".into(),
+            result: "ok all tests passed".into(),
             timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
@@ -126,15 +161,19 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
                 .into(),
         ),
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "edit".into(),
             arguments: "src/editor.rs".into(),
             result: "Added multiline wrapping and UTF-8 cursor regression tests.".into(),
             timing: Timing::new(100, 100),
         },
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "bash".into(),
             arguments: "cargo test && cargo clippy --all-targets -- -D warnings".into(),
-            result: "✓ tests passed · lint clean".into(),
+            result: "ok tests passed - lint clean".into(),
             timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
@@ -159,6 +198,8 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
                 .into(),
         ),
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "grep".into(),
             arguments: "draw_chat|ChatScroll|sticky_user_line src".into(),
             result: "Found the renderer, anchored scroll state, and active-turn prompt tracking.".into(),
@@ -177,6 +218,8 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
                 .into(),
         ),
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "read".into(),
             arguments: "src/ui.rs:50-260".into(),
             result: "Read chat layout, full-width backgrounds, sticky prompt selection, and viewport rendering.".into(),
@@ -193,9 +236,11 @@ pub fn dummy_conversation() -> Vec<ChatItem> {
             timing: Timing::new(100, 100),
         },
         ChatItem::ToolCall {
+            id: String::new(),
+            is_error: false,
             name: "bash".into(),
             arguments: "cargo test --quiet".into(),
-            result: "✓ unit tests passed · rendering regressions covered · ready for manual inspection".into(),
+            result: "ok unit tests passed - rendering regressions covered - ready for manual inspection".into(),
             timing: Timing::new(100, 100),
         },
         ChatItem::Assistant(
@@ -289,12 +334,70 @@ sequenceDiagram
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamUpdate {
+    Text(String),
+    Thinking(String),
+    Item(ChatItem),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunMetrics {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub elapsed: Duration,
+    pub cost_usd: f64,
+}
+
+impl RunMetrics {
+    pub fn context_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+}
+
+/// Everything a live harness needs beyond the prompt text.
+pub struct HarnessContext<'a> {
+    pub prompt: &'a str,
+    pub history: &'a [ChatItem],
+    pub model: Option<&'a ModelChoice>,
+    pub session_id: &'a str,
+    pub session_file: Option<&'a Path>,
+    pub cwd: &'a Path,
+    pub data_dir: &'a Path,
+    pub thinking_level: &'a str,
+    pub system_prompt: &'a str,
+}
+
 /// Boundary between UI state and a model/tool runtime. Implementations may
 /// return items immediately or start asynchronous work and return nothing.
 pub trait Harness: Debug {
     fn submit(&mut self, prompt: &str) -> Vec<ChatItem>;
     fn cancel(&mut self);
     fn is_running(&self) -> bool;
+
+    /// Context-aware entry point. Dummy/test harnesses fall back to `submit`.
+    fn submit_with_context(&mut self, context: HarnessContext<'_>) -> Vec<ChatItem> {
+        self.submit(context.prompt)
+    }
+
+    fn take_metrics(&mut self) -> Option<RunMetrics> {
+        None
+    }
+
+    /// Return a streaming delta, if one is ready.
+    fn poll_stream(&mut self) -> Option<StreamUpdate> {
+        None
+    }
+
+    /// Return a completed asynchronous response, if one is ready.
+    fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -321,9 +424,357 @@ impl Harness for DummyHarness {
     }
 }
 
+#[derive(Debug)]
+struct LiveRun {
+    items: Vec<ChatItem>,
+    usage: providers::Usage,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum LiveEvent {
+    Text(String),
+    Thinking(String),
+    Item(ChatItem),
+    Done(LiveRun, Duration, ModelChoice),
+}
+
+const MAX_TOOL_ROUNDS: usize = 20;
+
+#[derive(Debug, Default)]
+pub struct LiveHarness {
+    running: bool,
+    last_metrics: Option<RunMetrics>,
+    receiver: Option<Receiver<LiveEvent>>,
+    pending: Option<(LiveRun, Duration, Option<ModelChoice>)>,
+}
+
+impl Harness for LiveHarness {
+    fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+        vec![ChatItem::Error {
+            source: "provider".into(),
+            body: "Live provider called without a model context.".into(),
+            timing: Timing::new(0, 0),
+        }]
+    }
+
+    fn submit_with_context(&mut self, context: HarnessContext<'_>) -> Vec<ChatItem> {
+        let Some(model) = context.model else {
+            return vec![ChatItem::Error {
+                source: "provider".into(),
+                body: "No model selected. Use /models to choose one.".into(),
+                timing: Timing::new(0, 0),
+            }];
+        };
+        let messages = history_messages(context.history);
+        let model = model.clone();
+        let session_id = context.session_id.to_owned();
+        let session_file = context.session_file.map(Path::to_owned);
+        let cwd = context.cwd.to_owned();
+        let data_dir = context.data_dir.to_owned();
+        let thinking_level = context.thinking_level.to_owned();
+        let system_prompt = context.system_prompt.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut messages = messages;
+            let mut items = Vec::new();
+            let mut usage = providers::Usage::default();
+            let specifications = crate::tools::specs();
+            let environment = crate::tools::ToolEnvironment {
+                cwd: &cwd,
+                data_dir: &data_dir,
+                session_id: &session_id,
+                session_file: session_file.as_deref(),
+                provider: &model.provider,
+                model: &model.id,
+                thinking_level: &thinking_level,
+            };
+            for _ in 0..MAX_TOOL_ROUNDS {
+                let stream_sender = sender.clone();
+                let streamed = providers::complete_streaming(
+                    &data_dir,
+                    &model,
+                    &session_id,
+                    &messages,
+                    &specifications,
+                    if system_prompt.is_empty() {
+                        None
+                    } else {
+                        Some(system_prompt.as_str())
+                    },
+                    move |event| match event {
+                        providers::StreamEvent::Text(text) => {
+                            let _ = stream_sender.send(LiveEvent::Text(text));
+                        }
+                        providers::StreamEvent::Thinking(text) => {
+                            let _ = stream_sender.send(LiveEvent::Thinking(text));
+                        }
+                    },
+                );
+                match streamed {
+                    Ok(completion) => {
+                        usage.input_tokens += completion.usage.input_tokens;
+                        usage.output_tokens += completion.usage.output_tokens;
+                        usage.cache_read_tokens += completion.usage.cache_read_tokens;
+                        usage.cache_write_tokens += completion.usage.cache_write_tokens;
+                        if completion.tool_calls.is_empty() {
+                            if !completion.thinking.trim().is_empty() {
+                                items.push(ChatItem::Thinking(completion.thinking.clone()));
+                            }
+                            if !completion.text.trim().is_empty() {
+                                items.push(ChatItem::Assistant(completion.text.clone()));
+                            }
+                            let elapsed = started.elapsed();
+                            let _ = sender.send(LiveEvent::Done(
+                                LiveRun { items, usage },
+                                elapsed,
+                                model,
+                            ));
+                            return;
+                        }
+                        if !completion.thinking.trim().is_empty() {
+                            let _ = sender.send(LiveEvent::Item(ChatItem::Thinking(
+                                completion.thinking.clone(),
+                            )));
+                        }
+                        if !completion.text.trim().is_empty() {
+                            let _ = sender.send(LiveEvent::Item(ChatItem::Assistant(
+                                completion.text.clone(),
+                            )));
+                        }
+                        messages.push(ChatMessage::assistant_tools(
+                            completion.text.clone(),
+                            completion.tool_calls.clone(),
+                        ));
+                        for call in completion.tool_calls {
+                            let tool_started = Instant::now();
+                            let result = crate::tools::execute(&call, &environment);
+                            let elapsed = tool_started.elapsed();
+                            let _ = sender.send(LiveEvent::Item(ChatItem::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                                result: result.output.clone(),
+                                is_error: result.is_error,
+                                timing: Timing::new(
+                                    elapsed.as_millis() as u64,
+                                    elapsed.as_millis() as u64,
+                                ),
+                            }));
+                            messages.push(ChatMessage::tool(result.output, call.id));
+                        }
+                    }
+                    Err(error) => {
+                        items.push(ChatItem::Error {
+                            source: "provider".into(),
+                            body: format!("{error:#}"),
+                            timing: Timing::new(0, 0),
+                        });
+                        let elapsed = started.elapsed();
+                        let _ =
+                            sender.send(LiveEvent::Done(LiveRun { items, usage }, elapsed, model));
+                        return;
+                    }
+                }
+            }
+            items.push(ChatItem::Error {
+                source: "provider".into(),
+                body: format!("Tool loop exceeded {MAX_TOOL_ROUNDS} rounds."),
+                timing: Timing::new(0, 0),
+            });
+            let elapsed = started.elapsed();
+            let _ = sender.send(LiveEvent::Done(LiveRun { items, usage }, elapsed, model));
+        });
+        self.receiver = Some(receiver);
+        self.running = true;
+        Vec::new()
+    }
+
+    fn poll_stream(&mut self) -> Option<StreamUpdate> {
+        let event = {
+            let receiver = self.receiver.as_ref()?;
+            receiver.try_recv()
+        };
+        match event {
+            Ok(LiveEvent::Text(text)) => Some(StreamUpdate::Text(text)),
+            Ok(LiveEvent::Thinking(text)) => Some(StreamUpdate::Thinking(text)),
+            Ok(LiveEvent::Item(item)) => Some(StreamUpdate::Item(item)),
+            Ok(LiveEvent::Done(run, elapsed, model)) => {
+                self.pending = Some((run, elapsed, Some(model)));
+                self.receiver = None;
+                self.running = false;
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.pending = Some((
+                    LiveRun {
+                        items: vec![ChatItem::Error {
+                            source: "provider".into(),
+                            body: "Provider request ended unexpectedly.".into(),
+                            timing: Timing::new(0, 0),
+                        }],
+                        usage: providers::Usage::default(),
+                    },
+                    Duration::ZERO,
+                    None,
+                ));
+                self.receiver = None;
+                self.running = false;
+                None
+            }
+        }
+    }
+
+    fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
+        let (run, elapsed, model) = self.pending.take()?;
+        if let Some(model) = model {
+            let usage = run.usage;
+            let cost_usd = (usage.input_tokens as f64 * model.input_cost
+                + usage.output_tokens as f64 * model.output_cost
+                + usage.cache_read_tokens as f64 * model.cache_read_cost
+                + usage.cache_write_tokens as f64 * model.cache_write_cost)
+                / 1_000_000.0;
+            self.last_metrics = Some(RunMetrics {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                elapsed,
+                cost_usd,
+            });
+        } else {
+            self.last_metrics = None;
+        }
+        Some(run.items)
+    }
+
+    fn cancel(&mut self) {
+        self.running = false;
+        self.receiver = None;
+    }
+
+    fn is_running(&self) -> bool {
+        self.running
+    }
+
+    fn take_metrics(&mut self) -> Option<RunMetrics> {
+        self.last_metrics.take()
+    }
+}
+
+fn history_messages(history: &[ChatItem]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    let mut index = 0;
+    while index < history.len() {
+        match &history[index] {
+            ChatItem::User(text) => {
+                messages.push(ChatMessage::user(text.clone()));
+                index += 1;
+            }
+            ChatItem::Assistant(text) => {
+                let mut calls = Vec::new();
+                let mut results = Vec::new();
+                let mut next = index + 1;
+                while let Some(ChatItem::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    result,
+                    ..
+                }) = history.get(next)
+                {
+                    calls.push(providers::ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    });
+                    results.push((id.clone(), result.clone()));
+                    next += 1;
+                }
+                if calls.is_empty() {
+                    if !text.trim().is_empty() {
+                        messages.push(ChatMessage::assistant(text.clone()));
+                    }
+                } else {
+                    messages.push(ChatMessage::assistant_tools(text.clone(), calls));
+                    for (id, result) in results {
+                        messages.push(ChatMessage::tool(result, id));
+                    }
+                }
+                index = next;
+            }
+            ChatItem::ToolCall {
+                id,
+                name,
+                arguments,
+                result,
+                ..
+            } => {
+                let mut calls = vec![providers::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                }];
+                let mut results = vec![(id.clone(), result.clone())];
+                let mut next = index + 1;
+                while let Some(ChatItem::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    result,
+                    ..
+                }) = history.get(next)
+                {
+                    calls.push(providers::ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    });
+                    results.push((id.clone(), result.clone()));
+                    next += 1;
+                }
+                messages.push(ChatMessage::assistant_tools("", calls));
+                for (id, result) in results {
+                    messages.push(ChatMessage::tool(result, id));
+                }
+                index = next;
+            }
+            _ => index += 1,
+        }
+    }
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spinner_frames_are_single_cell() {
+        for frame in SPINNER_FRAMES {
+            assert_eq!(unicode_width::UnicodeWidthStr::width(frame), 1);
+        }
+    }
+
+    #[test]
+    fn live_harness_requires_a_model() {
+        let mut harness = LiveHarness::default();
+        let responses = harness.submit_with_context(HarnessContext {
+            prompt: "hi",
+            history: &[ChatItem::User("hi".into())],
+            model: None,
+            session_id: "test",
+            session_file: None,
+            cwd: Path::new("."),
+            data_dir: Path::new("."),
+            thinking_level: "off",
+            system_prompt: "",
+        });
+        assert!(
+            matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))
+        );
+    }
 
     #[test]
     fn context_size_is_capped_at_two_significant_figures() {

@@ -1,0 +1,1485 @@
+//! Provider registry, credentials, and cached endpoint catalogs.
+
+mod opencode_go;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use opencode_go::OpenCodeGo;
+
+static OPENCODE_GO: OpenCodeGo = OpenCodeGo;
+
+pub const DEFAULT_THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+/// Boundary between qw and a model provider. Providers supply their auth
+/// environment, model-list endpoint, and parsing for the cached endpoint data.
+pub trait Provider: std::fmt::Debug + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn auth_env(&self) -> &'static [&'static str];
+    fn models_endpoint(&self) -> &'static str;
+    fn parse_models(&self, body: &str) -> Result<Vec<ModelEndpoint>>;
+
+    /// Extra headers required for inference requests.
+    fn request_headers(&self, _session_id: &str) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+}
+
+pub fn all() -> Vec<&'static dyn Provider> {
+    vec![&OPENCODE_GO]
+}
+
+fn find(id: &str) -> Option<&'static dyn Provider> {
+    all().into_iter().find(|provider| provider.id() == id)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelEndpoint {
+    pub id: String,
+    pub name: String,
+    /// API family to base URL, for example `messages` or `chat-completions`.
+    pub apis: BTreeMap<String, String>,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub input_cost: f64,
+    #[serde(default)]
+    pub output_cost: f64,
+    #[serde(default)]
+    pub cache_read_cost: f64,
+    #[serde(default)]
+    pub cache_write_cost: f64,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    #[serde(default)]
+    pub default_thinking_level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedCatalog {
+    pub provider: String,
+    pub endpoint: String,
+    pub fetched_at: u64,
+    pub models: Vec<ModelEndpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub provider_name: String,
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub input_cost: f64,
+    pub output_cost: f64,
+    pub cache_read_cost: f64,
+    pub cache_write_cost: f64,
+    pub thinking_levels: Vec<String>,
+    pub default_thinking_level: String,
+    pub apis: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub logged_in: bool,
+    pub env_source: Option<String>,
+    pub model_count: usize,
+    pub fetched_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshReport {
+    pub endpoint: String,
+    pub model_count: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AuthFile {
+    #[serde(default)]
+    providers: BTreeMap<String, StoredCredential>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCredential {
+    api_key: String,
+    updated_at: u64,
+}
+
+pub fn default_data_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|directories| directories.data_dir().join("qw"))
+        .unwrap_or_else(|| PathBuf::from(".qw"))
+}
+
+pub fn statuses(data_dir: &Path) -> Vec<ProviderStatus> {
+    let auth = load_auth(data_dir);
+    let mut statuses = all()
+        .into_iter()
+        .map(|provider| {
+            let cached = load_cache(data_dir, provider.id());
+            ProviderStatus {
+                id: provider.id().to_owned(),
+                name: provider.name().to_owned(),
+                logged_in: auth.providers.contains_key(provider.id()),
+                env_source: provider
+                    .auth_env()
+                    .iter()
+                    .find(|name| env_value(name).is_some())
+                    .map(|name| (*name).to_owned()),
+                model_count: cached.as_ref().map_or(0, |catalog| catalog.models.len()),
+                fetched_at: cached.map(|catalog| catalog.fetched_at),
+            }
+        })
+        .collect::<Vec<_>>();
+    sort_statuses(&mut statuses);
+    statuses
+}
+
+fn sort_statuses(statuses: &mut [ProviderStatus]) {
+    statuses.sort_by(|left, right| {
+        right
+            .logged_in
+            .cmp(&left.logged_in)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+}
+
+/// All cached models, grouped by provider with logged-in providers first.
+pub fn models(data_dir: &Path) -> Vec<ModelChoice> {
+    let mut models = Vec::new();
+    for status in statuses(data_dir) {
+        let Some(cached) = load_cache(data_dir, &status.id) else {
+            continue;
+        };
+        let mut provider_models = cached
+            .models
+            .into_iter()
+            .map(|model| ModelChoice {
+                provider: status.id.clone(),
+                provider_name: status.name.clone(),
+                id: model.id,
+                name: model.name,
+                context_window: model.context_window,
+                max_tokens: model.max_tokens,
+                input_cost: model.input_cost,
+                output_cost: model.output_cost,
+                cache_read_cost: model.cache_read_cost,
+                cache_write_cost: model.cache_write_cost,
+                thinking_levels: model.thinking_levels,
+                default_thinking_level: model.default_thinking_level,
+                apis: model.apis,
+            })
+            .collect::<Vec<_>>();
+        provider_models.sort_by(|left, right| left.name.cmp(&right.name));
+        models.extend(provider_models);
+    }
+    models
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Uncached prompt tokens.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl Usage {
+    pub fn context_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON arguments as returned by the provider.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub text: String,
+    pub thinking: String,
+    pub usage: Usage,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    Text(String),
+    Thinking(String),
+}
+
+#[derive(Debug, Default)]
+struct ToolCallBuilder {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool(content: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// Send one non-streaming chat request and return the assistant text.
+pub fn complete(
+    data_dir: &Path,
+    model: &ModelChoice,
+    session_id: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    system_prompt: Option<&str>,
+) -> Result<Completion> {
+    let (api, response) = prepare_request(
+        data_dir,
+        model,
+        session_id,
+        messages,
+        tools,
+        system_prompt,
+        false,
+    )?;
+    let text = response
+        .into_string()
+        .context("failed to read provider response")?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).context("provider returned invalid JSON")?;
+    let mut text = parse_response_value(&api, &value)?;
+    let thinking = parse_thinking(&api, &value);
+    let tool_calls = parse_tool_calls(&api, &value);
+    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
+        text = thinking.clone();
+    }
+    anyhow::ensure!(
+        !text.trim().is_empty() || !tool_calls.is_empty(),
+        "provider returned an empty response"
+    );
+    let usage = parse_usage(&api, &value);
+    Ok(Completion {
+        text,
+        thinking,
+        usage,
+        tool_calls,
+    })
+}
+
+fn prepare_request(
+    data_dir: &Path,
+    model: &ModelChoice,
+    session_id: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    system_prompt: Option<&str>,
+    stream: bool,
+) -> Result<(String, ureq::Response)> {
+    let provider =
+        find(&model.provider).with_context(|| format!("unknown provider {}", model.provider))?;
+    let key = resolved_key(data_dir, provider)
+        .context("provider is not logged in and no API key environment variable is set")?;
+    let (api, base_url) = select_api(model)?;
+    let endpoint = format!(
+        "{}{}",
+        base_url.trim_end_matches('/'),
+        api_suffix(api, &model.id)
+    );
+    let mut body = request_body(api, model, messages, tools, system_prompt)?;
+    if stream && api == "chat-completions" {
+        body["stream"] = serde_json::json!(true);
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+    } else if stream && api == "messages" {
+        body["stream"] = serde_json::json!(true);
+    }
+    let mut request = ureq::post(&endpoint)
+        .timeout(Duration::from_secs(120))
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "qw/0.1");
+    for (name, value) in provider.request_headers(session_id) {
+        if !value.is_empty() {
+            request = request.set(name, &value);
+        }
+    }
+    Ok((api.to_owned(), request.send_json(body).map_err(http_error)?))
+}
+
+/// Stream a chat completion when the provider API supports it, otherwise
+/// perform the normal request and report the whole response once.
+pub fn complete_streaming(
+    data_dir: &Path,
+    model: &ModelChoice,
+    session_id: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    system_prompt: Option<&str>,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    let (api, _) = select_api(model)?;
+    if api != "chat-completions" && api != "messages" {
+        let completion = complete(data_dir, model, session_id, messages, tools, system_prompt)?;
+        if !completion.thinking.is_empty() {
+            on_event(StreamEvent::Thinking(completion.thinking.clone()));
+        }
+        if !completion.text.is_empty() {
+            on_event(StreamEvent::Text(completion.text.clone()));
+        }
+        return Ok(completion);
+    }
+    let (_api, response) = prepare_request(
+        data_dir,
+        model,
+        session_id,
+        messages,
+        tools,
+        system_prompt,
+        true,
+    )?;
+    if api == "messages" {
+        return stream_messages(response.into_reader(), on_event);
+    }
+    let mut reader = BufReader::new(response.into_reader());
+    let mut line = String::new();
+    let mut raw = String::new();
+    let mut saw_data = false;
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut tools = Vec::<ToolCallBuilder>::new();
+    let mut usage = Usage::default();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .context("failed to read stream")?;
+        if read == 0 {
+            break;
+        }
+        raw.push_str(&line);
+        let trimmed = line.trim_end();
+        let Some(data) = trimmed.strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        saw_data = true;
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if chunk["usage"].is_object() {
+            usage = parse_usage("chat-completions", &chunk);
+        }
+        let delta = &chunk["choices"][0]["delta"];
+        let piece = extract_text(&delta["content"]);
+        if !piece.is_empty() {
+            text.push_str(&piece);
+            on_event(StreamEvent::Text(piece));
+        }
+        let reasoning = extract_text(&delta["reasoning_content"]);
+        if !reasoning.is_empty() {
+            thinking.push_str(&reasoning);
+            on_event(StreamEvent::Thinking(reasoning));
+        }
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for (position, call) in calls.iter().enumerate() {
+                let index = call["index"].as_u64().unwrap_or(position as u64) as usize;
+                while tools.len() <= index {
+                    tools.push(ToolCallBuilder::default());
+                }
+                let builder = &mut tools[index];
+                if let Some(id) = call["id"].as_str() {
+                    builder.id = id.to_owned();
+                }
+                if let Some(name) = call["function"]["name"].as_str() {
+                    builder.name.push_str(name);
+                }
+                if let Some(arguments) = call["function"]["arguments"].as_str() {
+                    builder.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
+    if !saw_data && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+        let mut text = parse_response_value("chat-completions", &value)?;
+        let thinking = parse_thinking("chat-completions", &value);
+        let tool_calls = parse_tool_calls("chat-completions", &value);
+        if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
+            text = thinking.clone();
+        }
+        if !text.is_empty() {
+            on_event(StreamEvent::Text(text.clone()));
+        }
+        return Ok(Completion {
+            text,
+            thinking,
+            usage: parse_usage("chat-completions", &value),
+            tool_calls,
+        });
+    }
+    let tool_calls = tools
+        .into_iter()
+        .filter(|tool| !tool.name.is_empty())
+        .map(|tool| ToolCall {
+            id: tool.id,
+            name: tool.name,
+            arguments: if tool.arguments.is_empty() {
+                "{}".to_owned()
+            } else {
+                tool.arguments
+            },
+        })
+        .collect::<Vec<_>>();
+    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
+        text = thinking.clone();
+    }
+    anyhow::ensure!(
+        !text.trim().is_empty() || !tool_calls.is_empty(),
+        "provider returned an empty response"
+    );
+    Ok(Completion {
+        text,
+        thinking,
+        usage,
+        tool_calls,
+    })
+}
+
+fn select_api(model: &ModelChoice) -> Result<(&str, &str)> {
+    for api in [
+        "messages",
+        "chat-completions",
+        "responses",
+        "generate-content",
+    ] {
+        if let Some(base) = model.apis.get(api) {
+            return Ok((api, base));
+        }
+    }
+    anyhow::bail!(
+        "model {} has no usable endpoint in the cached provider catalog",
+        model.id
+    )
+}
+
+fn api_suffix(api: &str, model: &str) -> String {
+    match api {
+        "messages" => "/messages".to_owned(),
+        "chat-completions" => "/chat/completions".to_owned(),
+        "responses" => "/responses".to_owned(),
+        "generate-content" => format!("/models/{model}:generateContent"),
+        _ => unreachable!("known api family"),
+    }
+}
+
+fn request_body(
+    api: &str,
+    model: &ModelChoice,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    system_prompt: Option<&str>,
+) -> Result<serde_json::Value> {
+    let max_tokens = model.max_tokens.unwrap_or(8192).min(32_768);
+    let mut body = match api {
+        "messages" => {
+            let mut body = serde_json::json!({
+                "model": model.id,
+                "max_tokens": max_tokens,
+                "messages": messages_json(messages),
+            });
+            if let Some(system) = system_prompt {
+                body["system"] = serde_json::json!(system);
+            }
+            body
+        }
+        "chat-completions" => {
+            let mut all_messages = Vec::new();
+            if let Some(system) = system_prompt {
+                all_messages.push(serde_json::json!({ "role": "system", "content": system }));
+            }
+            all_messages.extend(
+                messages
+                    .iter()
+                    .flat_map(|message| message_json(api, message)),
+            );
+            serde_json::json!({
+                "model": model.id,
+                "max_tokens": max_tokens,
+                "messages": all_messages,
+            })
+        }
+        "responses" => {
+            let mut body = serde_json::json!({
+                "model": model.id,
+                "max_output_tokens": max_tokens,
+                "input": messages.iter().flat_map(|message| message_json(api, message)).collect::<Vec<_>>(),
+            });
+            if let Some(system) = system_prompt {
+                body["instructions"] = serde_json::json!(system);
+            }
+            body
+        }
+        "generate-content" => {
+            let mut body = serde_json::json!({
+                "contents": messages.iter().filter(|message| message.role != "tool").map(|message| serde_json::json!({
+                    "role": if message.role == "assistant" { "model" } else { "user" },
+                    "parts": [{ "text": message.content }],
+                })).collect::<Vec<_>>(),
+            });
+            if let Some(system) = system_prompt {
+                body["systemInstruction"] = serde_json::json!({ "parts": [{ "text": system }] });
+            }
+            body
+        }
+        _ => anyhow::bail!("unsupported provider API family {api}"),
+    };
+    if !tools.is_empty() {
+        let value = match api {
+            "messages" => serde_json::json!(
+                tools
+                    .iter()
+                    .map(|tool| serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.parameters,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            "chat-completions" => serde_json::json!(
+                tools
+                    .iter()
+                    .map(|tool| serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                        },
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            "responses" => serde_json::json!(
+                tools
+                    .iter()
+                    .map(|tool| serde_json::json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            "generate-content" => serde_json::json!([{
+                "functionDeclarations": tools.iter().map(|tool| serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })).collect::<Vec<_>>(),
+            }]),
+            _ => serde_json::Value::Null,
+        };
+        body["tools"] = value;
+    }
+    Ok(body)
+}
+
+fn messages_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        if messages[index].role == "tool" {
+            let mut results = Vec::new();
+            while index < messages.len() && messages[index].role == "tool" {
+                results.push(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": messages[index].tool_call_id,
+                    "content": [{ "type": "text", "text": messages[index].content }],
+                }));
+                index += 1;
+            }
+            output.push(serde_json::json!({ "role": "user", "content": results }));
+        } else {
+            output.extend(message_json("messages", &messages[index]));
+            index += 1;
+        }
+    }
+    output
+}
+
+fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
+    match api {
+        "messages" => {
+            if message.role == "tool" {
+                return vec![serde_json::json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": message.tool_call_id,
+                        "content": [{ "type": "text", "text": message.content }],
+                    }],
+                })];
+            }
+            let mut content = Vec::new();
+            if !message.content.is_empty() {
+                content.push(serde_json::json!({ "type": "text", "text": message.content }));
+            }
+            for call in &message.tool_calls {
+                let input: serde_json::Value =
+                    serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
+                content.push(serde_json::json!({
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": input,
+                }));
+            }
+            vec![serde_json::json!({ "role": message.role, "content": content })]
+        }
+        "chat-completions" => {
+            if message.role == "tool" {
+                return vec![serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": message.tool_call_id,
+                    "content": message.content,
+                })];
+            }
+            if message.tool_calls.is_empty() {
+                return vec![serde_json::json!({
+                    "role": message.role,
+                    "content": message.content,
+                })];
+            }
+            vec![serde_json::json!({
+                "role": message.role,
+                "content": if message.content.is_empty() { serde_json::Value::Null } else { serde_json::json!(message.content) },
+                "tool_calls": message.tool_calls.iter().map(|call| serde_json::json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                })).collect::<Vec<_>>(),
+            })]
+        }
+        "responses" => {
+            if message.role == "tool" {
+                return vec![serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id,
+                    "output": message.content,
+                })];
+            }
+            if message.tool_calls.is_empty() {
+                return vec![
+                    serde_json::json!({ "role": message.role, "content": message.content }),
+                ];
+            }
+            let mut items = Vec::new();
+            if !message.content.is_empty() {
+                items.push(serde_json::json!({ "role": "assistant", "content": message.content }));
+            }
+            for call in &message.tool_calls {
+                items.push(serde_json::json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }));
+            }
+            items
+        }
+        _ => vec![serde_json::json!({ "role": message.role, "content": message.content })],
+    }
+}
+
+fn stream_messages(
+    reader: impl std::io::Read,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut usage = Usage::default();
+    let mut tools = std::collections::BTreeMap::<usize, ToolCallBuilder>::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .context("failed to read stream")?;
+        if read == 0 {
+            break;
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                let usage_value = &event["message"]["usage"];
+                usage.input_tokens = usage_value["input_tokens"].as_u64().unwrap_or(0);
+                usage.cache_read_tokens =
+                    usage_value["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                usage.cache_write_tokens = usage_value["cache_creation_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+            }
+            "content_block_start" => {
+                let index = event["index"].as_u64().unwrap_or(0) as usize;
+                let block = &event["content_block"];
+                match block["type"].as_str().unwrap_or_default() {
+                    "tool_use" => {
+                        tools.insert(
+                            index,
+                            ToolCallBuilder {
+                                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                                arguments: String::new(),
+                            },
+                        );
+                    }
+                    "text" => {
+                        let piece = block["text"].as_str().unwrap_or_default();
+                        if !piece.is_empty() {
+                            text.push_str(piece);
+                            on_event(StreamEvent::Text(piece.to_owned()));
+                        }
+                    }
+                    "thinking" => {
+                        let piece = block["thinking"].as_str().unwrap_or_default();
+                        thinking.push_str(piece);
+                        if !piece.is_empty() {
+                            on_event(StreamEvent::Thinking(piece.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_delta" => {
+                let index = event["index"].as_u64().unwrap_or(0) as usize;
+                let delta = &event["delta"];
+                match delta["type"].as_str().unwrap_or_default() {
+                    "text_delta" => {
+                        let piece = delta["text"].as_str().unwrap_or_default();
+                        if !piece.is_empty() {
+                            text.push_str(piece);
+                            on_event(StreamEvent::Text(piece.to_owned()));
+                        }
+                    }
+                    "thinking_delta" => {
+                        let piece = delta["thinking"].as_str().unwrap_or_default();
+                        thinking.push_str(piece);
+                        if !piece.is_empty() {
+                            on_event(StreamEvent::Thinking(piece.to_owned()));
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(builder) = tools.get_mut(&index) {
+                            builder
+                                .arguments
+                                .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                usage.output_tokens = event["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "error" => {
+                let message = event["error"]["message"].as_str().unwrap_or("stream error");
+                anyhow::bail!("provider stream error: {message}");
+            }
+            _ => {}
+        }
+    }
+    let tool_calls = tools
+        .into_values()
+        .filter(|tool| !tool.name.is_empty())
+        .map(|tool| ToolCall {
+            id: tool.id,
+            name: tool.name,
+            arguments: if tool.arguments.is_empty() {
+                "{}".to_owned()
+            } else {
+                tool.arguments
+            },
+        })
+        .collect::<Vec<_>>();
+    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
+        text = thinking.clone();
+    }
+    anyhow::ensure!(
+        !text.trim().is_empty() || !tool_calls.is_empty(),
+        "provider returned an empty response"
+    );
+    Ok(Completion {
+        text,
+        thinking,
+        usage,
+        tool_calls,
+    })
+}
+
+fn extract_text(value: &serde_json::Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    value
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|part| {
+                    part["type"].as_str().is_none_or(|kind| {
+                        kind == "text" || kind == "output_text" || kind == "text_delta"
+                    })
+                })
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+fn parse_thinking(api: &str, value: &serde_json::Value) -> String {
+    match api {
+        "messages" => value["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "thinking")
+                    .filter_map(|block| block["thinking"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default(),
+        "chat-completions" => {
+            let message = &value["choices"][0]["message"];
+            let thinking = extract_text(&message["reasoning_content"]);
+            if thinking.is_empty() {
+                extract_text(&message["reasoning"])
+            } else {
+                thinking
+            }
+        }
+        "responses" => value["output"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .filter_map(|item| item["summary"].as_array())
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn parse_tool_calls(api: &str, value: &serde_json::Value) -> Vec<ToolCall> {
+    match api {
+        "messages" => value["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "tool_use")
+                    .map(|block| ToolCall {
+                        id: block["id"].as_str().unwrap_or_default().to_owned(),
+                        name: block["name"].as_str().unwrap_or_default().to_owned(),
+                        arguments: block["input"].to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "chat-completions" => value["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| ToolCall {
+                        id: call["id"].as_str().unwrap_or_default().to_owned(),
+                        name: call["function"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        arguments: call["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or("{}")
+                            .to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "responses" => value["output"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["type"] == "function_call")
+                    .map(|item| ToolCall {
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: item["name"].as_str().unwrap_or_default().to_owned(),
+                        arguments: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn parse_response(api: &str, body: &str) -> Result<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).context("provider returned invalid JSON")?;
+    parse_response_value(api, &value)
+}
+
+fn parse_response_value(api: &str, value: &serde_json::Value) -> Result<String> {
+    let text = match api {
+        "messages" => {
+            let text = extract_text(&value["content"]);
+            if text.is_empty() {
+                extract_text(&value["content"][0]["text"])
+            } else {
+                text
+            }
+        }
+        "chat-completions" => {
+            let text = extract_text(&value["choices"][0]["message"]["content"]);
+            if text.is_empty() {
+                extract_text(&value["choices"][0]["text"])
+            } else {
+                text
+            }
+        }
+        "responses" => {
+            let direct = value["output_text"].as_str().unwrap_or_default().to_owned();
+            if !direct.is_empty() {
+                direct
+            } else {
+                value["output"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item["content"].as_array())
+                            .flatten()
+                            .filter(|block| {
+                                block["type"] == "output_text" || block["type"] == "text"
+                            })
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default()
+            }
+        }
+        "generate-content" => value["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    anyhow::ensure!(
+        !text.trim().is_empty(),
+        "provider returned an empty response"
+    );
+    Ok(text)
+}
+
+fn parse_usage(api: &str, value: &serde_json::Value) -> Usage {
+    let usage = &value["usage"];
+    match api {
+        "messages" => Usage {
+            input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+            output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+            cache_read_tokens: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
+            cache_write_tokens: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+        },
+        "chat-completions" | "responses" => {
+            let prompt = usage["prompt_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens"].as_u64())
+                .unwrap_or(0);
+            let cached = usage["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+                .unwrap_or(0)
+                .min(prompt);
+            Usage {
+                input_tokens: prompt.saturating_sub(cached),
+                output_tokens: usage["completion_tokens"]
+                    .as_u64()
+                    .or_else(|| usage["output_tokens"].as_u64())
+                    .unwrap_or(0),
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
+            }
+        }
+        "generate-content" => {
+            let prompt = value["usageMetadata"]["promptTokenCount"]
+                .as_u64()
+                .unwrap_or(0);
+            let cached = value["usageMetadata"]["cachedContentTokenCount"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(prompt);
+            Usage {
+                input_tokens: prompt.saturating_sub(cached),
+                output_tokens: value["usageMetadata"]["candidatesTokenCount"]
+                    .as_u64()
+                    .unwrap_or(0),
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
+            }
+        }
+        _ => Usage::default(),
+    }
+}
+
+pub fn login(data_dir: &Path, provider_id: &str, api_key: &str) -> Result<()> {
+    let provider = find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
+    let api_key = api_key.trim();
+    anyhow::ensure!(!api_key.is_empty(), "API key must not be empty");
+    let mut auth = load_auth(data_dir);
+    auth.providers.insert(
+        provider.id().to_owned(),
+        StoredCredential {
+            api_key: api_key.to_owned(),
+            updated_at: now(),
+        },
+    );
+    save_auth(data_dir, &auth)
+}
+
+pub fn logout(data_dir: &Path, provider_id: &str) -> Result<()> {
+    let mut auth = load_auth(data_dir);
+    auth.providers.remove(provider_id);
+    save_auth(data_dir, &auth)
+}
+
+pub fn refresh(data_dir: &Path, provider_id: &str) -> Result<RefreshReport> {
+    let provider = find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
+    refresh_provider(data_dir, provider)
+}
+
+fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshReport> {
+    let endpoint = provider.models_endpoint();
+    let mut request = ureq::get(endpoint).timeout(Duration::from_secs(20));
+    if let Some(key) = resolved_key(data_dir, provider) {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = request.call().map_err(http_error)?;
+    let body = response
+        .into_string()
+        .context("failed to read provider response")?;
+    let models = provider.parse_models(&body)?;
+    let catalog = CachedCatalog {
+        provider: provider.id().to_owned(),
+        endpoint: endpoint.to_owned(),
+        fetched_at: now(),
+        models,
+    };
+    save_cache(data_dir, &catalog)?;
+    Ok(RefreshReport {
+        endpoint: catalog.endpoint,
+        model_count: catalog.models.len(),
+    })
+}
+
+fn http_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Status(code, response) => {
+            let body = response.into_string().unwrap_or_default();
+            let detail = body.trim();
+            if detail.is_empty() {
+                anyhow::anyhow!("provider returned HTTP {code}")
+            } else {
+                anyhow::anyhow!("provider returned HTTP {code}: {detail}")
+            }
+        }
+        ureq::Error::Transport(error) => anyhow::anyhow!("provider request failed: {error}"),
+    }
+}
+
+fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
+    load_auth(data_dir)
+        .providers
+        .get(provider.id())
+        .map(|credential| credential.api_key.clone())
+        .or_else(|| provider.auth_env().iter().find_map(|name| env_value(name)))
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn auth_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("auth.json")
+}
+
+fn cache_path(data_dir: &Path, provider_id: &str) -> PathBuf {
+    data_dir.join("cache").join(format!("{provider_id}.json"))
+}
+
+fn load_auth(data_dir: &Path) -> AuthFile {
+    read_json(&auth_path(data_dir)).unwrap_or_default()
+}
+
+fn save_auth(data_dir: &Path, auth: &AuthFile) -> Result<()> {
+    write_json(&auth_path(data_dir), auth)
+}
+
+pub fn load_cache(data_dir: &Path, provider_id: &str) -> Option<CachedCatalog> {
+    read_json(&cache_path(data_dir, provider_id))
+}
+
+pub(crate) fn save_cache(data_dir: &Path, catalog: &CachedCatalog) -> Result<()> {
+    write_json(&cache_path(data_dir, &catalog.provider), catalog)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path.parent().context("data path must have a parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create data directory {}", parent.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+    let text = serde_json::to_vec_pretty(value).context("failed to serialize provider data")?;
+    temporary
+        .write_all(&text)
+        .and_then(|()| temporary.as_file().sync_all())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to replace {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(name: &str, logged_in: bool) -> ProviderStatus {
+        ProviderStatus {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            logged_in,
+            env_source: None,
+            model_count: 0,
+            fetched_at: None,
+        }
+    }
+
+    #[test]
+    fn parses_provider_response_shapes() {
+        assert_eq!(
+            parse_response(
+                "messages",
+                r#"{"content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}"#
+            )
+            .unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            parse_response(
+                "chat-completions",
+                r#"{"choices":[{"message":{"content":"hi"}}]}"#
+            )
+            .unwrap(),
+            "hi"
+        );
+        assert_eq!(
+            parse_response(
+                "responses",
+                r#"{"output":[{"content":[{"type":"output_text","text":"hey"}]}]}"#
+            )
+            .unwrap(),
+            "hey"
+        );
+        assert_eq!(
+            parse_response(
+                "generate-content",
+                r#"{"candidates":[{"content":{"parts":[{"text":"yo"}]}}]}"#
+            )
+            .unwrap(),
+            "yo"
+        );
+    }
+
+    #[test]
+    fn parses_tool_calls_and_builds_tool_requests() {
+        let messages: serde_json::Value = serde_json::from_str(
+            r#"{"content":[{"type":"tool_use","id":"tool_1","name":"bash","input":{"command":"ls"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tool_calls("messages", &messages),
+            vec![ToolCall {
+                id: "tool_1".into(),
+                name: "bash".into(),
+                arguments: "{\"command\":\"ls\"}".into(),
+            }]
+        );
+
+        let completions: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tool_calls("chat-completions", &completions)[0].name,
+            "bash"
+        );
+
+        let tools = vec![ToolSpec {
+            name: "bash",
+            description: "run",
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000),
+            max_tokens: Some(1_000),
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: BTreeMap::from([("chat-completions".into(), "https://example.test/v1".into())]),
+        };
+        let body = request_body(
+            "chat-completions",
+            &model,
+            &[ChatMessage::assistant_tools(
+                "running",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            )],
+            &tools,
+            Some("system prompt"),
+        )
+        .unwrap();
+        assert_eq!(body["tools"][0]["function"]["name"], "bash");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn parses_usage_from_provider_responses() {
+        let messages: serde_json::Value = serde_json::from_str(
+            r#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_usage("messages", &messages),
+            Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 3,
+                cache_write_tokens: 2,
+            }
+        );
+        let completions: serde_json::Value = serde_json::from_str(
+            r#"{"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_usage("chat-completions", &completions),
+            Usage {
+                input_tokens: 60,
+                output_tokens: 20,
+                cache_read_tokens: 40,
+                cache_write_tokens: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn logged_in_providers_sort_first() {
+        let mut statuses = vec![
+            status("Zen", false),
+            status("Go", true),
+            status("Other", false),
+        ];
+        sort_statuses(&mut statuses);
+        assert_eq!(statuses[0].name, "Go");
+        assert!(!statuses[1].logged_in);
+        assert!(!statuses[2].logged_in);
+    }
+
+    #[test]
+    fn auth_login_and_logout_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        login(directory.path(), "opencode-go", "oc_test").unwrap();
+        assert!(statuses(directory.path())[0].logged_in);
+        let auth: AuthFile = read_json(&auth_path(directory.path())).unwrap();
+        assert_eq!(auth.providers["opencode-go"].api_key, "oc_test");
+
+        logout(directory.path(), "opencode-go").unwrap();
+        assert!(!statuses(directory.path())[0].logged_in);
+    }
+
+    #[test]
+    fn cached_models_are_exposed_for_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        save_cache(
+            directory.path(),
+            &CachedCatalog {
+                provider: "opencode-go".into(),
+                endpoint: "https://opencode.ai/inference/go/v1/models".into(),
+                fetched_at: 1,
+                models: vec![ModelEndpoint {
+                    id: "kimi-k3".into(),
+                    name: "Kimi K3".into(),
+                    apis: BTreeMap::new(),
+                    context_window: Some(256_000),
+                    max_tokens: None,
+                    input_cost: 0.0,
+                    output_cost: 0.0,
+                    cache_read_cost: 0.0,
+                    cache_write_cost: 0.0,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let models = models(directory.path());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].provider, "opencode-go");
+        assert_eq!(models[0].name, "Kimi K3");
+        assert_eq!(models[0].context_window, Some(256_000));
+    }
+
+    #[test]
+    fn cache_round_trips_models_and_endpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = CachedCatalog {
+            provider: "opencode-go".into(),
+            endpoint: "https://opencode.ai/inference/go/v1/models".into(),
+            fetched_at: 42,
+            models: vec![ModelEndpoint {
+                id: "kimi-k3".into(),
+                name: "Kimi K3".into(),
+                apis: BTreeMap::from([(
+                    "chat-completions".into(),
+                    "https://opencode.ai/inference/go/openai/v1".into(),
+                )]),
+                context_window: Some(256_000),
+                max_tokens: Some(32_000),
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+            }],
+        };
+        save_cache(directory.path(), &catalog).unwrap();
+        let loaded = load_cache(directory.path(), "opencode-go").unwrap();
+        assert_eq!(loaded, catalog);
+        assert_eq!(statuses(directory.path())[0].model_count, 1);
+    }
+}
