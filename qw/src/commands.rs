@@ -92,7 +92,7 @@ const HELP_MARKDOWN: &str = r#"| Key | Action |
 | Ctrl+K | Delete current prompt line |
 | Ctrl+Left / Ctrl+Right | Move by word |
 | Alt+Backspace | Delete previous word |
-| PageUp / PageDown | Scroll chat by page |
+| PageUp / PageDown | Scroll chat by page, or move five items in a list |
 | Ctrl+PageUp / Ctrl+PageDown | Previous / next user prompt |
 | Home / End | Jump to chat top / bottom |
 | Mouse wheel | Scroll one chat line |

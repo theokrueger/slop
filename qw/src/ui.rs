@@ -315,7 +315,7 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
     let help = if view.input.is_some() {
         "enter save | esc cancel"
     } else {
-        "enter login | h models | l logout | r refresh | esc close"
+        "enter=login* h=models l=logout r=refresh esc=close"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
@@ -403,6 +403,8 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
         };
         let label = if view.entering_base_url {
             "gateway URL"
+        } else if view.oauth_verifier.is_some() {
+            "callback URL"
         } else {
             "api key"
         };
@@ -1022,11 +1024,20 @@ fn extend_chat_layout(
 }
 
 fn bash_command(arguments: &str) -> String {
-    let command = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok();
+    let command = value
+        .as_ref()
         .and_then(|value| value["command"].as_str().map(str::to_owned))
         .unwrap_or_else(|| arguments.to_owned());
-    command.replace(['\n', '\r', '\t'], " ")
+    let mut heading = command.replace(['\n', '\r', '\t'], " ");
+    if let Some(timeout) = value
+        .as_ref()
+        .and_then(|value| value["timeout"].as_f64())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+    {
+        heading.push_str(&format!(" (timeout {timeout}s)"));
+    }
+    heading
 }
 
 fn timed_counter(timing: Timing) -> Option<String> {
@@ -1205,7 +1216,7 @@ fn draw_status(
     let session = format!("{spinner} {:<5} ", status.state.abbreviation());
     let project = status.directory.clone();
     let context = format!(
-        "{}%/{} ",
+        "{:.2}%/{} ",
         status.context_percent(),
         status.formatted_context_limit()
     );
@@ -1259,6 +1270,18 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
         .style(Style::default().fg(theme.fg).bg(theme.status_bg)),
         Rect { height: 1, ..area },
     );
+    let model_menu = menu.kind == crate::menu::MenuKind::Models;
+    let model_name_width = if model_menu {
+        menu.items
+            .iter()
+            .map(|item| item.label.width())
+            .max()
+            .unwrap_or(1)
+            .min((area.width as usize).saturating_sub(16))
+            .max(1)
+    } else {
+        0
+    };
     let selected = menu.selected_index();
     let visible = area.height.saturating_sub(1) as usize;
     let start = selected
@@ -1273,13 +1296,22 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
         let style = Style::default().fg(theme.fg).bg(background);
         let name_style = Style::default().fg(theme.menu_command).bg(background);
         let marker = if index == selected { "> " } else { "  " };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
+        let spans = if model_menu {
+            vec![
+                Span::styled(marker, style),
+                Span::styled(model_name_cell(&item.label, model_name_width), name_style),
+                Span::styled("  ", style),
+                Span::styled(item.description.clone(), style),
+            ]
+        } else {
+            vec![
                 Span::styled(marker, style),
                 Span::styled(item.label.clone(), name_style),
                 Span::styled(format!("  {}", item.description), style),
-            ]))
-            .style(style),
+            ]
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(style),
             Rect {
                 y: area.y + 1 + (index - start) as u16,
                 height: 1,
@@ -1287,6 +1319,31 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
             },
         );
     }
+}
+
+fn model_name_cell(label: &str, width: usize) -> String {
+    if label.width() <= width {
+        return format!("{label}{}", " ".repeat(width - label.width()));
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_owned();
+    }
+    let mut cell = String::new();
+    let mut used = 0;
+    for grapheme in label.graphemes(true) {
+        let grapheme_width = grapheme.width();
+        if used + grapheme_width > width - 1 {
+            break;
+        }
+        cell.push_str(grapheme);
+        used += grapheme_width;
+    }
+    cell.push('…');
+    cell.push_str(&" ".repeat(width - used - 1));
+    cell
 }
 
 fn draw_prompt(
@@ -1376,6 +1433,13 @@ mod tests {
     }
 
     #[test]
+    fn model_name_cells_pad_and_ellipsize_by_terminal_width() {
+        assert_eq!(model_name_cell("GPT-4", 8), "GPT-4   ");
+        assert_eq!(model_name_cell("模型 name", 7), "模型 n…");
+        assert_eq!(model_name_cell("a long model", 1), "…");
+    }
+
+    #[test]
     fn status_clamps_negative_and_negative_zero_cost() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -1444,7 +1508,7 @@ mod tests {
             .unwrap();
 
         let status = row(&terminal, 4);
-        assert!(status.starts_with("  new   slop/qw 42%/130k 42.8TPS $0.137 "));
+        assert!(status.starts_with("  new   slop/qw 42.19%/130k 42.8TPS $0.137 "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
         let project_cell = terminal.backend().buffer().cell((8, 4)).unwrap();
         assert_eq!(project_cell.fg, theme.fg);
@@ -2454,11 +2518,12 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 0).trim(), "providers (3)");
+        assert_eq!(row(&terminal, 0).trim(), "providers (5)");
         assert!(row(&terminal, 1).contains("Bifrost"));
-        assert!(row(&terminal, 2).contains("OpenCode Go"));
-        assert!(row(&terminal, 2).contains("not logged in"));
-        assert!(row(&terminal, 3).contains("OpenRouter"));
+        assert!(row(&terminal, 2).contains("OpenAI"));
+        assert!(row(&terminal, 3).contains("OpenAI Plan"));
+        assert!(row(&terminal, 4).contains("OpenCode Go"));
+        assert!(row(&terminal, 5).contains("OpenRouter"));
         assert!(row(&terminal, 9).contains("refresh"));
 
         app.provider_view.as_mut().unwrap().selected = 1;

@@ -26,7 +26,7 @@ impl Provider for OpenCodeGo {
         "https://opencode.ai/inference/go/v1/models".to_owned()
     }
 
-    fn request_headers(&self, session_id: &str) -> Vec<(&'static str, String)> {
+    fn request_headers(&self, _data_dir: &Path, session_id: &str) -> Vec<(&'static str, String)> {
         // OpenCode routes inference by conversation.
         vec![("x-opencode-session", session_id.to_owned())]
     }
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn sends_the_opencode_session_header() {
         assert_eq!(
-            OpenCodeGo.request_headers("abc"),
+            OpenCodeGo.request_headers(Path::new("."), "abc"),
             vec![("x-opencode-session", "abc".to_owned())]
         );
     }

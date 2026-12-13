@@ -72,11 +72,11 @@ impl Status {
         }
     }
 
-    pub fn context_percent(&self) -> u64 {
+    pub fn context_percent(&self) -> f64 {
         if self.context_limit == 0 {
-            return 0;
+            return 0.0;
         }
-        (self.context_used.saturating_mul(100) / self.context_limit).min(100)
+        (self.context_used as f64 * 100.0 / self.context_limit as f64).min(100.0)
     }
 
     pub fn formatted_context_limit(&self) -> String {
@@ -91,7 +91,7 @@ pub(crate) fn format_context_size(value: u64) -> String {
     } else if value >= 1_000 {
         (1_000.0, "k")
     } else {
-        return format!("{value:>3}");
+        return value.to_string();
     };
 
     let scaled = value as f64 / divisor;
@@ -100,7 +100,7 @@ pub(crate) fn format_context_size(value: u64) -> String {
     } else {
         format!("{scaled:.0}")
     };
-    format!("{:>3}{suffix}", formatted.trim_end_matches(".0"))
+    format!("{}{suffix}", formatted.trim_end_matches(".0"))
 }
 
 fn round_significant(value: u64, significant_digits: u32) -> u64 {
@@ -632,12 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn context_size_uses_three_numeric_columns() {
+    fn context_size_has_no_padding() {
         assert_eq!(format_context_size(128_000), "130k");
         assert_eq!(format_context_size(1_280_000), "1.3M");
-        assert_eq!(format_context_size(54_000), " 54k");
-        assert_eq!(format_context_size(999), "  1k");
-        assert_eq!(format_context_size(42), " 42");
-        assert_eq!(format_context_size(0), "  0");
+        assert_eq!(format_context_size(54_000), "54k");
+        assert_eq!(format_context_size(999), "1k");
+        assert_eq!(format_context_size(42), "42");
+        assert_eq!(format_context_size(0), "0");
     }
 }

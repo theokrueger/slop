@@ -53,7 +53,7 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 - **Ctrl+G**: edit the prompt in the configured external editor
 - **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
 - **Esc**: toggle the session tree (or close the active completion menu)
-- **PageUp / PageDown**: scroll chat by one page
+- **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
 - **Home / End**: jump to the top / bottom of chat
 - **Ctrl+PageUp / Ctrl+PageDown**: jump to the previous / next user prompt
 - **Mouse wheel**: scroll chat
@@ -118,15 +118,20 @@ includes example `SYSTEM.md` and `APPEND_SYSTEM.md` files.
 
 ## Tools
 
-The model receives a built-in `bash` tool. It runs commands with
-`bash -lc` in the session working directory, combines stdout/stderr, supports
-an optional timeout, and reports nonzero exits as tool errors. Output is capped
-at the last 2000 lines or 50KB; when truncated, the full output is saved under
-`~/.local/share/qw/tool-output/`. Tool calls are committed to the chat
-immediately after each command finishes, with their elapsed timer, before the
-model's next response. Bash entries render as `$ <command>` and use the error
-background when the command exits nonzero; the loop runs up to 20 rounds. Tools
-expose `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
+The model receives a built-in `bash` tool modeled on pi's. It runs commands
+with `bash -c` in the session working directory, combines stdout/stderr as they
+stream in, and reports nonzero exits as tool errors. The timeout is optional
+with no default: a positive number of seconds, rejected outright if non-finite,
+not positive, or above 2147483.647. Output is capped at the last 2000 lines or
+50KB; when truncated, the footer reports the shown line range and the full
+output is saved under `~/.local/share/qw/tool-output/`. A command that is
+aborted reports `Command aborted`, and a timeout reports
+`Command timed out after <seconds> seconds`. Tool calls are committed to the
+chat immediately after each command finishes, with their elapsed timer, before
+the model's next response. Bash entries render as `$ <command>` with an
+optional `(timeout <seconds>s)` suffix and use the error background when the
+command exits nonzero; the loop runs up to 20 rounds. Tools expose
+`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
 `PI_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run.
 
@@ -158,7 +163,7 @@ Startup flags:
 
 ## Providers
 
-qw supports OpenCode Go, Bifrost, and OpenRouter. Credentials are stored in
+qw supports OpenAI, OpenAI Plan, OpenCode Go, Bifrost, and OpenRouter. Credentials are stored in
 `~/.local/share/qw/auth.json` with `0600` permissions, and model/endpoint
 catalogs are cached under `~/.local/share/qw/cache/`. Stored credentials take
 priority over environment variables. Provider and per-model visibility preferences are stored in
@@ -167,6 +172,23 @@ priority over environment variables. Provider and per-model visibility preferenc
 Use `/providers` and press `r` to refresh a catalog. Public catalog requests do
 not require a key; when a credential is available it is sent as
 `Authorization: Bearer ...`.
+
+### OpenAI
+
+OpenAI refreshes `https://api.openai.com/v1/models` and uses the OpenAI
+Chat Completions API. Set `OPENAI_API_KEY` or log in through `/providers`.
+The model catalog filters out non-chat models; model context limits and pricing
+are not provided by this endpoint, so qw uses conservative metadata defaults.
+
+### OpenAI Plan
+
+OpenAI Plan uses the ChatGPT subscription Codex Responses endpoint. Select it in
+`/providers` and press Enter to start browser OAuth; after signing in, paste the
+redirect callback URL into the prompt (this also works when the local redirect
+cannot be opened). Access and refresh tokens, expiry, and ChatGPT account ID are
+stored in the protected auth file, and expired access tokens are refreshed
+automatically. These subscription models are separate from `OPENAI_API_KEY` and
+the OpenAI API-key provider.
 
 ### OpenCode Go
 

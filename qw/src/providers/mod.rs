@@ -1,6 +1,8 @@
 //! Provider registry, credentials, and cached endpoint catalogs.
 
 mod bifrost;
+mod openai;
+mod openai_plan;
 mod opencode_go;
 mod openrouter;
 
@@ -14,11 +16,15 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use bifrost::Bifrost;
+use openai::OpenAI;
+use openai_plan::OpenAIPlan;
 use opencode_go::OpenCodeGo;
 use openrouter::OpenRouter;
 
 static BIFROST: Bifrost = Bifrost;
 static OPENCODE_GO: OpenCodeGo = OpenCodeGo;
+static OPENAI: OpenAI = OpenAI;
+static OPENAI_PLAN: OpenAIPlan = OpenAIPlan;
 static OPENROUTER: OpenRouter = OpenRouter;
 
 pub const DEFAULT_THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
@@ -51,13 +57,13 @@ pub trait Provider: std::fmt::Debug + Sync {
     }
 
     /// Extra headers required for inference requests.
-    fn request_headers(&self, _session_id: &str) -> Vec<(&'static str, String)> {
+    fn request_headers(&self, _data_dir: &Path, _session_id: &str) -> Vec<(&'static str, String)> {
         Vec::new()
     }
 }
 
 pub fn all() -> Vec<&'static dyn Provider> {
-    vec![&BIFROST, &OPENCODE_GO, &OPENROUTER]
+    vec![&BIFROST, &OPENAI, &OPENAI_PLAN, &OPENCODE_GO, &OPENROUTER]
 }
 
 fn find(id: &str) -> Option<&'static dyn Provider> {
@@ -151,6 +157,12 @@ struct StoredCredential {
     updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -444,12 +456,18 @@ fn prepare_request(
     } else if stream && matches!(api, "messages" | "responses") {
         body["stream"] = serde_json::json!(true);
     }
+    if model.provider == "openai-plan" && api == "responses" {
+        body["store"] = serde_json::json!(false);
+        body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+        body["parallel_tool_calls"] = serde_json::json!(true);
+        body["tool_choice"] = serde_json::json!("auto");
+    }
     let mut request = ureq::post(&endpoint)
         .timeout(Duration::from_secs(120))
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .set("User-Agent", "qw/0.1");
-    for (name, value) in provider.request_headers(session_id) {
+    for (name, value) in provider.request_headers(data_dir, session_id) {
         if !value.is_empty() {
             request = request.set(name, &value);
         }
@@ -673,11 +691,16 @@ fn request_body(
                     .iter()
                     .flat_map(|message| message_json(api, message)),
             );
-            serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": model.id,
-                "max_tokens": max_tokens,
                 "messages": all_messages,
-            })
+            });
+            if model.provider == "openai" {
+                body["max_completion_tokens"] = serde_json::json!(max_tokens);
+            } else {
+                body["max_tokens"] = serde_json::json!(max_tokens);
+            }
+            body
         }
         "responses" => {
             let mut body = serde_json::json!({
@@ -1586,6 +1609,7 @@ pub fn login_with_base_url(
     } else {
         api_key
     };
+    anyhow::ensure!(provider_id != "openai-plan", "OpenAI Plan uses OAuth login");
     let base_url = base_url
         .map(|url| provider.normalize_base_url(url))
         .transpose()?;
@@ -1596,6 +1620,9 @@ pub fn login_with_base_url(
             api_key: api_key.to_owned(),
             updated_at: now(),
             base_url,
+            refresh_token: None,
+            expires_at: None,
+            account_id: None,
         },
     );
     save_auth(data_dir, &auth)
@@ -1631,6 +1658,11 @@ fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshR
     let mut request = ureq::get(&endpoint).timeout(Duration::from_secs(20));
     if let Some(key) = resolved_key(data_dir, provider) {
         request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    for (name, value) in provider.request_headers(data_dir, "") {
+        if !value.is_empty() {
+            request = request.set(name, &value);
+        }
     }
     let response = request.call().map_err(http_error)?;
     let body = response
@@ -1684,12 +1716,73 @@ fn http_error(error: ureq::Error) -> anyhow::Error {
 }
 
 fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
-    load_auth(data_dir)
-        .providers
+    let mut auth = load_auth(data_dir);
+    if provider.id() == "openai-plan" && auth.providers.contains_key(provider.id()) {
+        let mut changed = false;
+        {
+            let credential = auth
+                .providers
+                .get_mut(provider.id())
+                .expect("credential exists");
+            if credential
+                .expires_at
+                .is_some_and(|expiry| expiry <= now().saturating_add(30))
+                && let Some(refresh) = credential.refresh_token.clone()
+                && let Ok((access, refresh, expiry, account)) = openai_plan::refresh(&refresh)
+            {
+                credential.api_key = access;
+                credential.refresh_token = Some(refresh);
+                credential.expires_at = Some(expiry);
+                credential.account_id = Some(account);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = save_auth(data_dir, &auth);
+        }
+        return auth
+            .providers
+            .get(provider.id())
+            .map(|credential| credential.api_key.clone());
+    }
+    auth.providers
         .get(provider.id())
         .map(|credential| credential.api_key.clone())
         .or_else(|| provider.auth_env().iter().find_map(|name| env_value(name)))
         .or_else(|| provider.anonymous_api_key().map(str::to_owned))
+}
+
+fn openai_plan_account(data_dir: &Path) -> Option<String> {
+    load_auth(data_dir)
+        .providers
+        .get("openai-plan")
+        .and_then(|credential| credential.account_id.clone())
+}
+
+pub fn begin_openai_plan_login() -> Result<(String, String, String)> {
+    openai_plan::begin()
+}
+
+pub fn complete_openai_plan_login(
+    data_dir: &Path,
+    callback: &str,
+    verifier: &str,
+    state: &str,
+) -> Result<()> {
+    let (access, refresh, expiry, account) = openai_plan::exchange(callback, verifier, state)?;
+    let mut auth = load_auth(data_dir);
+    auth.providers.insert(
+        "openai-plan".into(),
+        StoredCredential {
+            api_key: access,
+            updated_at: now(),
+            base_url: None,
+            refresh_token: Some(refresh),
+            expires_at: Some(expiry),
+            account_id: Some(account),
+        },
+    );
+    save_auth(data_dir, &auth)
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -2102,6 +2195,15 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn openai_chat_requests_use_completion_token_limit_field() {
+        let mut model = test_model("chat-completions");
+        model.provider = "openai".into();
+        let body = request_body("chat-completions", &model, &[], &[], None, "off").unwrap();
+        assert_eq!(body["max_completion_tokens"], 1_000);
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[test]

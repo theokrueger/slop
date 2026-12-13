@@ -202,6 +202,15 @@ impl Menu {
             self.selected.checked_sub(1).unwrap_or(self.items.len() - 1)
         };
     }
+
+    pub fn select_page(&mut self, forward: bool, page_size: usize) {
+        let last = self.items.len().saturating_sub(1);
+        self.selected = if forward {
+            self.selected.saturating_add(page_size).min(last)
+        } else {
+            self.selected.saturating_sub(page_size)
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,6 +717,20 @@ mod tests {
 
         let all = Menu::models(&models, "", Some(("opencode-go", "kimi-k3"))).unwrap();
         assert!(all.items.iter().any(|item| item.label == "* Kimi K3"));
+    }
+
+    #[test]
+    fn page_selection_moves_five_items_and_clamps_to_ends() {
+        let mut menu = Menu::build("/", 1, Path::new(".")).unwrap();
+        assert!(menu.items.len() > 5);
+        menu.select_page(true, 5);
+        assert_eq!(menu.selected_index(), 5);
+        menu.select_page(true, 100);
+        assert_eq!(menu.selected_index(), menu.items.len() - 1);
+        menu.select_page(false, 5);
+        assert_eq!(menu.selected_index(), menu.items.len() - 6);
+        menu.select_page(false, 100);
+        assert_eq!(menu.selected_index(), 0);
     }
 
     #[test]

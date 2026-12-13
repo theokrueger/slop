@@ -145,6 +145,8 @@ pub(crate) struct ProviderView {
     pub(crate) input: Option<String>,
     pub(crate) entering_base_url: bool,
     pub(crate) base_url: Option<String>,
+    pub(crate) oauth_verifier: Option<String>,
+    pub(crate) oauth_state: Option<String>,
     pub(crate) message: Option<String>,
 }
 
@@ -156,6 +158,8 @@ impl ProviderView {
             input: None,
             entering_base_url: false,
             base_url: None,
+            oauth_verifier: None,
+            oauth_state: None,
             message: None,
         }
     }
@@ -784,7 +788,7 @@ impl App {
                 name: "cache".into(),
                 params: format!(
                     "miss | {} prompt tokens re-billed (~${missed_cost:.3})",
-                    crate::harness::format_context_size(missed_tokens).trim()
+                    crate::harness::format_context_size(missed_tokens)
                 ),
                 body: String::new(),
                 timing: Timing::new(0, 0),
@@ -1105,6 +1109,8 @@ impl App {
             KeyCode::PageDown if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.jump_to_user_prompt(true);
             }
+            KeyCode::PageUp if self.menu.is_some() => self.select_menu_page(false),
+            KeyCode::PageDown if self.menu.is_some() => self.select_menu_page(true),
             KeyCode::PageUp => {
                 self.scroll_chat_up(self.chat_scroll.viewport_height().max(1));
             }
@@ -1311,6 +1317,15 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
+            KeyCode::PageUp => {
+                view.selected = view.selected.saturating_sub(5);
+            }
+            KeyCode::PageDown => {
+                view.selected = view
+                    .selected
+                    .saturating_add(5)
+                    .min(view.points.len().saturating_sub(1));
+            }
             KeyCode::Enter => {
                 let Some(point) = view.points.get(view.selected).cloned() else {
                     self.branch_view = Some(view);
@@ -1405,6 +1420,13 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
+            KeyCode::PageUp => view.selected = view.selected.saturating_sub(5),
+            KeyCode::PageDown => {
+                view.selected = view
+                    .selected
+                    .saturating_add(5)
+                    .min(view.sessions.len().saturating_sub(1));
+            }
             KeyCode::Tab => {
                 view.all = !view.all;
                 view.selected = 0;
@@ -1538,8 +1560,49 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Enter => {
+            KeyCode::PageUp => {
                 if let Some(view) = self.provider_view.as_mut() {
+                    view.selected = view.selected.saturating_sub(5);
+                }
+                return;
+            }
+            KeyCode::PageDown => {
+                if let Some(view) = self.provider_view.as_mut() {
+                    view.selected = view
+                        .selected
+                        .saturating_add(5)
+                        .min(view.statuses.len().saturating_sub(1));
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(provider) = provider.as_ref().filter(|provider| provider.logged_in) {
+                    if let Some(view) = self.provider_view.as_mut() {
+                        view.message = Some(format!(
+                            "Already logged in to {}. Press l to log out before logging in again.",
+                            provider.name
+                        ));
+                    }
+                    return;
+                }
+                if let Some(view) = self.provider_view.as_mut() {
+                    if view.selected_id().as_deref() == Some("openai-plan") {
+                        match providers::begin_openai_plan_login() {
+                            Ok((url, verifier, state)) => {
+                                view.oauth_verifier = Some(verifier);
+                                view.oauth_state = Some(state);
+                                view.input = Some(String::new());
+                                view.message = Some(format!(
+                                    "Browser opened. Paste the final callback URL (or code&state) here: {url}"
+                                ));
+                            }
+                            Err(error) => {
+                                view.message =
+                                    Some(format!("Could not start OpenAI Plan login: {error:#}"))
+                            }
+                        }
+                        return;
+                    }
                     let custom_url = view
                         .selected_id()
                         .is_some_and(|id| providers::has_custom_base_url(&id));
@@ -1616,6 +1679,8 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     view.input = None;
+                    view.oauth_verifier = None;
+                    view.oauth_state = None;
                     view.entering_base_url = false;
                     view.base_url = None;
                     view.message = None;
@@ -1675,10 +1740,25 @@ impl App {
                     .find(|status| status.id == id)
                     .map(|status| status.name.clone())
             });
-            let result = view.selected_id().map(|id| {
-                providers::login_with_base_url(&data_dir, &id, &api_key, view.base_url.as_deref())
-            });
+            let result = if let (Some(verifier), Some(state)) =
+                (view.oauth_verifier.take(), view.oauth_state.take())
+            {
+                Some(providers::complete_openai_plan_login(
+                    &data_dir, &api_key, &verifier, &state,
+                ))
+            } else {
+                view.selected_id().map(|id| {
+                    providers::login_with_base_url(
+                        &data_dir,
+                        &id,
+                        &api_key,
+                        view.base_url.as_deref(),
+                    )
+                })
+            };
             view.input = None;
+            view.oauth_verifier = None;
+            view.oauth_state = None;
             view.base_url = None;
             view.reload(&data_dir);
             view.message = match (provider, result) {
@@ -1781,6 +1861,12 @@ impl App {
     fn select_menu(&mut self, forward: bool) {
         if let Some(menu) = &mut self.menu {
             menu.select(forward);
+        }
+    }
+
+    fn select_menu_page(&mut self, forward: bool) {
+        if let Some(menu) = &mut self.menu {
+            menu.select_page(forward, 5);
         }
     }
 
@@ -3006,6 +3092,16 @@ mod tests {
         assert!(view.statuses[0].logged_in);
         assert!(view.message.as_deref().unwrap().contains("Logged in"));
         assert!(directory.path().join("auth.json").exists());
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.input.is_none());
+        assert!(
+            view.message
+                .as_deref()
+                .unwrap()
+                .contains("Press l to log out")
+        );
 
         app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE));
         let view = app.provider_view.as_ref().unwrap();
