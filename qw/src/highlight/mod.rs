@@ -3,7 +3,7 @@
 mod markdown;
 mod mermaid;
 
-pub use markdown::markdown_lines;
+pub use markdown::{markdown_lines, user_markdown_lines};
 
 use std::sync::LazyLock;
 

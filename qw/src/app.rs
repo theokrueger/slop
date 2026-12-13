@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -15,7 +15,9 @@ use crate::harness::{
     DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
 };
 use crate::menu::{Menu, MenuAction, MenuKind};
-use crate::providers::{self, ChatMessage, Completion, ModelChoice, ProviderStatus};
+use crate::providers::{
+    self, ChatMessage, Completion, ModelChoice, ModelVisibility, ProviderStatus,
+};
 use crate::session::{self, BranchPoint, SessionInfo, SessionManager, SessionUsage};
 use crate::tree::TreeView;
 
@@ -141,6 +143,8 @@ pub(crate) struct ProviderView {
     pub(crate) statuses: Vec<ProviderStatus>,
     pub(crate) selected: usize,
     pub(crate) input: Option<String>,
+    pub(crate) entering_base_url: bool,
+    pub(crate) base_url: Option<String>,
     pub(crate) message: Option<String>,
 }
 
@@ -150,6 +154,8 @@ impl ProviderView {
             statuses: providers::statuses(data_dir),
             selected: 0,
             input: None,
+            entering_base_url: false,
+            base_url: None,
             message: None,
         }
     }
@@ -193,6 +199,9 @@ pub struct App {
     pub status: Status,
     pub show_thinking: bool,
     pub show_tool_content: bool,
+    tool_expansion_overrides: HashMap<usize, bool>,
+    tool_expansion_revision: u64,
+    tool_click_candidate: Option<usize>,
     pub(crate) chat_scroll: ChatScroll,
     pub(crate) chat_layout: crate::ui::ChatLayout,
     pub(crate) chat_area: Rect,
@@ -213,6 +222,8 @@ pub struct App {
     pub(crate) config_path: PathBuf,
     default_model: Option<(String, String)>,
     model_choices: Vec<ModelChoice>,
+    model_visibility: ModelVisibility,
+    show_hidden_models: bool,
     pub(crate) current_model: Option<ModelChoice>,
     pub(crate) tree_view: Option<TreeView>,
     focused: bool,
@@ -239,6 +250,9 @@ impl App {
             status: Status::new(directory),
             show_thinking: false,
             show_tool_content: false,
+            tool_expansion_overrides: HashMap::new(),
+            tool_expansion_revision: 0,
+            tool_click_candidate: None,
             chat_scroll: ChatScroll::default(),
             chat_layout: crate::ui::ChatLayout::default(),
             chat_area: Rect::ZERO,
@@ -261,6 +275,8 @@ impl App {
             config_path: Config::default_path().unwrap_or_else(|| PathBuf::from("qw.toml")),
             default_model: None,
             model_choices: Vec::new(),
+            model_visibility: ModelVisibility::default(),
+            show_hidden_models: false,
             current_model: None,
             tree_view: None,
             focused: true,
@@ -278,6 +294,7 @@ impl App {
 
     pub fn set_chat(&mut self, items: Vec<ChatItem>) {
         self.chat.replace(items);
+        self.reset_tool_expansion_overrides();
     }
 
     pub fn extend_chat(&mut self, items: impl IntoIterator<Item = ChatItem>) {
@@ -576,6 +593,7 @@ impl App {
         self.stream_text_index = None;
         self.stream_thinking_index = None;
         self.chat = ChatLog::from_items(items);
+        self.reset_tool_expansion_overrides();
         self.chat_layout = crate::ui::ChatLayout::default();
         self.chat_visible_start = 0;
         self.chat_scroll = ChatScroll::default();
@@ -764,11 +782,11 @@ impl App {
         if missed_tokens > 1024 {
             self.push_chat(ChatItem::System {
                 name: "cache".into(),
-                params: "miss".into(),
-                body: format!(
-                    "Cache miss: {} prompt tokens re-billed (~${missed_cost:.3}).",
-                    crate::harness::format_context_size(missed_tokens)
+                params: format!(
+                    "miss | {} prompt tokens re-billed (~${missed_cost:.3})",
+                    crate::harness::format_context_size(missed_tokens).trim()
                 ),
+                body: String::new(),
                 timing: Timing::new(0, 0),
             });
         }
@@ -941,7 +959,13 @@ impl App {
         let text = self.editor.text();
         let cursor = self.editor.cursor();
         self.menu = if let Some(query) = models_query(text, cursor) {
-            Menu::models(&self.model_choices, query, self.default_model_reference())
+            Menu::models_with_visibility(
+                &self.model_choices,
+                query,
+                self.default_model_reference(),
+                &self.model_visibility,
+                self.show_hidden_models,
+            )
         } else {
             Menu::build(text, cursor, &self.completion_root)
         };
@@ -990,6 +1014,9 @@ impl App {
             Event::FocusLost => self.focused = false,
             _ => {}
         }
+        // Keep the visible completion state in sync in the same event, rather
+        // than waiting for the next draw to apply a typed filter.
+        self.sync_menu();
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -1013,12 +1040,28 @@ impl App {
             if self.menu.is_some() {
                 self.close_menu();
             } else {
-                self.should_quit = true;
+                self.open_tree();
             }
             return;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.cancel();
+            return;
+        }
+        if key.code == KeyCode::Char('h')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && models_query(self.editor.text(), self.editor.cursor()).is_some()
+        {
+            self.toggle_selected_model_visibility();
+            return;
+        }
+        if key.code == KeyCode::Char('h')
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && models_query(self.editor.text(), self.editor.cursor()).is_some()
+        {
+            self.show_hidden_models = !self.show_hidden_models;
+            self.menu_key = None;
+            self.sync_menu();
             return;
         }
         if key.code == KeyCode::Char('s')
@@ -1044,6 +1087,7 @@ impl App {
             }
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_tool_content = !self.show_tool_content;
+                self.reset_tool_expansion_overrides();
                 self.chat_scroll.preserve_bottom_on_next_layout();
                 self.clear_selection();
             }
@@ -1155,6 +1199,34 @@ impl App {
         }
     }
 
+    pub(crate) fn tool_content_expanded(&self, index: usize) -> bool {
+        self.tool_expansion_overrides
+            .get(&index)
+            .copied()
+            .unwrap_or(self.show_tool_content)
+    }
+
+    pub(crate) fn tool_expansion_revision(&self) -> u64 {
+        self.tool_expansion_revision
+    }
+
+    fn toggle_tool_expansion(&mut self, index: usize) {
+        if !matches!(self.chat.get(index), Some(ChatItem::ToolCall { .. })) {
+            return;
+        }
+        let expanded = !self.tool_content_expanded(index);
+        self.tool_expansion_overrides.insert(index, expanded);
+        self.tool_expansion_revision = self.tool_expansion_revision.wrapping_add(1);
+        self.chat_scroll.preserve_bottom_on_next_layout();
+        self.clear_selection();
+    }
+
+    fn reset_tool_expansion_overrides(&mut self) {
+        self.tool_expansion_overrides.clear();
+        self.tool_expansion_revision = self.tool_expansion_revision.wrapping_add(1);
+        self.tool_click_candidate = None;
+    }
+
     fn clear_selection(&mut self) {
         self.chat_selection = None;
         self.selected_text = None;
@@ -1166,6 +1238,9 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll_chat_down(MOUSE_SCROLL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selected_text = None;
+                self.tool_click_candidate = self
+                    .position_from_mouse(mouse.column, mouse.row)
+                    .and_then(|position| crate::ui::tool_index_at_row(self, position.row));
                 self.chat_selection = if self.chat_contains(mouse.column, mouse.row) {
                     self.position_from_mouse(mouse.column, mouse.row)
                         .map(ChatSelection::new)
@@ -1184,12 +1259,17 @@ impl App {
                 if let Some(selection) = &mut self.chat_selection {
                     selection.finish();
                 }
-                if self
+                let empty_click = self
                     .chat_selection
                     .as_ref()
-                    .is_some_and(ChatSelection::is_empty)
-                {
+                    .is_none_or(ChatSelection::is_empty);
+                if empty_click {
                     self.chat_selection = None;
+                    if let Some(index) = self.tool_click_candidate.take() {
+                        self.toggle_tool_expansion(index);
+                    }
+                } else {
+                    self.tool_click_candidate = None;
                 }
             }
             _ => {}
@@ -1275,6 +1355,9 @@ impl App {
         let Some(mut view) = self.session_view.take() else {
             return;
         };
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
 
         if let Some(input) = view.input.as_mut() {
             match key.code {
@@ -1301,6 +1384,9 @@ impl App {
                 }
                 KeyCode::Backspace => {
                     input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear();
                 }
                 KeyCode::Char(character)
                     if !key
@@ -1454,7 +1540,18 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(view) = self.provider_view.as_mut() {
-                    view.input = Some(String::new());
+                    let custom_url = view
+                        .selected_id()
+                        .is_some_and(|id| providers::has_custom_base_url(&id));
+                    view.entering_base_url = custom_url;
+                    view.base_url = view
+                        .selected_id()
+                        .and_then(|id| providers::base_url(&data_dir, &id));
+                    view.input = if custom_url {
+                        Some(view.base_url.clone().unwrap_or_default())
+                    } else {
+                        Some(String::new())
+                    };
                     view.message = None;
                 }
                 return;
@@ -1469,6 +1566,21 @@ impl App {
                             Err(error) => format!("Logout failed: {error:#}"),
                         });
                     }
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Char('H') => {
+                if let Some(provider) = provider {
+                    let hidden = !provider.models_hidden;
+                    message = Some(
+                        match providers::set_provider_hidden(&data_dir, &provider.id, hidden) {
+                            Ok(hidden) => format!(
+                                "{} models {} in /models",
+                                provider.name,
+                                if hidden { "hidden" } else { "shown" }
+                            ),
+                            Err(error) => format!("Could not change model visibility: {error:#}"),
+                        },
+                    );
                 }
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
@@ -1504,6 +1616,8 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     view.input = None;
+                    view.entering_base_url = false;
+                    view.base_url = None;
                     view.message = None;
                 }
                 KeyCode::Enter => {
@@ -1511,6 +1625,9 @@ impl App {
                 }
                 KeyCode::Backspace => {
                     input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear();
                 }
                 KeyCode::Char(character)
                     if !key
@@ -1527,16 +1644,42 @@ impl App {
             let Some(mut view) = self.provider_view.take() else {
                 return;
             };
+            if view.entering_base_url {
+                let provider_id = view.selected_id();
+                let result = provider_id
+                    .as_deref()
+                    .map(|id| providers::normalize_base_url(id, &api_key));
+                match result {
+                    Some(Ok(url)) => {
+                        view.base_url = Some(url);
+                        view.entering_base_url = false;
+                        view.input = Some(String::new());
+                        view.message = Some("Gateway saved; enter an API key or leave it blank for a local gateway.".into());
+                    }
+                    Some(Err(error)) => {
+                        view.input = Some(api_key);
+                        view.message = Some(format!("Invalid Bifrost URL: {error:#}"));
+                    }
+                    None => {
+                        view.input = None;
+                        view.entering_base_url = false;
+                        view.message = Some("Login failed: no provider selected".into());
+                    }
+                }
+                self.provider_view = Some(view);
+                return;
+            }
             let provider = view.selected_id().and_then(|id| {
                 view.statuses
                     .iter()
                     .find(|status| status.id == id)
                     .map(|status| status.name.clone())
             });
-            let result = view
-                .selected_id()
-                .map(|id| providers::login(&data_dir, &id, &api_key));
+            let result = view.selected_id().map(|id| {
+                providers::login_with_base_url(&data_dir, &id, &api_key, view.base_url.as_deref())
+            });
             view.input = None;
+            view.base_url = None;
             view.reload(&data_dir);
             view.message = match (provider, result) {
                 (Some(name), Some(Ok(()))) => {
@@ -1590,6 +1733,7 @@ impl App {
             KeyCode::Home => view.select(0),
             KeyCode::End => view.select(view.entries.len().saturating_sub(1)),
             KeyCode::Char(' ') => view.toggle_selected(&self.session),
+            KeyCode::Tab => view.toggle_tools(&self.session),
             KeyCode::Enter => {
                 let Some(id) = view.selected_id().map(str::to_owned) else {
                     self.tree_view = Some(view);
@@ -1607,6 +1751,31 @@ impl App {
             _ => {}
         }
         self.tree_view = Some(view);
+    }
+
+    fn toggle_selected_model_visibility(&mut self) {
+        let Some(MenuAction::Model { provider, id, .. }) = self
+            .menu
+            .as_ref()
+            .and_then(Menu::selected_item)
+            .map(|item| item.action.clone())
+        else {
+            return;
+        };
+        let key = providers::model_key(&provider, &id);
+        let hidden = !self.model_visibility.hidden_models.contains(&key);
+        if let Err(error) =
+            providers::set_model_hidden(&self.provider_data_dir, &provider, &id, hidden)
+        {
+            self.push_chat(ChatItem::Error {
+                source: "models".into(),
+                body: format!("Could not change model visibility: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+        self.model_visibility = providers::model_visibility(&self.provider_data_dir);
+        self.menu_key = None;
+        self.sync_menu();
     }
 
     fn select_menu(&mut self, forward: bool) {
@@ -1680,20 +1849,24 @@ impl App {
         }
     }
 
+    fn open_tree(&mut self) {
+        self.tree_view = TreeView::open(&self.session);
+        if self.tree_view.is_none() {
+            self.push_chat(ChatItem::System {
+                name: "session".into(),
+                params: "tree".into(),
+                body: "No session entries to show.".into(),
+                timing: Timing::new(0, 0),
+            });
+        }
+    }
+
     fn execute_command(&mut self, command: &'static SlashCommand) {
         let full_text = self.editor.text().to_owned();
         self.editor.clear();
         self.close_menu();
         if command.name == "tree" {
-            self.tree_view = TreeView::open(&self.session);
-            if self.tree_view.is_none() {
-                self.push_chat(ChatItem::System {
-                    name: "session".into(),
-                    params: "tree".into(),
-                    body: "No session entries to show.".into(),
-                    timing: Timing::new(0, 0),
-                });
-            }
+            self.open_tree();
         } else if command.name == "resume" {
             self.open_session_picker(false);
         } else if command.name == "branch" || command.name == "fork" {
@@ -1807,15 +1980,23 @@ impl App {
             self.provider_view = Some(ProviderView::open(&self.provider_data_dir));
         } else if command.name == "models" {
             let choices = providers::models(&self.provider_data_dir);
-            if choices.is_empty() {
+            let visibility = providers::model_visibility(&self.provider_data_dir);
+            let has_available_models = choices
+                .iter()
+                .any(|model| !visibility.unavailable_providers.contains(&model.provider));
+            if choices.is_empty() || !has_available_models {
                 self.push_chat(ChatItem::System {
                     name: "models".into(),
                     params: "models".into(),
-                    body: "No cached models. Run /providers and press r to refresh.".into(),
+                    body: "No available models. Log in and refresh a provider in /providers."
+                        .into(),
                     timing: Timing::new(0, 0),
                 });
                 self.chat_scroll.scroll_to_bottom();
             } else {
+                self.model_visibility = visibility;
+                self.show_hidden_models =
+                    providers::visible_models(&self.provider_data_dir).is_empty();
                 self.model_choices = choices;
                 self.editor.set_text("/models ");
                 self.menu = None;
@@ -2649,6 +2830,27 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_closes_session_picker_even_while_renaming() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = SessionManager::in_memory(directory.path());
+        saved
+            .append_message(ChatItem::User("saved prompt".into()))
+            .unwrap();
+        let mut app = App::new("qw".into());
+        app.open_session_picker(false);
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.session_view.is_none());
+        assert!(!app.should_quit());
+
+        app.open_session_picker(false);
+        app.session_view.as_mut().unwrap().input = Some("rename".into());
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.session_view.is_none());
+        assert!(!app.should_quit());
+        drop(saved);
+    }
+
+    #[test]
     fn models_command_selects_and_sets_the_default() {
         let data = tempfile::tempdir().unwrap();
         providers::save_cache(
@@ -2690,6 +2892,7 @@ mod tests {
         .unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config_path = config_dir.path().join("qw.toml");
+        providers::login(data.path(), "opencode-go", "test-key").unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
         app.config_path = config_path.clone();
@@ -2716,6 +2919,63 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_filters_immediately_while_typing() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog_with_models(
+            data.path(),
+            &[("alpha", "Alpha Model"), ("beta", "Beta Model")],
+            Some(128_000),
+        );
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.menu().unwrap().items.len(), 2);
+
+        app.handle_event(Event::Paste("be".into()));
+        assert_eq!(app.editor.text(), "/models be");
+        assert_eq!(app.menu().unwrap().items.len(), 1);
+        assert_eq!(app.menu().unwrap().items[0].label, "Beta Model");
+
+        app.handle_event(Event::Paste("ta nomatch".into()));
+        assert!(app.menu().is_none());
+        app.handle_event(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(app.menu().is_none());
+        for _ in 0..8 {
+            app.handle_event(key(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        assert_eq!(app.menu().unwrap().items.len(), 1);
+        assert_eq!(app.menu().unwrap().items[0].label, "Beta Model");
+    }
+
+    #[test]
+    fn model_visibility_shortcuts_hide_reveal_and_restore_one_model() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.handle_event(Event::Paste("/models".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.sync_menu();
+        assert_eq!(app.menu().unwrap().items.len(), 1);
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(app.menu().is_none());
+        assert!(providers::visible_models(data.path()).is_empty());
+        assert_eq!(providers::models(data.path()).len(), 1);
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::ALT));
+        let menu = app.menu().unwrap();
+        assert_eq!(menu.items.len(), 1);
+        assert!(menu.items[0].label.starts_with("! "));
+        assert!(menu.items[0].description.contains("hidden"));
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(providers::visible_models(data.path()).len(), 1);
+        assert!(!app.menu().unwrap().items[0].label.starts_with("! "));
+    }
+
+    #[test]
     fn providers_command_logs_in_and_out_with_stored_auth() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
@@ -2723,6 +2983,15 @@ mod tests {
         app.handle_event(Event::Paste("/providers".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.provider_view.is_some());
+        let selected = app
+            .provider_view
+            .as_ref()
+            .unwrap()
+            .statuses
+            .iter()
+            .position(|provider| provider.id == "opencode-go")
+            .unwrap();
+        app.provider_view.as_mut().unwrap().selected = selected;
 
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
@@ -2742,6 +3011,58 @@ mod tests {
         let view = app.provider_view.as_ref().unwrap();
         assert!(!view.statuses[0].logged_in);
         assert!(view.message.as_deref().unwrap().contains("Logged out"));
+    }
+
+    #[test]
+    fn bifrost_login_collects_gateway_then_optional_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.handle_event(Event::Paste("/providers".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.provider_view.as_mut().unwrap().selected = 0;
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.provider_view.as_ref().unwrap().entering_base_url);
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_event(Event::Paste("localhost:9090".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(!view.entering_base_url);
+        assert_eq!(view.input.as_deref(), Some(""));
+        assert_eq!(
+            view.base_url.as_deref(),
+            Some("http://localhost:9090/openai/v1")
+        );
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.input.is_none());
+        assert!(view.statuses[0].logged_in);
+        assert_eq!(
+            providers::base_url(directory.path(), "bifrost").as_deref(),
+            Some("http://localhost:9090/openai/v1")
+        );
+    }
+
+    #[test]
+    fn provider_visibility_key_toggles_models_without_removing_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.handle_event(Event::Paste("/providers".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.provider_view.as_mut().unwrap().selected = 0;
+
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(app.provider_view.as_ref().unwrap().statuses[0].models_hidden);
+        assert!(
+            app.provider_view.as_ref().unwrap().statuses[0]
+                .fetched_at
+                .is_none()
+        );
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(!app.provider_view.as_ref().unwrap().statuses[0].models_hidden);
     }
 
     #[test]
@@ -3119,25 +3440,37 @@ mod tests {
     }
 
     fn app_provider_catalog(data_dir: &Path, id: &str, context_window: Option<u64>) {
+        app_provider_catalog_with_models(data_dir, &[(id, id)], context_window);
+    }
+
+    fn app_provider_catalog_with_models(
+        data_dir: &Path,
+        models: &[(&str, &str)],
+        context_window: Option<u64>,
+    ) {
+        providers::login(data_dir, "opencode-go", "test-key").unwrap();
         providers::save_cache(
             data_dir,
             &providers::CachedCatalog {
                 provider: "opencode-go".into(),
                 endpoint: "https://opencode.ai/inference/go/v1/models".into(),
                 fetched_at: 1,
-                models: vec![providers::ModelEndpoint {
-                    id: id.into(),
-                    name: id.into(),
-                    apis: std::collections::BTreeMap::new(),
-                    context_window,
-                    max_tokens: None,
-                    input_cost: 0.0,
-                    output_cost: 0.0,
-                    cache_read_cost: 0.0,
-                    cache_write_cost: 0.0,
-                    thinking_levels: Vec::new(),
-                    default_thinking_level: String::new(),
-                }],
+                models: models
+                    .iter()
+                    .map(|(id, name)| providers::ModelEndpoint {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        apis: std::collections::BTreeMap::new(),
+                        context_window,
+                        max_tokens: None,
+                        input_cost: 0.0,
+                        output_cost: 0.0,
+                        cache_read_cost: 0.0,
+                        cache_write_cost: 0.0,
+                        thinking_levels: Vec::new(),
+                        default_thinking_level: String::new(),
+                    })
+                    .collect(),
             },
         )
         .unwrap();
@@ -3161,9 +3494,31 @@ mod tests {
     }
 
     #[test]
-    fn escape_requests_quit() {
+    fn escape_toggles_tree_view() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        session
+            .append_message(ChatItem::User("inspect the tree".into()))
+            .unwrap();
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tree_view.is_some());
+        assert!(!app.should_quit());
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tree_view.is_none());
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn escape_with_no_session_entries_does_not_quit() {
         let mut app = App::new("qw".into());
         app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.should_quit());
+        assert!(app.tree_view.is_none());
+        assert!(!app.should_quit());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { body, .. } if body == "No session entries to show.")
+        }));
     }
 }

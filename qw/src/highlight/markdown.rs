@@ -6,7 +6,19 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::Theme;
 
 pub fn markdown_lines(text: &str, theme: &Theme) -> Vec<Line<'static>> {
-    let mut renderer = Renderer::new(theme);
+    markdown_lines_with_breaks(text, theme, false)
+}
+
+pub fn user_markdown_lines(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    markdown_lines_with_breaks(text, theme, true)
+}
+
+fn markdown_lines_with_breaks(
+    text: &str,
+    theme: &Theme,
+    preserve_softbreaks: bool,
+) -> Vec<Line<'static>> {
+    let mut renderer = Renderer::new(theme, preserve_softbreaks);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     for event in Parser::new_ext(text, options) {
@@ -28,11 +40,12 @@ struct Renderer<'a> {
     quote_depth: usize,
     code: Option<(String, String)>,
     code_fenced: bool,
+    preserve_softbreaks: bool,
     table: Option<Table>,
 }
 
 impl<'a> Renderer<'a> {
-    fn new(theme: &'a Theme) -> Self {
+    fn new(theme: &'a Theme, preserve_softbreaks: bool) -> Self {
         Self {
             theme,
             output: Vec::new(),
@@ -46,6 +59,7 @@ impl<'a> Renderer<'a> {
             quote_depth: 0,
             code: None,
             code_fenced: false,
+            preserve_softbreaks,
             table: None,
         }
     }
@@ -67,7 +81,13 @@ impl<'a> Renderer<'a> {
                 self.span(code, style);
             }
             Event::InlineHtml(html) | Event::Html(html) => self.text(&html),
-            Event::SoftBreak => self.span(" ", self.style),
+            Event::SoftBreak => {
+                if self.preserve_softbreaks {
+                    self.finish_line();
+                } else {
+                    self.span(" ", self.style);
+                }
+            }
             Event::HardBreak => self.finish_line(),
             Event::Rule => {
                 self.finish_line();
@@ -428,6 +448,27 @@ mod tests {
         let (_, fenced) = render("```\nplain text\n```");
         let rendered = fenced.iter().map(text).collect::<Vec<_>>();
         assert_eq!(rendered, ["```", "plain text", "```", ""]);
+    }
+
+    #[test]
+    fn user_softbreaks_stay_on_separate_lines() {
+        let theme = Theme::from(&crate::config::Config::default());
+        let user = user_markdown_lines(
+            "first
+second
+third",
+            &theme,
+        );
+        assert_eq!(
+            user.iter().map(text).collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        let assistant = markdown_lines(
+            "first
+second",
+            &theme,
+        );
+        assert_eq!(text(&assistant[0]), "first second");
     }
 
     #[test]

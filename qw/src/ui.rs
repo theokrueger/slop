@@ -16,6 +16,7 @@ use crate::theme::Theme;
 use crate::tree::TreeView;
 
 const MAX_PROMPT_HEIGHT: u16 = 7;
+const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     app.sync_menu();
@@ -58,9 +59,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     let wrapped = app.editor.wrapped(prompt_width);
     let status_height = 1;
     let menu = app.menu().cloned();
-    let menu_height = menu
-        .as_ref()
-        .map_or(0, |menu| (menu.items.len().min(5) + 1) as u16);
+    let menu_height = menu.as_ref().map_or(0, |menu| {
+        (menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16
+    });
     let reserved_height = status_height + 1 + menu_height;
     let max_prompt_height = area.height.saturating_sub(reserved_height).max(1);
     let prompt_height =
@@ -85,6 +86,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         draw_menu(frame, menu_area, menu, theme);
     }
     draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
+    draw_query_indicator(frame, status_area, app, theme);
     draw_prompt(frame, prompt_area, &wrapped, theme, app.cursor_visible());
 }
 
@@ -313,7 +315,7 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
     let help = if view.input.is_some() {
         "enter save | esc cancel"
     } else {
-        "up/down move | enter login | l logout | r refresh | esc close"
+        "enter login | h models | l logout | r refresh | esc close"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
@@ -356,6 +358,11 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
                 } else {
                     "not logged in".to_owned()
                 };
+                let visibility = if status.models_hidden {
+                    "hidden"
+                } else {
+                    "shown"
+                };
                 let cache = status.fetched_at.map_or_else(
                     || " | never refreshed".to_owned(),
                     |fetched| format!(" | cached {}", cache_age(fetched)),
@@ -365,7 +372,10 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
                         Span::styled(marker, style),
                         Span::styled(status.name.clone(), name_style),
                         Span::styled(
-                            format!("  {login} | {} models{cache}", status.model_count),
+                            format!(
+                                "  {login} | {} models | {visibility}{cache}",
+                                status.model_count
+                            ),
                             style,
                         ),
                     ]))
@@ -386,9 +396,18 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
     }
     let status_row = area.y + area.height.saturating_sub(2);
     if let Some(input) = &view.input {
-        let masked = "*".repeat(input.chars().count());
+        let value = if view.entering_base_url {
+            input.clone()
+        } else {
+            "*".repeat(input.chars().count())
+        };
+        let label = if view.entering_base_url {
+            "gateway URL"
+        } else {
+            "api key"
+        };
         frame.render_widget(
-            Paragraph::new(format!("api key: {masked}"))
+            Paragraph::new(format!("{label}: {value}"))
                 .style(Style::default().fg(theme.accent).bg(theme.bg)),
             Rect {
                 y: status_row,
@@ -438,7 +457,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("up/down move | space fold | enter navigate | esc close")
+        Paragraph::new("move | space fold | tab tools | enter open | esc close")
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
@@ -499,7 +518,14 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
                 Span::styled("  ".repeat(entry.depth), muted),
                 Span::styled(fold, muted),
                 Span::styled(if entry.is_leaf { "* " } else { "  " }, style),
-                Span::styled(entry.preview.clone(), style),
+                Span::styled(
+                    entry.preview.clone(),
+                    if entry.italic {
+                        style.add_modifier(Modifier::ITALIC)
+                    } else {
+                        style
+                    },
+                ),
             ]),
             area.width as usize,
             theme.fg_light,
@@ -537,6 +563,7 @@ struct ItemRange {
 #[derive(Debug)]
 struct CachedChatLine {
     paragraph: Paragraph<'static>,
+    owner: Option<usize>,
     background: Option<Color>,
     start: usize,
     height: usize,
@@ -561,6 +588,7 @@ pub(crate) struct ChatLayout {
     width: u16,
     show_thinking: bool,
     show_tool_content: bool,
+    tool_expansion_revision: u64,
     theme: Option<Theme>,
     lines: Vec<CachedChatLine>,
     user_prompts: Vec<ItemRange>,
@@ -574,6 +602,7 @@ impl ChatLayout {
             || self.width != width
             || self.show_thinking != app.show_thinking
             || self.show_tool_content != app.show_tool_content
+            || self.tool_expansion_revision != app.tool_expansion_revision()
             || self.theme.as_ref() != Some(theme)
     }
 
@@ -583,10 +612,21 @@ impl ChatLayout {
             width,
             show_thinking: app.show_thinking,
             show_tool_content: app.show_tool_content,
+            tool_expansion_revision: app.tool_expansion_revision(),
             theme: Some(theme.clone()),
             ..Self::default()
         }
     }
+}
+
+pub(crate) fn tool_index_at_row(app: &App, row: usize) -> Option<usize> {
+    let owner = app
+        .chat_layout
+        .lines
+        .iter()
+        .find(|line| row >= line.start && row < line.end())?
+        .owner?;
+    matches!(app.chat.get(owner), Some(ChatItem::ToolCall { .. })).then_some(owner)
 }
 
 fn styled_heading(label: &str, details: &str, theme: &Theme) -> Line<'static> {
@@ -620,11 +660,15 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     }
     if update {
         let start = app.chat_layout.item_count;
+        let default_expanded = app.show_tool_content;
+        let expanded = (0..app.chat.len())
+            .map(|index| app.tool_content_expanded(index))
+            .collect::<Vec<_>>();
         extend_chat_layout(
             &mut app.chat_layout,
             &app.chat,
             app.show_thinking,
-            app.show_tool_content,
+            move |index| expanded.get(index).copied().unwrap_or(default_expanded),
             area.width,
             theme,
             start,
@@ -769,7 +813,7 @@ fn extend_chat_layout(
     layout: &mut ChatLayout,
     chat: &ChatLog,
     show_thinking: bool,
-    show_tool_content: bool,
+    tool_content_expanded: impl Fn(usize) -> bool,
     width: u16,
     theme: &Theme,
     start_index: usize,
@@ -777,6 +821,7 @@ fn extend_chat_layout(
     let mut lines = Vec::new();
     let mut previous_was_model = layout.last_was_model;
     for (item_index, item) in chat.iter().enumerate().skip(start_index) {
+        let show_tool_content = tool_content_expanded(item_index);
         if !show_thinking && matches!(item, ChatItem::Thinking(_)) {
             continue;
         }
@@ -816,7 +861,7 @@ fn extend_chat_layout(
         let mut counter = None;
         match item {
             ChatItem::User(text) => {
-                item_lines.extend(crate::highlight::markdown_lines(text, theme));
+                item_lines.extend(crate::highlight::user_markdown_lines(text, theme));
             }
             ChatItem::Assistant(text) => {
                 item_lines.extend(crate::highlight::markdown_lines(text, theme));
@@ -839,12 +884,14 @@ fn extend_chat_layout(
             } => {
                 counter = Some(format_timing(*timing));
                 item_lines.push(styled_heading(name, params, theme));
-                item_lines.extend(body.split('\n').map(|text| {
-                    Line::from(Span::styled(
-                        text.to_owned(),
-                        Style::default().fg(theme.fg_light),
-                    ))
-                }));
+                if !body.is_empty() {
+                    item_lines.extend(body.split('\n').map(|text| {
+                        Line::from(Span::styled(
+                            text.to_owned(),
+                            Style::default().fg(theme.fg_light),
+                        ))
+                    }));
+                }
             }
             ChatItem::Error {
                 source,
@@ -956,6 +1003,7 @@ fn extend_chat_layout(
             }
         }
         layout.lines.push(CachedChatLine {
+            owner: item.owner,
             paragraph,
             background: item.background,
             start,
@@ -1051,6 +1099,31 @@ fn apply_chat_selection(
     }
     let selected = selected_rows.join("\n");
     (!selected.is_empty()).then_some(selected)
+}
+
+fn draw_query_indicator(frame: &mut Frame<'_>, status_area: Rect, app: &App, theme: &Theme) {
+    if app.chat_scroll.offset() == 0 || app.user_prompt_rows.is_empty() || status_area.y == 0 {
+        return;
+    }
+    let total = app.user_prompt_rows.len();
+    let previous = app
+        .user_prompt_rows
+        .partition_point(|row| *row <= app.chat_visible_start);
+    let current = previous.max(1).min(total);
+    let text = format!(" query {current}/{total} ");
+    let width = text.width().min(status_area.width as usize) as u16;
+    let area = Rect {
+        x: status_area.x + status_area.width.saturating_sub(width) / 2,
+        y: status_area.y - 1,
+        width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(text)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.fg).bg(theme.status_bg)),
+        area,
+    );
 }
 
 fn sticky_user_line(ranges: &[ItemRange], visible_start: usize) -> Option<&str> {
@@ -1177,7 +1250,13 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     frame.render_widget(
-        Paragraph::new(menu.kind.title()).style(Style::default().fg(theme.fg).bg(theme.status_bg)),
+        Paragraph::new(match menu.kind {
+            crate::menu::MenuKind::Models => {
+                "models | ctrl+h hide/show | alt+h hidden | ctrl+s default"
+            }
+            kind => kind.title(),
+        })
+        .style(Style::default().fg(theme.fg).bg(theme.status_bg)),
         Rect { height: 1, ..area },
     );
     let selected = menu.selected_index();
@@ -1279,7 +1358,9 @@ fn draw_prompt(
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1613,6 +1694,51 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_chat_shows_centered_query_position_above_status() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let mut items = Vec::new();
+        for query in 1..=3 {
+            items.push(ChatItem::User(format!("question {query}")));
+            items.push(ChatItem::Assistant(
+                (0..20)
+                    .map(|line| format!("answer {query} line {line}"))
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    ),
+            ));
+        }
+        app.set_chat(items);
+        app.status.state = SessionState::Done;
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(!row(&terminal, 7).contains("query"));
+
+        let second_query = app.user_prompt_rows[1];
+        app.chat_scroll.scroll_to(second_query);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 7).contains("query 2/3"));
+        assert!(row(&terminal, 8).contains("done"));
+        assert_eq!(
+            terminal.backend().buffer().cell((25, 7)).unwrap().bg,
+            theme.status_bg
+        );
+
+        app.chat_scroll.scroll_to_bottom();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(!row(&terminal, 7).contains("query"));
+    }
+
+    #[test]
     fn tps_is_compact_and_limited_to_four_significant_figures() {
         assert_eq!(format_tps(42.8), "42.8TPS");
         assert_eq!(format_tps(1_234.56), "1235TPS");
@@ -1864,6 +1990,26 @@ mod tests {
     }
 
     #[test]
+    fn cache_miss_summary_fits_in_one_header_line() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::System {
+            name: "cache".into(),
+            params: "miss | 2k prompt tokens re-billed (~$0.004)".into(),
+            body: String::new(),
+            timing: Timing::new(0, 0),
+        }]);
+        let backend = TestBackend::new(70, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("cache miss | 2k prompt tokens re-billed (~$0.004)"));
+        assert_eq!(app.chat_layout.total_height, 1);
+    }
+
+    #[test]
     fn collapsed_headers_ellipsize_and_expanded_tools_wrap_fully() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -1944,6 +2090,89 @@ mod tests {
     }
 
     #[test]
+    fn clicking_one_tool_toggles_only_it_and_ctrl_o_applies_globally() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::ToolCall {
+                id: "first".into(),
+                is_error: false,
+                name: "bash".into(),
+                arguments: "first".into(),
+                result: "first output".into(),
+                timing: Timing::new(100, 100),
+            },
+            ChatItem::ToolCall {
+                id: "second".into(),
+                is_error: false,
+                name: "bash".into(),
+                arguments: "second".into(),
+                result: "second output".into(),
+                timing: Timing::new(100, 100),
+            },
+        ]);
+        let backend = TestBackend::new(50, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert!(app.tool_content_expanded(0));
+        assert!(!app.tool_content_expanded(1));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim(), "first output");
+        assert!(row(&terminal, 2).starts_with("$ second"));
+        assert!(!row(&terminal, 3).contains("second output"));
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app.tool_content_expanded(0));
+        assert!(app.tool_content_expanded(1));
+
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert!(!app.tool_content_expanded(0));
+        assert!(app.tool_content_expanded(1));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(!row(&terminal, 1).contains("first output"));
+        assert!(row(&terminal, 1).starts_with("$ second"));
+        assert_eq!(row(&terminal, 2).trim(), "second output");
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!app.tool_content_expanded(0));
+        assert!(!app.tool_content_expanded(1));
+    }
+
+    #[test]
     fn expanding_tools_keeps_the_bottom_visible_line_in_place() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -1979,6 +2208,33 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert_eq!(row(&terminal, 8), bottom_before);
+    }
+
+    #[test]
+    fn user_prompt_preserves_explicit_newlines() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::User(
+            "first
+second
+third"
+                .into(),
+        )]);
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim(), "first");
+        assert_eq!(row(&terminal, 1).trim(), "second");
+        assert_eq!(row(&terminal, 2).trim(), "third");
+        for y in 0..3 {
+            assert_eq!(
+                terminal.backend().buffer().cell((0, y)).unwrap().bg,
+                theme.user_bg
+            );
+        }
     }
 
     #[test]
@@ -2198,11 +2454,14 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 0).trim(), "providers (1)");
-        assert!(row(&terminal, 1).contains("OpenCode Go"));
-        assert!(row(&terminal, 1).contains("not logged in"));
+        assert_eq!(row(&terminal, 0).trim(), "providers (3)");
+        assert!(row(&terminal, 1).contains("Bifrost"));
+        assert!(row(&terminal, 2).contains("OpenCode Go"));
+        assert!(row(&terminal, 2).contains("not logged in"));
+        assert!(row(&terminal, 3).contains("OpenRouter"));
         assert!(row(&terminal, 9).contains("refresh"));
 
+        app.provider_view.as_mut().unwrap().selected = 1;
         app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -2246,12 +2505,39 @@ mod tests {
             .unwrap();
 
         assert!(row(&terminal, 0).contains("session tree (3 entries)"));
-        assert!(row(&terminal, 1).contains("Q: first prompt"));
-        assert!(row(&terminal, 2).contains("A: answer"));
-        assert!(row(&terminal, 3).contains("Q: second prompt"));
+        assert!(row(&terminal, 1).contains("first prompt"));
+        assert!(row(&terminal, 2).contains("answer"));
+        assert!(row(&terminal, 3).contains("second prompt"));
         assert_eq!(
             terminal.backend().buffer().cell((0, 3)).unwrap().bg,
             theme.menu_selection
+        );
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .cell((10, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::ITALIC)
+        );
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((10, 2))
+                .unwrap()
+                .modifier
+                .contains(Modifier::ITALIC)
+        );
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .cell((10, 3))
+                .unwrap()
+                .modifier
+                .contains(Modifier::ITALIC)
         );
     }
 
@@ -2298,6 +2584,23 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert!(!row(&terminal, 8).contains("commands"));
+    }
+
+    #[test]
+    fn completion_menu_shows_up_to_ten_items() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/".into()));
+        let backend = TestBackend::new(40, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 3).trim(), "commands");
+        assert!(row(&terminal, 4).contains("/help"));
+        assert!(row(&terminal, 13).contains("/clone"));
+        assert!(!row(&terminal, 14).contains("/export"));
     }
 
     #[test]
@@ -2423,6 +2726,25 @@ mod tests {
         assert!(row(&terminal, 1).contains("failed without timing"));
         assert!(!row(&terminal, 0).contains("0.1s"));
         assert!(!row(&terminal, 1).contains("0.1s"));
+    }
+
+    #[test]
+    fn provider_http_error_has_status_header_and_json_body() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Error {
+            source: "provider returned 429".into(),
+            body: "{\"error\":{\"message\":\"Rate limited\"}}".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let backend = TestBackend::new(70, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).starts_with("error provider returned 429"));
+        assert!(row(&terminal, 1).contains("{\"error\":{\"message\":\"Rate limited\"}}"));
     }
 
     #[test]

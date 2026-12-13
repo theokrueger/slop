@@ -11,19 +11,28 @@ cargo run
 
 Start a prompt with `/` to show filtered slash commands. Use Up/Down to select
 and Enter to run. `/help` renders the keybindings as a Markdown table. `/tree`
-opens the full session tree: Up/Down move, Space folds a branch, and Enter
-navigates there. Selecting a user message moves to its parent and puts the text
-back in the editor.
+opens the full session tree: Up/Down move, Space folds a branch, Tab shows or
+hides tool calls, and Enter navigates there. Thinking entries are omitted.
+Selecting a user message moves to its parent and puts the text back in the editor.
 
 `/models` opens the cached model picker. Enter selects a model for the session;
-Ctrl+S saves it as the default. `/providers` manages provider credentials and
-catalogs: Up/Down select, Enter logs in with an API key, `l` logs out, and `r`
-refreshes models and endpoints. Logged-in providers sort first.
+Ctrl+S saves it as the default. Ctrl+H hides or unhides the selected model, and
+Alt+H includes or excludes hidden models in the list. Hidden entries are marked
+with `!`. If every model is hidden, the picker reveals them automatically so
+they can be restored.
+
+`/providers` manages provider credentials, catalogs, and visibility: Up/Down
+select, Enter logs in, `h` hides or shows that provider's models in `/models`,
+`l` logs out, and `r` refreshes. Logged-in providers sort first. Provider and
+individual-model visibility are independent. Providers without stored or
+supported environment credentials are excluded, except anonymous local Bifrost.
+Alt+H does not reveal logged-out providers. Hiding preserves caches and does not
+disable an active or configured default model. Ctrl+U clears modal text input.
 
 `/resume` opens the session picker. Tab switches between the current folder and
 all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
-session or permanently deletes an archived one. Enter restores an archive before
-resuming it. `/new` starts a fresh session, and `/name <name>` names the current
+session or permanently deletes an archived one. Esc or Ctrl+C closes the picker.
+Enter restores an archive before resuming it. `/new` starts a fresh session, and `/name <name>` names the current
 one. `/clear` resets the leaf so the next prompt becomes a new root in the same
 session. `/branch` continues from an earlier prompt in the same file; `/fork`
 copies that point into a new file. `/clone` copies the current session.
@@ -43,18 +52,18 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 - **Shift+Enter**: insert a newline
 - **Ctrl+G**: edit the prompt in the configured external editor
 - **Ctrl+C**: clear nonempty input, otherwise cancel a running model, otherwise quit
-- **Esc**: quit
+- **Esc**: toggle the session tree (or close the active completion menu)
 - **PageUp / PageDown**: scroll chat by one page
 - **Home / End**: jump to the top / bottom of chat
 - **Ctrl+PageUp / Ctrl+PageDown**: jump to the previous / next user prompt
 - **Mouse wheel**: scroll chat
-- **Left mouse drag**: select chat text; click without dragging to clear selection
+- **Left mouse drag**: select chat text; click a tool block to toggle its expansion
 - **Ctrl+X**: copy the selected text using OSC 52 clipboard integration
 - **Ctrl+Left / Ctrl+Right**: move by one word
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle the selected model's available thinking levels
 - **Ctrl+T**: toggle display of thinking traces (hidden by default)
-- **Ctrl+O**: expand / collapse tool results (collapsed by default)
+- **Ctrl+O**: expand / collapse all tool results and clear per-block overrides (collapsed by default)
 - **Ctrl+A / Ctrl+E**: beginning / end of the current line
 - **Ctrl+U**: clear the prompt
 - **Ctrl+K**: delete the current prompt line
@@ -71,7 +80,7 @@ plain Enter.
 ## Model requests
 
 Submitting a prompt sends the current user/assistant history to the selected
-model through its cached OpenCode Go endpoint. Thinking levels come from cached
+model through its cached provider endpoint. Thinking levels come from cached
 model metadata
 (`capabilities.reasoning.effort`) and fall back to `off/low/medium/high` when a
 provider does not advertise them. When a model is selected, the current level is
@@ -80,9 +89,9 @@ the model's Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, or
 Gemini GenerateContent family, adds the provider's session header, and inserts the
 assistant text into the chat and session history. Provider usage updates the
 TPS display (output tokens / request time), context used, and session cost
-using the cached base per-million-token rates. Chat Completions and Anthropic
-Messages stream incrementally; the other API families deliver one final chunk.
-Usage entries are persisted, so cost is restored on resume. Requests run on a
+using the cached base per-million-token rates. Chat Completions, Anthropic
+Messages, OpenAI Responses, and Gemini GenerateContent stream native deltas
+incrementally without word-splitting or artificial delays. Usage entries are persisted, so cost is restored on resume. Requests run on a
 background thread so the status bar can show the fixed-width state: `new`,
 `done`, `work`, or `comp`, with a reserved spinner slot and single-cell rotating
 quadrant frames.
@@ -149,13 +158,44 @@ Startup flags:
 
 ## Providers
 
-OpenCode Go is the first provider. Credentials are stored in
-`~/.local/share/qw/auth.json` with `0600` permissions, and the model/endpoint
-catalog is cached under `~/.local/share/qw/cache/`. `r` fetches
-`https://opencode.ai/inference/go/v1/models` and records each model's API family
-and base URL. Refresh works without a key for the public catalog; a stored key
-is sent as `Authorization: Bearer ...`. `OPENCODE_API_KEY` and
+qw supports OpenCode Go, Bifrost, and OpenRouter. Credentials are stored in
+`~/.local/share/qw/auth.json` with `0600` permissions, and model/endpoint
+catalogs are cached under `~/.local/share/qw/cache/`. Stored credentials take
+priority over environment variables. Provider and per-model visibility preferences are stored in
+`~/.local/share/qw/provider-settings.json`.
+
+Use `/providers` and press `r` to refresh a catalog. Public catalog requests do
+not require a key; when a credential is available it is sent as
+`Authorization: Bearer ...`.
+
+### OpenCode Go
+
+OpenCode Go refreshes `https://opencode.ai/inference/go/v1/models` and records
+each model's API family and base URL. `OPENCODE_API_KEY` and
 `OPENCODE_ZEN_API_KEY` are checked when no stored credential exists.
+
+### Bifrost
+
+Bifrost follows Pi's Bifrost extension: login asks for the gateway URL and then
+an API key. Bare `host:port` values are normalized to the OpenAI-compatible
+`/openai/v1` mount. The default is `http://localhost:8080/openai/v1`; local
+gateways may leave the key blank. `BIFROST_URL` and `BIFROST_API_KEY` provide the
+same configuration without an interactive login.
+
+Bifrost supplies context/output limits when available, with Pi-compatible
+fallbacks. Reasoning uses explicit capability flags when present and conservative
+model-family hints otherwise.
+
+### OpenRouter
+
+OpenRouter refreshes `https://openrouter.ai/api/v1/models` and uses
+`https://openrouter.ai/api/v1/chat/completions` for inference. Set
+`OPENROUTER_API_KEY` or log in through `/providers`. Following Pi's OpenRouter
+provider, the catalog keeps full model IDs and includes tool-capable models,
+with per-token prices converted to per-million-token rates. Newer reasoning
+effort/default metadata is used when available, with `supported_parameters` as
+the fallback. Both streaming and tool calls use the existing OpenAI-compatible
+request path.
 
 ## Configuration
 
@@ -246,7 +286,7 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `harness`: replaceable `Harness` trait plus dummy and live implementations
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
 - `menu`: shared slash-command and `@` file-mention completion menu
-- `providers`: provider trait, OpenCode Go implementation, auth storage, and cached endpoints
+- `providers`: provider registry and implementations, auth, visibility, and cached catalogs
 - `session`: append-only JSONL session storage, listing, continue, and resume
 - `system_prompt`: project/global system and append prompt discovery
 - `tools`: built-in tool specifications and the bash runner

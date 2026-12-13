@@ -91,7 +91,7 @@ pub(crate) fn format_context_size(value: u64) -> String {
     } else if value >= 1_000 {
         (1_000.0, "k")
     } else {
-        return value.to_string();
+        return format!("{value:>3}");
     };
 
     let scaled = value as f64 / divisor;
@@ -100,7 +100,7 @@ pub(crate) fn format_context_size(value: u64) -> String {
     } else {
         format!("{scaled:.0}")
     };
-    format!("{}{suffix}", formatted.trim_end_matches(".0"))
+    format!("{:>3}{suffix}", formatted.trim_end_matches(".0"))
 }
 
 fn round_significant(value: u64, significant_digits: u32) -> u64 {
@@ -383,11 +383,7 @@ impl Harness for LiveHarness {
                         }
                     }
                     Err(error) => {
-                        items.push(ChatItem::Error {
-                            source: "provider".into(),
-                            body: format!("{error:#}"),
-                            timing: Timing::new(0, 0),
-                        });
+                        items.push(provider_error_item(&error));
                         let elapsed = started.elapsed();
                         let _ =
                             sender.send(LiveEvent::Done(LiveRun { items, usage }, elapsed, model));
@@ -484,6 +480,22 @@ impl Harness for LiveHarness {
 
     fn take_metrics(&mut self) -> Option<RunMetrics> {
         self.last_metrics.take()
+    }
+}
+
+fn provider_error_item(error: &anyhow::Error) -> ChatItem {
+    if let Some(http) = error.downcast_ref::<providers::ProviderHttpError>() {
+        ChatItem::Error {
+            source: format!("provider returned {}", http.status),
+            body: http.body.clone(),
+            timing: Timing::new(0, 0),
+        }
+    } else {
+        ChatItem::Error {
+            source: "provider".into(),
+            body: format!("{error:#}"),
+            timing: Timing::new(0, 0),
+        }
     }
 }
 
@@ -601,11 +613,31 @@ mod tests {
     }
 
     #[test]
-    fn context_size_is_capped_at_two_significant_figures() {
+    fn http_errors_split_status_header_from_raw_response_body() {
+        let error = anyhow::Error::new(providers::ProviderHttpError {
+            status: 429,
+            body: "{\n  \"error\": {\"message\": \"Rate limited\"}\n}".into(),
+        });
+        let item = provider_error_item(&error);
+        assert!(matches!(
+            item,
+            ChatItem::Error { source, body, .. }
+                if source == "provider returned 429" && body.contains("\"Rate limited\"")
+        ));
+
+        let other = provider_error_item(&anyhow::anyhow!("network failed"));
+        assert!(
+            matches!(other, ChatItem::Error { source, body, .. } if source == "provider" && body == "network failed")
+        );
+    }
+
+    #[test]
+    fn context_size_uses_three_numeric_columns() {
         assert_eq!(format_context_size(128_000), "130k");
         assert_eq!(format_context_size(1_280_000), "1.3M");
-        assert_eq!(format_context_size(54_000), "54k");
-        assert_eq!(format_context_size(999), "1k");
-        assert_eq!(format_context_size(42), "42");
+        assert_eq!(format_context_size(54_000), " 54k");
+        assert_eq!(format_context_size(999), "  1k");
+        assert_eq!(format_context_size(42), " 42");
+        assert_eq!(format_context_size(0), "  0");
     }
 }

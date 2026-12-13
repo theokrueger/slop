@@ -86,7 +86,7 @@ const HELP_MARKDOWN: &str = r#"| Key | Action |
 | Shift+Enter | Insert newline |
 | Ctrl+G | Open external editor |
 | Ctrl+C | Clear input, cancel model, or quit |
-| Esc | Quit |
+| Esc | Toggle session tree |
 | Ctrl+A / Ctrl+E | Move to prompt line start / end |
 | Ctrl+U | Clear prompt |
 | Ctrl+K | Delete current prompt line |

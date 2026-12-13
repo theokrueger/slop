@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -21,8 +22,8 @@ impl Provider for OpenCodeGo {
         &["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"]
     }
 
-    fn models_endpoint(&self) -> &'static str {
-        "https://opencode.ai/inference/go/v1/models"
+    fn models_endpoint(&self, _data_dir: &Path) -> String {
+        "https://opencode.ai/inference/go/v1/models".to_owned()
     }
 
     fn request_headers(&self, session_id: &str) -> Vec<(&'static str, String)> {
@@ -30,7 +31,7 @@ impl Provider for OpenCodeGo {
         vec![("x-opencode-session", session_id.to_owned())]
     }
 
-    fn parse_models(&self, body: &str) -> Result<Vec<ModelEndpoint>> {
+    fn parse_models(&self, body: &str, _models_endpoint: &str) -> Result<Vec<ModelEndpoint>> {
         let listing: Listing = serde_json::from_str(body).context("invalid model listing")?;
         Ok(listing
             .data
@@ -255,6 +256,7 @@ mod tests {
                 },{
                     "id":"model-c"
                 }]}"#,
+                "https://opencode.ai/inference/go/v1/models",
             )
             .unwrap();
         assert_eq!(models[0].thinking_levels, ["off", "low", "high", "max"]);
@@ -275,6 +277,7 @@ mod tests {
                     "limit":{"context":256000,"output":32000},
                     "api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}
                 }]}"#,
+                "https://opencode.ai/inference/go/v1/models",
             )
             .unwrap();
         assert_eq!(models.len(), 1);

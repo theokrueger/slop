@@ -1,8 +1,10 @@
 //! Provider registry, credentials, and cached endpoint catalogs.
 
+mod bifrost;
 mod opencode_go;
+mod openrouter;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,9 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use bifrost::Bifrost;
 use opencode_go::OpenCodeGo;
+use openrouter::OpenRouter;
 
+static BIFROST: Bifrost = Bifrost;
 static OPENCODE_GO: OpenCodeGo = OpenCodeGo;
+static OPENROUTER: OpenRouter = OpenRouter;
 
 pub const DEFAULT_THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
@@ -23,8 +29,26 @@ pub trait Provider: std::fmt::Debug + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
     fn auth_env(&self) -> &'static [&'static str];
-    fn models_endpoint(&self) -> &'static str;
-    fn parse_models(&self, body: &str) -> Result<Vec<ModelEndpoint>>;
+    fn models_endpoint(&self, data_dir: &Path) -> String;
+    fn parse_models(&self, body: &str, models_endpoint: &str) -> Result<Vec<ModelEndpoint>>;
+
+    /// A configurable provider can ask for its base URL during login.
+    fn has_custom_base_url(&self) -> bool {
+        false
+    }
+
+    fn base_url(&self, _data_dir: &Path) -> Option<String> {
+        None
+    }
+
+    fn normalize_base_url(&self, _value: &str) -> Result<String> {
+        anyhow::bail!("{} does not support a custom base URL", self.name())
+    }
+
+    /// Local gateways may accept an arbitrary placeholder credential.
+    fn anonymous_api_key(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Extra headers required for inference requests.
     fn request_headers(&self, _session_id: &str) -> Vec<(&'static str, String)> {
@@ -33,7 +57,7 @@ pub trait Provider: std::fmt::Debug + Sync {
 }
 
 pub fn all() -> Vec<&'static dyn Provider> {
-    vec![&OPENCODE_GO]
+    vec![&BIFROST, &OPENCODE_GO, &OPENROUTER]
 }
 
 fn find(id: &str) -> Option<&'static dyn Provider> {
@@ -95,6 +119,7 @@ pub struct ProviderStatus {
     pub env_source: Option<String>,
     pub model_count: usize,
     pub fetched_at: Option<u64>,
+    pub models_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,10 +134,23 @@ struct AuthFile {
     providers: BTreeMap<String, StoredCredential>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ModelVisibility {
+    #[serde(default)]
+    pub hidden_providers: BTreeSet<String>,
+    #[serde(default)]
+    pub hidden_models: BTreeSet<String>,
+    /// Providers that cannot currently authenticate, computed at runtime.
+    #[serde(skip)]
+    pub unavailable_providers: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredCredential {
     api_key: String,
     updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -123,6 +161,7 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn statuses(data_dir: &Path) -> Vec<ProviderStatus> {
     let auth = load_auth(data_dir);
+    let settings = load_settings(data_dir);
     let mut statuses = all()
         .into_iter()
         .map(|provider| {
@@ -138,6 +177,7 @@ pub fn statuses(data_dir: &Path) -> Vec<ProviderStatus> {
                     .map(|name| (*name).to_owned()),
                 model_count: cached.as_ref().map_or(0, |catalog| catalog.models.len()),
                 fetched_at: cached.map(|catalog| catalog.fetched_at),
+                models_hidden: settings.hidden_providers.contains(provider.id()),
             }
         })
         .collect::<Vec<_>>();
@@ -184,6 +224,22 @@ pub fn models(data_dir: &Path) -> Vec<ModelChoice> {
         models.extend(provider_models);
     }
     models
+}
+
+/// Models shown in the picker. Hidden providers remain available to an active
+/// session or configured default; hiding only changes discovery in `/models`.
+pub fn visible_models(data_dir: &Path) -> Vec<ModelChoice> {
+    let visibility = model_visibility(data_dir);
+    models(data_dir)
+        .into_iter()
+        .filter(|model| {
+            !visibility.unavailable_providers.contains(&model.provider)
+                && !visibility.hidden_providers.contains(&model.provider)
+                && !visibility
+                    .hidden_models
+                    .contains(&model_key(&model.provider, &model.id))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -372,7 +428,7 @@ fn prepare_request(
     let endpoint = format!(
         "{}{}",
         base_url.trim_end_matches('/'),
-        api_suffix(api, &model.id)
+        api_suffix(api, &model.id, stream)
     );
     let mut body = request_body(
         api,
@@ -385,7 +441,7 @@ fn prepare_request(
     if stream && api == "chat-completions" {
         body["stream"] = serde_json::json!(true);
         body["stream_options"] = serde_json::json!({ "include_usage": true });
-    } else if stream && api == "messages" {
+    } else if stream && matches!(api, "messages" | "responses") {
         body["stream"] = serde_json::json!(true);
     }
     let mut request = ureq::post(&endpoint)
@@ -401,8 +457,7 @@ fn prepare_request(
     Ok((api.to_owned(), request.send_json(body).map_err(http_error)?))
 }
 
-/// Stream a chat completion when the provider API supports it, otherwise
-/// perform the normal request and report the whole response once.
+/// Stream a completion using the provider's native event protocol.
 pub fn complete_streaming(
     data_dir: &Path,
     model: &ModelChoice,
@@ -434,21 +489,15 @@ pub fn complete_streaming_with_options(
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let (api, _) = select_api(model)?;
-    if api != "chat-completions" && api != "messages" {
-        let completion =
-            complete_with_options(data_dir, model, session_id, messages, tools, options)?;
-        if !completion.thinking.is_empty() {
-            on_event(StreamEvent::Thinking(completion.thinking.clone()));
-        }
-        if !completion.text.is_empty() {
-            on_event(StreamEvent::Text(completion.text.clone()));
-        }
-        return Ok(completion);
-    }
     let (_api, response) =
         prepare_request(data_dir, model, session_id, messages, tools, options, true)?;
-    if api == "messages" {
-        return stream_messages(response.into_reader(), on_event);
+    match api {
+        "messages" => return stream_messages(response.into_reader(), on_event),
+        "responses" => return stream_responses(response.into_reader(), on_event),
+        "generate-content" => {
+            return stream_generate_content(response.into_reader(), on_event);
+        }
+        _ => {}
     }
     let mut reader = BufReader::new(response.into_reader());
     let mut line = String::new();
@@ -487,7 +536,10 @@ pub fn complete_streaming_with_options(
             text.push_str(&piece);
             on_event(StreamEvent::Text(piece));
         }
-        let reasoning = extract_text(&delta["reasoning_content"]);
+        let mut reasoning = extract_text(&delta["reasoning_content"]);
+        if reasoning.is_empty() {
+            reasoning = extract_text(&delta["reasoning"]);
+        }
         if !reasoning.is_empty() {
             thinking.push_str(&reasoning);
             on_event(StreamEvent::Thinking(reasoning));
@@ -577,11 +629,14 @@ fn select_api(model: &ModelChoice) -> Result<(&str, &str)> {
     )
 }
 
-fn api_suffix(api: &str, model: &str) -> String {
+fn api_suffix(api: &str, model: &str, stream: bool) -> String {
     match api {
         "messages" => "/messages".to_owned(),
         "chat-completions" => "/chat/completions".to_owned(),
         "responses" => "/responses".to_owned(),
+        "generate-content" if stream => {
+            format!("/models/{model}:streamGenerateContent?alt=sse")
+        }
         "generate-content" => format!("/models/{model}:generateContent"),
         _ => unreachable!("known api family"),
     }
@@ -649,6 +704,13 @@ fn request_body(
     };
     let thinking_enabled = !thinking_level.is_empty() && thinking_level != "off";
     match api {
+        "chat-completions" if model.provider == "openrouter" && !thinking_level.is_empty() => {
+            body["reasoning_effort"] = serde_json::json!(if thinking_level == "off" {
+                "none"
+            } else {
+                thinking_level
+            });
+        }
         "chat-completions" if thinking_enabled => {
             body["reasoning_effort"] = serde_json::json!(thinking_level);
         }
@@ -1013,6 +1075,247 @@ fn stream_messages(
     })
 }
 
+fn stream_responses(
+    reader: impl std::io::Read,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut usage = Usage::default();
+    let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
+    loop {
+        line.clear();
+        if reader
+            .read_line(&mut line)
+            .context("failed to read stream")?
+            == 0
+        {
+            break;
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        match event["type"].as_str().unwrap_or_default() {
+            "response.output_text.delta" => {
+                let piece = event["delta"].as_str().unwrap_or_default();
+                if !piece.is_empty() {
+                    text.push_str(piece);
+                    on_event(StreamEvent::Text(piece.to_owned()));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let piece = event["delta"].as_str().unwrap_or_default();
+                if !piece.is_empty() {
+                    thinking.push_str(piece);
+                    on_event(StreamEvent::Thinking(piece.to_owned()));
+                }
+            }
+            "response.output_item.added" => {
+                let item = &event["item"];
+                if item["type"] == "function_call" {
+                    let index = event["output_index"].as_u64().unwrap_or(0) as usize;
+                    tools.entry(index).or_insert_with(|| ToolCallBuilder {
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: item["name"].as_str().unwrap_or_default().to_owned(),
+                        arguments: String::new(),
+                    });
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let index = event["output_index"].as_u64().unwrap_or(0) as usize;
+                tools
+                    .entry(index)
+                    .or_default()
+                    .arguments
+                    .push_str(event["delta"].as_str().unwrap_or_default());
+            }
+            "response.function_call_arguments.done" => {
+                let index = event["output_index"].as_u64().unwrap_or(0) as usize;
+                if let Some(builder) = tools.get_mut(&index) {
+                    builder.arguments = event["arguments"].as_str().unwrap_or("{}").to_owned();
+                }
+            }
+            "response.output_item.done" => {
+                let item = &event["item"];
+                if item["type"] == "function_call" {
+                    let index = event["output_index"].as_u64().unwrap_or(0) as usize;
+                    let builder = tools.entry(index).or_default();
+                    if builder.id.is_empty() {
+                        builder.id = item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    if builder.name.is_empty() {
+                        builder.name = item["name"].as_str().unwrap_or_default().to_owned();
+                    }
+                    if let Some(arguments) = item["arguments"].as_str() {
+                        builder.arguments = arguments.to_owned();
+                    }
+                }
+            }
+            "response.completed" => {
+                let response = &event["response"];
+                usage = parse_usage("responses", response);
+                if tools.is_empty() {
+                    for call in parse_tool_calls("responses", response) {
+                        let index = tools.len();
+                        tools.insert(
+                            index,
+                            ToolCallBuilder {
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                            },
+                        );
+                    }
+                }
+                if text.is_empty() {
+                    let final_text = parse_response_value("responses", response)?;
+                    if !final_text.is_empty() {
+                        text.push_str(&final_text);
+                        on_event(StreamEvent::Text(final_text));
+                    }
+                }
+                if thinking.is_empty() {
+                    let final_thinking = parse_thinking("responses", response);
+                    if !final_thinking.is_empty() {
+                        thinking.push_str(&final_thinking);
+                        on_event(StreamEvent::Thinking(final_thinking));
+                    }
+                }
+            }
+            "response.failed" | "error" => {
+                let message = event["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["error"]["message"].as_str())
+                    .unwrap_or("stream error");
+                anyhow::bail!("provider stream error: {message}");
+            }
+            _ => {}
+        }
+    }
+    finish_stream_completion(text, thinking, usage, tools)
+}
+
+fn stream_generate_content(
+    reader: impl std::io::Read,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut usage = Usage::default();
+    let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
+    loop {
+        line.clear();
+        if reader
+            .read_line(&mut line)
+            .context("failed to read stream")?
+            == 0
+        {
+            break;
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if event["error"].is_object() {
+            let message = event["error"]["message"].as_str().unwrap_or("stream error");
+            anyhow::bail!("provider stream error: {message}");
+        }
+        if event["usageMetadata"].is_object() {
+            usage = parse_usage("generate-content", &event);
+        }
+        if let Some(parts) = event["candidates"][0]["content"]["parts"].as_array() {
+            for part in parts {
+                if part["functionCall"].is_object() {
+                    for call in parse_tool_calls(
+                        "generate-content",
+                        &serde_json::json!({ "candidates": [{ "content": { "parts": [part] } }] }),
+                    ) {
+                        let index = tools.len();
+                        tools.insert(
+                            index,
+                            ToolCallBuilder {
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                let piece = part["text"].as_str().unwrap_or_default();
+                if piece.is_empty() {
+                    continue;
+                }
+                if part["thought"].as_bool().unwrap_or(false) {
+                    thinking.push_str(piece);
+                    on_event(StreamEvent::Thinking(piece.to_owned()));
+                } else {
+                    text.push_str(piece);
+                    on_event(StreamEvent::Text(piece.to_owned()));
+                }
+            }
+        }
+    }
+    finish_stream_completion(text, thinking, usage, tools)
+}
+
+fn finish_stream_completion(
+    mut text: String,
+    thinking: String,
+    usage: Usage,
+    tools: BTreeMap<usize, ToolCallBuilder>,
+) -> Result<Completion> {
+    let tool_calls = tools
+        .into_values()
+        .filter(|tool| !tool.name.is_empty())
+        .map(|tool| ToolCall {
+            id: tool.id,
+            name: tool.name,
+            arguments: if tool.arguments.is_empty() {
+                "{}".to_owned()
+            } else {
+                tool.arguments
+            },
+        })
+        .collect::<Vec<_>>();
+    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
+        text = thinking.clone();
+    }
+    anyhow::ensure!(
+        !text.trim().is_empty() || !tool_calls.is_empty(),
+        "provider returned an empty response"
+    );
+    Ok(Completion {
+        text,
+        thinking,
+        usage,
+        tool_calls,
+    })
+}
+
 fn extract_text(value: &serde_json::Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_owned();
@@ -1265,18 +1568,51 @@ fn parse_usage(api: &str, value: &serde_json::Value) -> Usage {
 }
 
 pub fn login(data_dir: &Path, provider_id: &str, api_key: &str) -> Result<()> {
+    login_with_base_url(data_dir, provider_id, api_key, None)
+}
+
+pub fn login_with_base_url(
+    data_dir: &Path,
+    provider_id: &str,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<()> {
     let provider = find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
     let api_key = api_key.trim();
-    anyhow::ensure!(!api_key.is_empty(), "API key must not be empty");
+    let api_key = if api_key.is_empty() {
+        provider
+            .anonymous_api_key()
+            .context("API key must not be empty")?
+    } else {
+        api_key
+    };
+    let base_url = base_url
+        .map(|url| provider.normalize_base_url(url))
+        .transpose()?;
     let mut auth = load_auth(data_dir);
     auth.providers.insert(
         provider.id().to_owned(),
         StoredCredential {
             api_key: api_key.to_owned(),
             updated_at: now(),
+            base_url,
         },
     );
     save_auth(data_dir, &auth)
+}
+
+pub fn has_custom_base_url(provider_id: &str) -> bool {
+    find(provider_id).is_some_and(|provider| provider.has_custom_base_url())
+}
+
+pub fn base_url(data_dir: &Path, provider_id: &str) -> Option<String> {
+    find(provider_id).and_then(|provider| provider.base_url(data_dir))
+}
+
+pub fn normalize_base_url(provider_id: &str, value: &str) -> Result<String> {
+    find(provider_id)
+        .with_context(|| format!("unknown provider {provider_id}"))?
+        .normalize_base_url(value)
 }
 
 pub fn logout(data_dir: &Path, provider_id: &str) -> Result<()> {
@@ -1291,8 +1627,8 @@ pub fn refresh(data_dir: &Path, provider_id: &str) -> Result<RefreshReport> {
 }
 
 fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshReport> {
-    let endpoint = provider.models_endpoint();
-    let mut request = ureq::get(endpoint).timeout(Duration::from_secs(20));
+    let endpoint = provider.models_endpoint(data_dir);
+    let mut request = ureq::get(&endpoint).timeout(Duration::from_secs(20));
     if let Some(key) = resolved_key(data_dir, provider) {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
@@ -1300,7 +1636,7 @@ fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshR
     let body = response
         .into_string()
         .context("failed to read provider response")?;
-    let models = provider.parse_models(&body)?;
+    let models = provider.parse_models(&body, &endpoint)?;
     let catalog = CachedCatalog {
         provider: provider.id().to_owned(),
         endpoint: endpoint.to_owned(),
@@ -1314,16 +1650,34 @@ fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshR
     })
 }
 
+#[derive(Debug)]
+pub struct ProviderHttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for ProviderHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.body.trim().is_empty() {
+            write!(formatter, "provider returned HTTP {}", self.status)
+        } else {
+            write!(
+                formatter,
+                "provider returned HTTP {}: {}",
+                self.status,
+                self.body.trim()
+            )
+        }
+    }
+}
+
+impl std::error::Error for ProviderHttpError {}
+
 fn http_error(error: ureq::Error) -> anyhow::Error {
     match error {
         ureq::Error::Status(code, response) => {
             let body = response.into_string().unwrap_or_default();
-            let detail = body.trim();
-            if detail.is_empty() {
-                anyhow::anyhow!("provider returned HTTP {code}")
-            } else {
-                anyhow::anyhow!("provider returned HTTP {code}: {detail}")
-            }
+            anyhow::Error::new(ProviderHttpError { status: code, body })
         }
         ureq::Error::Transport(error) => anyhow::anyhow!("provider request failed: {error}"),
     }
@@ -1335,6 +1689,7 @@ fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
         .get(provider.id())
         .map(|credential| credential.api_key.clone())
         .or_else(|| provider.auth_env().iter().find_map(|name| env_value(name)))
+        .or_else(|| provider.anonymous_api_key().map(str::to_owned))
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -1343,6 +1698,71 @@ fn env_value(name: &str) -> Option<String> {
 
 fn auth_path(data_dir: &Path) -> PathBuf {
     data_dir.join("auth.json")
+}
+
+fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("provider-settings.json")
+}
+
+fn load_settings(data_dir: &Path) -> ModelVisibility {
+    let mut settings: ModelVisibility = read_json(&settings_path(data_dir)).unwrap_or_default();
+    // The first provider-level implementation stored provider IDs in
+    // `hidden_models`. Model keys contain a colon, so migration is unambiguous.
+    let (legacy_providers, models): (BTreeSet<_>, BTreeSet<_>) = settings
+        .hidden_models
+        .into_iter()
+        .partition(|key| !key.contains(':'));
+    settings.hidden_providers.extend(legacy_providers);
+    settings.hidden_models = models;
+    settings
+}
+
+pub fn model_visibility(data_dir: &Path) -> ModelVisibility {
+    let mut visibility = load_settings(data_dir);
+    visibility.unavailable_providers = statuses(data_dir)
+        .into_iter()
+        .filter(|status| {
+            !status.logged_in
+                && status.env_source.is_none()
+                && find(&status.id).is_none_or(|provider| provider.anonymous_api_key().is_none())
+        })
+        .map(|status| status.id)
+        .collect();
+    visibility
+}
+
+pub fn model_key(provider: &str, id: &str) -> String {
+    format!("{provider}:{id}")
+}
+
+pub fn set_provider_hidden(data_dir: &Path, provider_id: &str, hidden: bool) -> Result<bool> {
+    let provider = find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
+    let mut settings = load_settings(data_dir);
+    if hidden {
+        settings.hidden_providers.insert(provider.id().to_owned());
+    } else {
+        settings.hidden_providers.remove(provider.id());
+    }
+    write_json(&settings_path(data_dir), &settings)?;
+    Ok(hidden)
+}
+
+pub fn set_model_hidden(
+    data_dir: &Path,
+    provider_id: &str,
+    model_id: &str,
+    hidden: bool,
+) -> Result<bool> {
+    find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
+    let mut settings = load_settings(data_dir);
+    let key = model_key(provider_id, model_id);
+    if hidden {
+        settings.hidden_models.insert(key);
+    } else {
+        settings.hidden_models.remove(&key);
+    }
+    write_json(&settings_path(data_dir), &settings)?;
+    Ok(hidden)
 }
 
 fn cache_path(data_dir: &Path, provider_id: &str) -> PathBuf {
@@ -1411,6 +1831,7 @@ mod tests {
             env_source: None,
             model_count: 0,
             fetched_at: None,
+            models_hidden: false,
         }
     }
 
@@ -1684,6 +2105,89 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_reasoning_effort_includes_explicit_none() {
+        let mut model = test_model("chat-completions");
+        model.provider = "openrouter".into();
+        for (level, expected) in [("high", "high"), ("off", "none")] {
+            let body = request_body("chat-completions", &model, &[], &[], None, level).unwrap();
+            assert_eq!(body["reasoning_effort"], expected);
+        }
+    }
+
+    #[test]
+    fn responses_stream_forwards_native_deltas_and_tool_arguments() {
+        let stream = concat!(
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo world\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":2}}}}\n\n",
+        );
+        let mut events = Vec::new();
+        let completion = stream_responses(stream.as_bytes(), |event| events.push(event)).unwrap();
+
+        assert_eq!(
+            events,
+            [
+                StreamEvent::Thinking("plan".into()),
+                StreamEvent::Text("hel".into()),
+                StreamEvent::Text("lo world".into()),
+            ]
+        );
+        assert_eq!(completion.text, "hello world");
+        assert_eq!(completion.thinking, "plan");
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+        assert_eq!(completion.tool_calls[0].arguments, r#"{"command":"ls"}"#);
+        assert_eq!(completion.usage.input_tokens, 8);
+        assert_eq!(completion.usage.output_tokens, 5);
+        assert_eq!(completion.usage.cache_read_tokens, 2);
+    }
+
+    #[test]
+    fn gemini_stream_forwards_text_thoughts_and_function_calls() {
+        let stream = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plan\",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"cachedContentTokenCount\":2}}\n\n",
+        );
+        let mut events = Vec::new();
+        let completion =
+            stream_generate_content(stream.as_bytes(), |event| events.push(event)).unwrap();
+
+        assert_eq!(
+            events,
+            [
+                StreamEvent::Text("hello ".into()),
+                StreamEvent::Thinking("plan".into()),
+                StreamEvent::Text("world".into()),
+            ]
+        );
+        assert_eq!(completion.text, "hello world");
+        assert_eq!(completion.thinking, "plan");
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].arguments, r#"{"command":"ls"}"#);
+        assert_eq!(completion.usage.input_tokens, 8);
+        assert_eq!(completion.usage.cache_read_tokens, 2);
+    }
+
+    #[test]
+    fn native_stream_endpoints_are_selected_without_final_chunk_fallbacks() {
+        assert_eq!(api_suffix("responses", "test", true), "/responses");
+        assert_eq!(
+            api_suffix("generate-content", "gemini-test", true),
+            "/models/gemini-test:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            api_suffix("generate-content", "gemini-test", false),
+            "/models/gemini-test:generateContent"
+        );
+    }
+
+    #[test]
     fn parses_usage_from_provider_responses() {
         let messages: serde_json::Value = serde_json::from_str(
             r#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}"#,
@@ -1771,6 +2275,199 @@ mod tests {
     }
 
     #[test]
+    fn provider_visibility_is_persistent_and_only_filters_the_picker() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = CachedCatalog {
+            provider: "openrouter".into(),
+            endpoint: "https://openrouter.ai/api/v1/models".into(),
+            fetched_at: 42,
+            models: vec![ModelEndpoint {
+                id: "openai/test".into(),
+                name: "Test".into(),
+                apis: BTreeMap::from([(
+                    "chat-completions".into(),
+                    "https://openrouter.ai/api/v1".into(),
+                )]),
+                context_window: Some(128_000),
+                max_tokens: Some(8_192),
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+            }],
+        };
+        save_cache(directory.path(), &catalog).unwrap();
+        login(directory.path(), "openrouter", "test-key").unwrap();
+        assert_eq!(visible_models(directory.path()).len(), 1);
+
+        assert!(set_provider_hidden(directory.path(), "openrouter", true).unwrap());
+        assert!(visible_models(directory.path()).is_empty());
+        // Hiding is a picker preference, not a model/session disable switch.
+        assert_eq!(models(directory.path()).len(), 1);
+        assert!(
+            statuses(directory.path())
+                .iter()
+                .find(|status| status.id == "openrouter")
+                .unwrap()
+                .models_hidden
+        );
+
+        assert!(!set_provider_hidden(directory.path(), "openrouter", false).unwrap());
+        assert_eq!(visible_models(directory.path()).len(), 1);
+        let settings = std::fs::read_to_string(settings_path(directory.path())).unwrap();
+        assert!(!settings.contains("openrouter"));
+    }
+
+    #[test]
+    fn logged_out_providers_are_not_visible_even_when_hidden_models_are_requested() {
+        let directory = tempfile::tempdir().unwrap();
+        save_cache(
+            directory.path(),
+            &CachedCatalog {
+                provider: "openrouter".into(),
+                endpoint: "https://openrouter.ai/api/v1/models".into(),
+                fetched_at: 42,
+                models: vec![ModelEndpoint {
+                    id: "openai/test".into(),
+                    name: "Test".into(),
+                    apis: BTreeMap::new(),
+                    context_window: None,
+                    max_tokens: None,
+                    input_cost: 0.0,
+                    output_cost: 0.0,
+                    cache_read_cost: 0.0,
+                    cache_write_cost: 0.0,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        logout(directory.path(), "openrouter").unwrap();
+        assert!(visible_models(directory.path()).is_empty());
+        assert_eq!(models(directory.path()).len(), 1);
+        let visibility = model_visibility(directory.path());
+        assert!(visibility.unavailable_providers.contains("openrouter"));
+
+        let menu = crate::menu::Menu::models_with_visibility(
+            &models(directory.path()),
+            "",
+            None,
+            &visibility,
+            true,
+        );
+        assert!(menu.is_none());
+    }
+
+    #[test]
+    fn legacy_provider_visibility_is_migrated() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings_path(directory.path()),
+            r#"{"hidden_models":["openrouter"]}"#,
+        )
+        .unwrap();
+        assert!(
+            model_visibility(directory.path())
+                .hidden_providers
+                .contains("openrouter")
+        );
+        assert!(model_visibility(directory.path()).hidden_models.is_empty());
+    }
+
+    #[test]
+    fn individual_model_visibility_is_independent_and_persistent() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = |id: &str, name: &str| ModelEndpoint {
+            id: id.into(),
+            name: name.into(),
+            apis: BTreeMap::new(),
+            context_window: None,
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+        };
+        save_cache(
+            directory.path(),
+            &CachedCatalog {
+                provider: "openrouter".into(),
+                endpoint: "https://openrouter.ai/api/v1/models".into(),
+                fetched_at: 42,
+                models: vec![model("openai/one", "One"), model("openai/two", "Two")],
+            },
+        )
+        .unwrap();
+        login(directory.path(), "openrouter", "test-key").unwrap();
+
+        set_model_hidden(directory.path(), "openrouter", "openai/one", true).unwrap();
+        let visible = visible_models(directory.path());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "openai/two");
+        assert_eq!(models(directory.path()).len(), 2);
+        assert!(
+            model_visibility(directory.path())
+                .hidden_models
+                .contains("openrouter:openai/one")
+        );
+
+        set_model_hidden(directory.path(), "openrouter", "openai/one", false).unwrap();
+        assert_eq!(visible_models(directory.path()).len(), 2);
+    }
+
+    #[test]
+    fn bifrost_refresh_uses_stored_gateway_and_placeholder_auth() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let read = std::io::Read::read(&mut stream, &mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(request.starts_with("GET /openai/v1/models HTTP/1.1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer none")
+            );
+            let body = r#"{"data":[{"id":"local/test","context_window":64000}]}"#;
+            std::io::Write::write_all(
+                &mut stream,
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+        login_with_base_url(
+            directory.path(),
+            "bifrost",
+            "",
+            Some(&format!("http://{address}")),
+        )
+        .unwrap();
+
+        let report = refresh(directory.path(), "bifrost").unwrap();
+        server.join().unwrap();
+        assert_eq!(report.model_count, 1);
+        let catalog = load_cache(directory.path(), "bifrost").unwrap();
+        assert_eq!(
+            catalog.models[0].apis["chat-completions"],
+            format!("http://{address}/openai/v1")
+        );
+        let auth = load_auth(directory.path());
+        assert_eq!(auth.providers["bifrost"].api_key, "none");
+    }
+
+    #[test]
     fn cache_round_trips_models_and_endpoints() {
         let directory = tempfile::tempdir().unwrap();
         let catalog = CachedCatalog {
@@ -1797,6 +2494,13 @@ mod tests {
         save_cache(directory.path(), &catalog).unwrap();
         let loaded = load_cache(directory.path(), "opencode-go").unwrap();
         assert_eq!(loaded, catalog);
-        assert_eq!(statuses(directory.path())[0].model_count, 1);
+        assert!(
+            statuses(directory.path())
+                .iter()
+                .find(|status| status.id == "opencode-go")
+                .unwrap()
+                .model_count
+                == 1
+        );
     }
 }

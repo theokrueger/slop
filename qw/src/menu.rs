@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::{self, SlashCommand};
-use crate::providers::ModelChoice;
+use crate::providers::{self, ModelChoice, ModelVisibility};
 
 const MAX_RESULTS: usize = 100;
 const MAX_SUGGESTIONS: usize = 20;
@@ -102,6 +102,16 @@ impl Menu {
         query: &str,
         default: Option<(&str, &str)>,
     ) -> Option<Self> {
+        Self::models_with_visibility(models, query, default, &ModelVisibility::default(), false)
+    }
+
+    pub fn models_with_visibility(
+        models: &[ModelChoice],
+        query: &str,
+        default: Option<(&str, &str)>,
+        visibility: &ModelVisibility,
+        show_hidden: bool,
+    ) -> Option<Self> {
         let tokens = query
             .split_whitespace()
             .map(str::to_lowercase)
@@ -109,6 +119,16 @@ impl Menu {
         let items = models
             .iter()
             .filter(|model| {
+                if visibility.unavailable_providers.contains(&model.provider) {
+                    return false;
+                }
+                let hidden = visibility.hidden_providers.contains(&model.provider)
+                    || visibility
+                        .hidden_models
+                        .contains(&providers::model_key(&model.provider, &model.id));
+                if !show_hidden && hidden {
+                    return false;
+                }
                 let haystack = format!(
                     "{} {} {} {}",
                     model.name, model.id, model.provider, model.provider_name
@@ -119,16 +139,28 @@ impl Menu {
             .map(|model| {
                 let is_default = default
                     .is_some_and(|(provider, id)| provider == model.provider && id == model.id);
-                let label = if is_default {
-                    format!("* {}", model.name)
-                } else {
-                    model.name.clone()
+                let provider_hidden = visibility.hidden_providers.contains(&model.provider);
+                let hidden = provider_hidden
+                    || visibility
+                        .hidden_models
+                        .contains(&providers::model_key(&model.provider, &model.id));
+                let prefix = match (is_default, hidden) {
+                    (true, true) => "* ! ",
+                    (true, false) => "* ",
+                    (false, true) => "! ",
+                    (false, false) => "",
                 };
-                let description = if is_default {
-                    format!("{} | {} | default", model.provider_name, model.id)
-                } else {
-                    format!("{} | {}", model.provider_name, model.id)
-                };
+                let label = format!("{prefix}{}", model.name);
+                let mut details = vec![model.provider_name.clone(), model.id.clone()];
+                if is_default {
+                    details.push("default".to_owned());
+                }
+                if provider_hidden {
+                    details.push("provider hidden".to_owned());
+                } else if hidden {
+                    details.push("hidden".to_owned());
+                }
+                let description = details.join(" | ");
                 MenuItem {
                     label,
                     description,

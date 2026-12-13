@@ -13,12 +13,14 @@ pub struct FlatTreeEntry {
     pub has_children: bool,
     pub collapsed: bool,
     pub is_leaf: bool,
+    pub italic: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct TreeView {
     roots: Vec<SessionTreeNode>,
     collapsed: HashSet<String>,
+    show_tools: bool,
     pub entries: Vec<FlatTreeEntry>,
     pub selected: usize,
     pub scroll: usize,
@@ -31,6 +33,7 @@ impl TreeView {
         let mut view = Self {
             roots,
             collapsed: HashSet::new(),
+            show_tools: true,
             entries: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -67,13 +70,18 @@ impl TreeView {
     }
 
     fn push_visible(&mut self, node: &SessionTreeNode, depth: usize, leaf: Option<&str>) {
-        if node.entry.kind == "usage" {
+        // Metadata and hidden tools are not tree levels. Traverse through them
+        // so later messages cannot disappear behind an omitted entry.
+        if self.is_hidden(node) {
+            for child in &node.children {
+                self.push_visible(child, depth, leaf);
+            }
             return;
         }
         let visible_children = node
             .children
             .iter()
-            .filter(|child| child.entry.kind != "usage")
+            .filter(|child| !self.is_hidden(child))
             .count();
         let collapsed = self.collapsed.contains(&node.entry.id);
         self.entries.push(FlatTreeEntry {
@@ -83,10 +91,17 @@ impl TreeView {
             has_children: visible_children > 0,
             collapsed,
             is_leaf: Some(node.entry.id.as_str()) == leaf,
+            italic: matches!(
+                node.entry.message,
+                Some(ChatItem::Assistant(_) | ChatItem::ToolCall { .. })
+            ),
         });
         if !collapsed {
+            // A parent-child conversation is one branch, not a staircase.
+            // Only siblings created at a real fork add an indentation level.
+            let child_depth = depth + usize::from(visible_children > 1);
             for child in &node.children {
-                self.push_visible(child, depth + 1, leaf);
+                self.push_visible(child, child_depth, leaf);
             }
         }
     }
@@ -102,6 +117,17 @@ impl TreeView {
                 .checked_sub(1)
                 .unwrap_or(self.entries.len() - 1)
         };
+    }
+
+    fn is_hidden(&self, node: &SessionTreeNode) -> bool {
+        node.entry.kind == "usage"
+            || matches!(node.entry.message, Some(ChatItem::Thinking(_)))
+            || (!self.show_tools && matches!(node.entry.message, Some(ChatItem::ToolCall { .. })))
+    }
+
+    pub fn toggle_tools(&mut self, session: &SessionManager) {
+        self.show_tools = !self.show_tools;
+        self.rebuild(session.effective_leaf_id().as_deref());
     }
 
     pub fn toggle_selected(&mut self, session: &SessionManager) {
@@ -138,9 +164,9 @@ fn preview(entry: &SessionEntry) -> String {
             .to_owned()
     };
     match &entry.message {
-        Some(ChatItem::User(text)) => format!("Q: {}", first_line(text)),
-        Some(ChatItem::Assistant(text)) => format!("A: {}", first_line(text)),
-        Some(ChatItem::Thinking(text)) => format!("thinking: {}", first_line(text)),
+        Some(ChatItem::User(text) | ChatItem::Assistant(text) | ChatItem::Thinking(text)) => {
+            first_line(text)
+        }
         Some(ChatItem::System { name, body, .. }) => {
             format!("system {name}: {}", first_line(body))
         }
@@ -167,5 +193,152 @@ fn preview(entry: &SessionEntry) -> String {
             "session_info" => format!("name: {}", entry.name.as_deref().unwrap_or_default()),
             kind => kind.to_owned(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionUsage;
+
+    fn user(session: &mut SessionManager, text: &str) {
+        session.append_message(ChatItem::User(text.into())).unwrap();
+    }
+
+    fn assistant(session: &mut SessionManager, text: &str) {
+        session
+            .append_message(ChatItem::Assistant(text.into()))
+            .unwrap();
+    }
+
+    #[test]
+    fn linear_messages_align_and_only_forks_indent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        user(&mut session, "root");
+        assistant(&mut session, "root answer");
+        user(&mut session, "continuation");
+        assistant(&mut session, "continuation answer");
+
+        let view = TreeView::open(&session).unwrap();
+        assert!(view.entries.iter().all(|entry| entry.depth == 0));
+
+        let root = session.tree().remove(0).entry.id;
+        session.branch_at(&root).unwrap();
+        user(&mut session, "fork");
+        assistant(&mut session, "fork answer");
+
+        let view = TreeView::open(&session).unwrap();
+        assert_eq!(view.entries.len(), 6);
+        assert_eq!(view.entries[0].preview, "root");
+        assert_eq!(view.entries[0].depth, 0);
+        assert!(view.entries[1..].iter().all(|entry| entry.depth == 1));
+        assert_eq!(view.entries[1].preview, "root answer");
+        assert_eq!(view.entries[2].preview, "continuation");
+        assert_eq!(view.entries[4].preview, "fork");
+    }
+
+    #[test]
+    fn thinking_is_hidden_and_other_roles_use_typography() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        user(&mut session, "plain question");
+        session
+            .append_message(ChatItem::Thinking("reasoning".into()))
+            .unwrap();
+        session
+            .append_message(ChatItem::ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                result: "ok".into(),
+                is_error: false,
+                timing: crate::chat::Timing::new(0, 0),
+            })
+            .unwrap();
+        assistant(&mut session, "plain answer");
+        session
+            .append_message(ChatItem::System {
+                name: "checkpoint".into(),
+                params: String::new(),
+                body: "saved".into(),
+                timing: crate::chat::Timing::new(0, 0),
+            })
+            .unwrap();
+
+        let view = TreeView::open(&session).unwrap();
+        let styles = view
+            .entries
+            .iter()
+            .map(|entry| (entry.preview.as_str(), entry.italic))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            styles,
+            [
+                ("plain question", false),
+                ("tool bash: {}", true),
+                ("plain answer", true),
+                ("system checkpoint: saved", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_can_be_hidden_without_losing_the_following_response() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        user(&mut session, "run a command");
+        session
+            .append_message(ChatItem::ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                result: "ok".into(),
+                is_error: false,
+                timing: crate::chat::Timing::new(0, 0),
+            })
+            .unwrap();
+        assistant(&mut session, "command finished");
+
+        let mut view = TreeView::open(&session).unwrap();
+        assert_eq!(view.entries.len(), 3);
+        view.toggle_tools(&session);
+        let rendered = view
+            .entries
+            .iter()
+            .map(|entry| entry.preview.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, ["run a command", "command finished"]);
+        assert!(view.entries.iter().all(|entry| entry.depth == 0));
+        view.toggle_tools(&session);
+        assert_eq!(view.entries.len(), 3);
+    }
+
+    #[test]
+    fn hidden_usage_does_not_hide_later_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        user(&mut session, "before usage");
+        session
+            .append_usage(SessionUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: 0.0,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            })
+            .unwrap();
+        user(&mut session, "after usage");
+
+        let view = TreeView::open(&session).unwrap();
+        let rendered = view
+            .entries
+            .iter()
+            .map(|entry| entry.preview.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, ["before usage", "after usage"]);
+        assert!(view.entries.iter().all(|entry| entry.depth == 0));
     }
 }
