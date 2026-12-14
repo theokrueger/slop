@@ -203,7 +203,11 @@ show a right-aligned counter: `elapsed/timeout` when a timeout is set, or just
 the elapsed time when none is. The elapsed side counts up while the command
 runs, and the right side is the command's configured timeout. Bash entries
 render as `$ <command>` and use the error
-background when the command exits nonzero; the loop runs up to 20 rounds. Tools expose
+background when the command exits nonzero; the loop runs up to 20 rounds.
+The bash tool's `parallel` flag (default false) tells qw a call is safe to run
+concurrently with other parallel calls in the same batch. Consecutive
+parallel-safe calls execute together up to the next unsafe call; the unsafe
+call runs alone and the pattern repeats. Results always stay in call order. Tools expose
 `QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_PROVIDER`, `QW_MODEL`, and
 `QW_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output

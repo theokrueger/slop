@@ -267,7 +267,7 @@ pub struct App {
     pub(crate) follow_up_queue: VecDeque<String>,
     tps: TpsMeter,
     tps_rendered_at: Instant,
-    live_tool_start: Option<(String, Instant)>,
+    live_tools: HashMap<String, Instant>,
     compaction: Option<Receiver<CompactionRun>>,
     should_quit: bool,
 }
@@ -335,7 +335,7 @@ impl App {
             follow_up_queue: VecDeque::new(),
             tps: TpsMeter::default(),
             tps_rendered_at: Instant::now(),
-            live_tool_start: None,
+            live_tools: HashMap::new(),
             compaction: None,
             should_quit: false,
         }
@@ -475,15 +475,44 @@ impl App {
         }
     }
 
+    /// Mark every still-running tool failed and persist its partial output.
+    fn abort_live_tools(&mut self) {
+        if self.live_tools.is_empty() {
+            return;
+        }
+        let running = std::mem::take(&mut self.live_tools);
+        for index in 0..self.chat.len() {
+            let Some(ChatItem::ToolCall { id, .. }) = self.chat.get(index) else {
+                continue;
+            };
+            if !running.contains_key(id) {
+                continue;
+            }
+            let Some(tool) = self.chat.get(index).cloned() else {
+                continue;
+            };
+            let tool = mark_tool_aborted(tool);
+            if let Err(error) = self.session.append_message(tool.clone()) {
+                self.chat.push(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Session save failed: {error:#}"),
+                    timing: Timing::new(0, 0),
+                });
+            }
+            self.chat.replace_at(index, tool);
+        }
+    }
+
     fn start_live_tool(&mut self, item: ChatItem) {
         self.finish_streaming();
         if let ChatItem::ToolCall { arguments, .. } = &item {
             self.tps.push_chars(arguments, Instant::now());
         }
-        self.live_tool_start = match &item {
-            ChatItem::ToolCall { id, .. } if !id.is_empty() => Some((id.clone(), Instant::now())),
-            _ => None,
-        };
+        if let ChatItem::ToolCall { id, .. } = &item
+            && !id.is_empty()
+        {
+            self.live_tools.insert(id.clone(), Instant::now());
+        }
         self.chat.push(item);
         self.clear_selection();
         if self.chat_scroll.offset() == 0 {
@@ -492,47 +521,52 @@ impl App {
     }
 
     fn tick_live_tool(&mut self) {
-        let Some((id, started)) = &self.live_tool_start else {
-            return;
-        };
-        let id = id.clone();
-        let elapsed = started.elapsed();
-        let Some(index) = self.chat.iter().position(
-            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
-        ) else {
-            return;
-        };
-        let Some(ChatItem::ToolCall {
-            id,
-            name,
-            arguments,
-            result,
-            is_error,
-            mut timing,
-        }) = self.chat.get(index).cloned()
-        else {
-            return;
-        };
-        if timing.current == elapsed {
+        if self.live_tools.is_empty() {
             return;
         }
-        timing.current = elapsed;
-        self.chat.replace_at(
-            index,
-            ChatItem::ToolCall {
+        let running = self
+            .live_tools
+            .iter()
+            .map(|(id, started)| (id.clone(), started.elapsed()))
+            .collect::<Vec<_>>();
+        for (id, elapsed) in running {
+            let Some(index) = self.chat.iter().position(
+                |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
+            ) else {
+                continue;
+            };
+            let Some(ChatItem::ToolCall {
                 id,
                 name,
                 arguments,
                 result,
                 is_error,
-                timing,
-            },
-        );
+                mut timing,
+            }) = self.chat.get(index).cloned()
+            else {
+                continue;
+            };
+            if timing.current == elapsed {
+                continue;
+            }
+            timing.current = elapsed;
+            self.chat.replace_at(
+                index,
+                ChatItem::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    result,
+                    is_error,
+                    timing,
+                },
+            );
+        }
     }
 
-    fn update_live_tool(&mut self, id: &str, delta: &str) {
+    fn update_live_tool(&mut self, live_id: &str, delta: &str) {
         let Some(index) = self.chat.iter().position(
-            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id),
+            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == live_id),
         ) else {
             return;
         };
@@ -547,9 +581,7 @@ impl App {
         else {
             return;
         };
-        if let Some((live_id, started)) = &self.live_tool_start
-            && live_id == &id
-        {
+        if let Some(started) = self.live_tools.get(live_id) {
             timing.current = started.elapsed();
         }
         result.push_str(delta);
@@ -576,6 +608,7 @@ impl App {
             self.push_chat(item);
             return;
         };
+        self.live_tools.remove(id);
         if let Some(index) = self.chat.iter().position(
             |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
         ) {
@@ -585,17 +618,6 @@ impl App {
                     body: format!("Session save failed: {error:#}"),
                     timing: Timing::new(0, 0),
                 });
-            }
-            let completed_id = match &item {
-                ChatItem::ToolCall { id, .. } => Some(id.clone()),
-                _ => None,
-            };
-            if self
-                .live_tool_start
-                .as_ref()
-                .is_some_and(|(id, _)| Some(id) == completed_id.as_ref())
-            {
-                self.live_tool_start = None;
             }
             self.chat.replace_at(index, item);
             self.clear_selection();
@@ -618,7 +640,6 @@ impl App {
         }
         self.stream_text.clear();
         self.stream_thinking.clear();
-        self.live_tool_start = None;
         self.clear_selection();
     }
 
@@ -695,6 +716,7 @@ impl App {
             self.steer_queue.clear();
             self.follow_up_queue.clear();
             self.pause_goal_after_interrupt();
+            self.abort_live_tools();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -825,6 +847,7 @@ impl App {
         self.harness.cancel();
         self.compaction = None;
         self.finish_streaming();
+        self.live_tools.clear();
         let items = session.chat_items_with_context();
         let model = session.model();
         let thinking = session.thinking_level();
@@ -2768,29 +2791,13 @@ impl App {
         } else if self.harness.is_running() {
             let text = self.stream_text.clone();
             let thinking = self.stream_thinking.clone();
-            let live_tool_id = self.live_tool_start.as_ref().map(|(id, _)| id.clone());
             self.harness.cancel();
             self.finish_streaming();
             self.tps.start_message();
             self.steer_queue.clear();
             self.follow_up_queue.clear();
             self.pause_goal_after_interrupt();
-            if let Some(id) = live_tool_id
-                && let Some(index) = self.chat.iter().position(
-                    |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
-                )
-                && let Some(tool) = self.chat.get(index).cloned()
-            {
-                let tool = mark_tool_aborted(tool);
-                if let Err(error) = self.session.append_message(tool.clone()) {
-                    self.chat.push(ChatItem::Error {
-                        source: "session".into(),
-                        body: format!("Session save failed: {error:#}"),
-                        timing: Timing::new(0, 0),
-                    });
-                }
-                self.chat.replace_at(index, tool);
-            }
+            self.abort_live_tools();
             if !thinking.trim().is_empty() {
                 self.push_chat(ChatItem::Thinking(crate::chat::Thinking::new(thinking)));
             }
@@ -5253,10 +5260,10 @@ mod tests {
             is_error: false,
             timing: Timing::new(0, 0),
         }]);
-        app.live_tool_start = Some((
+        app.live_tools.insert(
             "call_live".into(),
             std::time::Instant::now() - std::time::Duration::from_millis(1_234),
-        ));
+        );
         app.tick_live_tool();
         let timing = match &app.chat[0] {
             ChatItem::ToolCall { timing, .. } => *timing,
@@ -5272,11 +5279,93 @@ mod tests {
             is_error: false,
             timing: Timing::new(1_500, 1_500),
         });
-        assert!(app.live_tool_start.is_none());
+        assert!(app.live_tools.is_empty());
         assert!(matches!(
             &app.chat[0],
             ChatItem::ToolCall { timing, .. } if timing.current == std::time::Duration::from_millis(1_500)
         ));
+    }
+
+    #[test]
+    fn concurrent_live_tools_tick_and_complete_independently() {
+        let tool = |id: &str| ChatItem::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: String::new(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![tool("call_0"), tool("call_1")]);
+        let started = std::time::Instant::now() - std::time::Duration::from_millis(500);
+        app.live_tools.insert("call_0".into(), started);
+        app.live_tools.insert("call_1".into(), started);
+
+        app.tick_live_tool();
+        assert!(app.chat.iter().all(|item| {
+            matches!(item, ChatItem::ToolCall { timing, .. }
+                if timing.current >= std::time::Duration::from_millis(400))
+        }));
+
+        app.update_live_tool("call_1", "partial");
+        assert!(matches!(
+            &app.chat[1],
+            ChatItem::ToolCall { result, .. } if result == "partial"
+        ));
+
+        app.complete_live_tool(ChatItem::ToolCall {
+            id: "call_0".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: "done".into(),
+            is_error: false,
+            timing: Timing::new(900, 900),
+        });
+        assert_eq!(app.live_tools.len(), 1);
+        assert!(app.live_tools.contains_key("call_1"));
+
+        app.complete_live_tool(ChatItem::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: "also done".into(),
+            is_error: false,
+            timing: Timing::new(950, 950),
+        });
+        assert!(app.live_tools.is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_marks_every_live_tool_failed() {
+        let tool = |id: &str| ChatItem::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: "partial".into(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![tool("call_0"), tool("call_1")]);
+        let started = std::time::Instant::now();
+        app.live_tools.insert("call_0".into(), started);
+        app.live_tools.insert("call_1".into(), started);
+        app.harness = Box::new(RunningHarness { running: true });
+
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(app.live_tools.is_empty());
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| {
+                    matches!(item, ChatItem::ToolCall { is_error: true, result, .. }
+                        if result == "partial\nCommand aborted")
+                })
+                .count(),
+            2
+        );
     }
 
     #[test]

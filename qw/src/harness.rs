@@ -492,46 +492,68 @@ impl Harness for LiveHarness {
                             completion.thinking_signature.clone(),
                             completion.tool_calls.clone(),
                         ));
-                        for call in completion.tool_calls {
-                            let tool_started = Instant::now();
-                            let _ = sender.send(LiveEvent::ToolStart(ChatItem::ToolCall {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.clone(),
-                                result: String::new(),
-                                is_error: false,
-                                timing: Timing::new(0, 0),
-                            }));
-                            let output_sender = sender.clone();
-                            let output_id = call.id.clone();
-                            let mut on_output = move |delta: &str| {
-                                let _ = output_sender.send(LiveEvent::ToolOutput {
-                                    id: output_id.clone(),
-                                    delta: delta.to_owned(),
-                                });
+                        let tool_calls = completion.tool_calls;
+                        {
+                            let output_sender = Arc::new(Mutex::new(sender.clone()));
+                            let on_start = |index: usize| {
+                                let Some(call) = tool_calls.get(index) else {
+                                    return;
+                                };
+                                let _ = sender.send(LiveEvent::ToolStart(ChatItem::ToolCall {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.arguments.clone(),
+                                    result: String::new(),
+                                    is_error: false,
+                                    timing: Timing::new(0, 0),
+                                }));
                             };
-                            let result = crate::tools::execute_cancellable_streaming(
-                                &call,
+                            let on_output = |index: usize, delta: &str| {
+                                let Some(call) = tool_calls.get(index) else {
+                                    return;
+                                };
+                                if let Ok(output_sender) = output_sender.lock() {
+                                    let _ = output_sender.send(LiveEvent::ToolOutput {
+                                        id: call.id.clone(),
+                                        delta: delta.to_owned(),
+                                    });
+                                }
+                            };
+                            let mut on_complete =
+                                |index: usize,
+                                 result: &crate::tools::ToolResult,
+                                 elapsed: Duration| {
+                                    let Some(call) = tool_calls.get(index) else {
+                                        return;
+                                    };
+                                    let _ =
+                                        sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            arguments: call.arguments.clone(),
+                                            result: result.output.clone(),
+                                            is_error: result.is_error,
+                                            timing: Timing::new(
+                                                elapsed.as_millis() as u64,
+                                                elapsed.as_millis() as u64,
+                                            ),
+                                        }));
+                                    messages.push(ChatMessage::tool(
+                                        result.output.clone(),
+                                        call.id.clone(),
+                                    ));
+                                };
+                            crate::tools::execute_batch(
+                                &tool_calls,
                                 &environment,
                                 &worker_cancellation,
-                                &mut on_output,
+                                &on_start,
+                                &on_output,
+                                &mut on_complete,
                             );
-                            let elapsed = tool_started.elapsed();
-                            let _ = sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.clone(),
-                                result: result.output.clone(),
-                                is_error: result.is_error,
-                                timing: Timing::new(
-                                    elapsed.as_millis() as u64,
-                                    elapsed.as_millis() as u64,
-                                ),
-                            }));
-                            messages.push(ChatMessage::tool(result.output, call.id));
-                            if worker_cancellation.load(Ordering::Relaxed) {
-                                return;
-                            }
+                        }
+                        if worker_cancellation.load(Ordering::Relaxed) {
+                            return;
                         }
                         let queued = queue_state.lock().unwrap().take_steering();
                         inject_queued(queued, &mut messages, &sender);
@@ -1000,6 +1022,54 @@ mod tests {
         let messages = history_messages(&history, &model);
         assert!(messages[1].thinking.is_empty());
         assert!(messages[1].thinking_signature.is_none());
+    }
+
+    #[test]
+    fn history_replays_parallel_tool_calls_in_one_assistant_message() {
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "deepseek-v4.1-flash-1214".into(),
+            name: "DeepSeek".into(),
+            context_window: Some(128_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let history = [
+            ChatItem::User("check both".into()),
+            ChatItem::ToolCall {
+                id: "call_0".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+                result: "a".into(),
+                is_error: false,
+                timing: Timing::new(0, 0),
+            },
+            ChatItem::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                result: "b".into(),
+                is_error: false,
+                timing: Timing::new(0, 0),
+            },
+        ];
+        let messages = history_messages(&history, &model);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].tool_calls.len(), 2);
+        assert_eq!(messages[1].tool_calls[0].id, "call_0");
+        assert_eq!(messages[1].tool_calls[1].id, "call_1");
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_0"));
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
     }
 
     #[test]

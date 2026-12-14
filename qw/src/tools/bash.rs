@@ -37,10 +37,21 @@ impl Tool for Bash {
                 "timeout": {
                     "type": "number",
                     "description": "timeout in seconds (default: infinite)"
+                },
+                "parallel": {
+                    "type": "boolean",
+                    "description": "set true only when this command is independent of other calls in the same batch and safe to run concurrently; defaults to false (sequential)"
                 }
             },
             "required": ["command"]
         })
+    }
+
+    fn parallel_safe(&self, call: &ToolCall) -> bool {
+        serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .and_then(|arguments| arguments["parallel"].as_bool())
+            .unwrap_or(false)
     }
 
     fn execute(

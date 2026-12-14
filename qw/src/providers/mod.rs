@@ -2402,6 +2402,47 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_calls_are_parsed_and_replayed_together() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[
+                {"id":"call_0","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}},
+                {"id":"call_1","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}
+            ]}}]}"#,
+        )
+        .unwrap();
+        let calls = parse_tool_calls("chat-completions", &value);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[1].id, "call_1");
+
+        let tools = vec![ToolSpec {
+            name: "bash",
+            description: "run",
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let model = test_model("chat-completions");
+        let body = request_body(
+            "chat-completions",
+            &model,
+            &[
+                ChatMessage::assistant_tools("", calls.clone()),
+                ChatMessage::tool("one", "call_0"),
+                ChatMessage::tool("two", "call_1"),
+            ],
+            &tools,
+            Some("system prompt"),
+            "off",
+        )
+        .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "call_0");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "call_1");
+    }
+
+    #[test]
     fn tool_only_nonstream_response_is_not_rejected_before_tool_parsing() {
         let value: serde_json::Value = serde_json::from_str(
             r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","function":{"name":"bash","arguments":"{}"}}]}}]}"#,

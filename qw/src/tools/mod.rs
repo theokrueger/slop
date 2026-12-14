@@ -4,6 +4,7 @@ mod bash;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use crate::providers::{ToolCall, ToolSpec};
 
@@ -12,6 +13,13 @@ pub trait Tool: Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn parameters(&self) -> serde_json::Value;
+
+    /// Whether this specific call may run concurrently with other parallel
+    /// calls in the same batch. Defaults to unsafe (exclusive).
+    fn parallel_safe(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
     fn execute(
         &self,
         call: &ToolCall,
@@ -57,6 +65,99 @@ pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult
     execute_inner(call, environment, None, None)
 }
 
+/// Execute a batch of calls in call order, grouping consecutive parallel-safe
+/// calls (up to the next unsafe call) so each parallel group runs concurrently.
+pub(crate) fn execute_batch(
+    calls: &[ToolCall],
+    environment: &ToolEnvironment<'_>,
+    cancelled: &AtomicBool,
+    on_start: &dyn Fn(usize),
+    on_output: &(dyn Fn(usize, &str) + Sync),
+    on_complete: &mut dyn FnMut(usize, &ToolResult, Duration),
+) -> Vec<(ToolResult, Duration)> {
+    let mut results = Vec::with_capacity(calls.len());
+    let mut start = 0;
+    while start < calls.len() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let mut end = start;
+        while end < calls.len() && call_parallel_safe(&calls[end]) {
+            end += 1;
+        }
+        if end == start {
+            on_start(start);
+            let (result, elapsed) = run_one(calls, start, environment, cancelled, on_output);
+            on_complete(start, &result, elapsed);
+            results.push((result, elapsed));
+            start += 1;
+        } else {
+            if end - start == 1 {
+                on_start(start);
+                let (result, elapsed) = run_one(calls, start, environment, cancelled, on_output);
+                on_complete(start, &result, elapsed);
+                results.push((result, elapsed));
+            } else {
+                for index in start..end {
+                    on_start(index);
+                }
+                let group = std::thread::scope(|scope| {
+                    let handles = (start..end)
+                        .map(|index| {
+                            scope.spawn(move || {
+                                run_one(calls, index, environment, cancelled, on_output)
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap_or_else(|_| panic_result()))
+                        .collect::<Vec<_>>()
+                });
+                for (offset, (result, elapsed)) in group.into_iter().enumerate() {
+                    let index = start + offset;
+                    on_complete(index, &result, elapsed);
+                    results.push((result, elapsed));
+                }
+            }
+            start = end;
+        }
+    }
+    results
+}
+
+fn call_parallel_safe(call: &ToolCall) -> bool {
+    find(&call.name).is_some_and(|tool| tool.parallel_safe(call))
+}
+
+fn run_one(
+    calls: &[ToolCall],
+    index: usize,
+    environment: &ToolEnvironment<'_>,
+    cancelled: &AtomicBool,
+    on_output: &(dyn Fn(usize, &str) + Sync),
+) -> (ToolResult, Duration) {
+    let started = Instant::now();
+    let mut callback = |delta: &str| on_output(index, delta);
+    let result = execute_inner(
+        &calls[index],
+        environment,
+        Some(cancelled),
+        Some(&mut callback),
+    );
+    (result, started.elapsed())
+}
+
+fn panic_result() -> (ToolResult, Duration) {
+    (
+        ToolResult {
+            output: "Tool panicked".into(),
+            is_error: true,
+        },
+        Duration::ZERO,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn execute_cancellable(
     call: &ToolCall,
@@ -66,6 +167,7 @@ pub(crate) fn execute_cancellable(
     execute_inner(call, environment, Some(cancelled), None)
 }
 
+#[cfg(test)]
 pub(crate) fn execute_cancellable_streaming(
     call: &ToolCall,
     environment: &ToolEnvironment<'_>,
@@ -104,6 +206,102 @@ mod tests {
         assert!(TOOLS.iter().all(|tool| !tool.description().is_empty()));
         assert!(find("bash").is_some());
         assert!(find("missing").is_none());
+    }
+
+    fn bash_call(id: &str, command: &str, parallel: Option<bool>) -> ToolCall {
+        let mut arguments = serde_json::json!({ "command": command });
+        if let Some(parallel) = parallel {
+            arguments["parallel"] = serde_json::json!(parallel);
+        }
+        ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    fn run_batch(calls: &[ToolCall], directory: &Path) -> (Vec<(ToolResult, Duration)>, Duration) {
+        let environment = ToolEnvironment {
+            cwd: directory,
+            data_dir: directory,
+            session_id: "test",
+            session_file: None,
+            provider: "test",
+            model: "test",
+            thinking_level: "off",
+        };
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        let results = execute_batch(
+            calls,
+            &environment,
+            &cancelled,
+            &|_| {},
+            &|_, _| {},
+            &mut |_, _, _| {},
+        );
+        (results, started.elapsed())
+    }
+
+    #[test]
+    fn bash_parallel_flag_controls_parallel_safety() {
+        let bash = find("bash").unwrap();
+        assert_eq!(
+            bash.parameters()["properties"]["parallel"]["type"],
+            "boolean"
+        );
+        let default_call = bash_call("call", "true", None);
+        assert!(!bash.parallel_safe(&default_call));
+        let parallel_call = bash_call("call", "true", Some(true));
+        assert!(bash.parallel_safe(&parallel_call));
+    }
+
+    #[test]
+    fn parallel_bash_calls_run_concurrently_in_call_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = vec![
+            bash_call("call_0", "sleep 0.5", Some(true)),
+            bash_call("call_1", "sleep 0.5", Some(true)),
+        ];
+        let (results, elapsed) = run_batch(&calls, directory.path());
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(result, _)| !result.is_error));
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "two 0.5s parallel calls took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bash_calls_default_to_sequential() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = vec![
+            bash_call("call_0", "sleep 0.25", None),
+            bash_call("call_1", "sleep 0.25", None),
+        ];
+        let (results, elapsed) = run_batch(&calls, directory.path());
+        assert_eq!(results.len(), 2);
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "default calls should serialize, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unsafe_calls_barrier_later_parallel_groups() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = vec![
+            bash_call("call_0", "sleep 0.2; touch a_done", Some(true)),
+            bash_call("call_1", "sleep 0.2; touch b_done", Some(true)),
+            bash_call("call_2", "sleep 0.2; touch u_done", None),
+            bash_call("call_3", "test -f u_done", Some(true)),
+        ];
+        let (results, _) = run_batch(&calls, directory.path());
+        assert_eq!(results.len(), 4);
+        assert!(
+            !results[3].0.is_error,
+            "parallel call after an unsafe call ran before the barrier finished"
+        );
     }
 
     #[test]
