@@ -25,22 +25,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if area.is_empty() {
         return;
     }
-    if let Some(view) = &mut app.tree_view {
-        draw_tree(frame, area, view, theme);
-        return;
-    }
-    if let Some(view) = &app.provider_view {
-        draw_providers(frame, area, view, theme);
-        return;
-    }
-    if let Some(view) = &app.session_view {
-        draw_sessions(frame, area, view, app.session.file(), theme);
-        return;
-    }
-    if let Some(view) = &app.branch_view {
-        draw_branches(frame, area, view, theme);
-        return;
-    }
+
+    // Modal screens render over the chat area so the status bar and prompt
+    // stay visible for context.
+    let modal = app.tree_view.is_some()
+        || app.provider_view.is_some()
+        || app.session_view.is_some()
+        || app.branch_view.is_some();
 
     frame.render_widget(
         Block::default().style(Style::default().fg(theme.fg).bg(theme.bg)),
@@ -59,7 +50,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         .max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
     let status_height = 1;
-    let menu = app.menu().cloned();
+    let menu = if modal { None } else { app.menu().cloned() };
     let menu_height = menu.as_ref().map_or(0, |menu| {
         (menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16
     });
@@ -97,7 +88,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     let status_area = areas[areas.len() - 2];
     let prompt_area = areas[areas.len() - 1];
 
-    draw_chat(frame, chat_area, app, theme);
+    if modal {
+        if let Some(view) = &mut app.tree_view {
+            draw_tree(frame, chat_area, view, theme);
+        } else if let Some(view) = &app.provider_view {
+            draw_providers(frame, chat_area, view, theme);
+        } else if let Some(view) = &app.session_view {
+            draw_sessions(frame, chat_area, view, app.session.file(), theme);
+        } else if let Some(view) = &app.branch_view {
+            draw_branches(frame, chat_area, view, theme);
+        }
+    } else {
+        draw_chat(frame, chat_area, app, theme);
+    }
     if let (Some(menu_area), Some(menu)) = (menu_area, menu.as_ref()) {
         draw_menu(frame, menu_area, menu, theme);
     }
@@ -105,9 +108,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         draw_queued(frame, queue_area, &queued, theme);
     }
     draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
-    // Keep the query overlay on the chat row, above any queued-message lines.
-    draw_query_indicator(frame, queue_area.unwrap_or(status_area), app, theme);
-    draw_prompt(frame, prompt_area, &wrapped, theme, app.cursor_visible());
+    if !modal {
+        // Keep the query overlay on the chat row, above any queued-message lines.
+        draw_query_indicator(frame, queue_area.unwrap_or(status_area), app, theme);
+    }
+    draw_prompt(
+        frame,
+        prompt_area,
+        &wrapped,
+        theme,
+        app.cursor_visible() && !modal,
+    );
 }
 
 fn draw_sessions(
@@ -117,7 +128,6 @@ fn draw_sessions(
     current: Option<&std::path::Path>,
     theme: &Theme,
 ) {
-    frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     let scope = if view.all { "all" } else { "current folder" };
@@ -228,7 +238,6 @@ fn draw_sessions(
 }
 
 fn draw_branches(frame: &mut Frame<'_>, area: Rect, view: &BranchView, theme: &Theme) {
-    frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     let title = "branch at prompt";
@@ -310,7 +319,6 @@ fn draw_branches(frame: &mut Frame<'_>, area: Rect, view: &BranchView, theme: &T
 }
 
 fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme: &Theme) {
-    frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     frame.render_widget(
@@ -460,7 +468,6 @@ fn cache_age(fetched_at: u64) -> String {
 }
 
 fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &Theme) {
-    frame.buffer_mut().reset();
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     let selected = view.selected.min(view.entries.len().saturating_sub(1));
@@ -892,6 +899,9 @@ fn extend_chat_layout(
     let mut previous_was_model = layout.last_was_model;
     for (item_index, item) in chat.iter().enumerate().skip(start_index) {
         let show_tool_content = tool_content_expanded(item_index);
+        if matches!(item, ChatItem::Context(_)) {
+            continue;
+        }
         if !show_thinking && matches!(item, ChatItem::Thinking(_)) {
             continue;
         }
@@ -1080,43 +1090,27 @@ fn sticky_user_line(ranges: &[ItemRange], visible_start: usize) -> Option<&str> 
         .and_then(|index| ranges[index].user_first_line.as_deref())
 }
 
+/// The numeric field is always five characters wide, with the decimal places
+/// selected from the integer magnitude (for example `0.000`, `12.34`, ` 1234`).
 fn format_tps(value: f64) -> String {
-    if !value.is_finite() || value == 0.0 {
-        return "0TPS".to_owned();
+    if !value.is_finite() {
+        return "0.000TPS".to_owned();
     }
-
-    let exponent = value.abs().log10().floor() as i32;
-    let formatted = if !(-3..4).contains(&exponent) {
-        trim_decimal_zeros(&format!("{value:.3e}"))
+    let value = value.clamp(0.0, 99_999.0);
+    let integer_digits = if value < 1.0 {
+        1
     } else {
-        let decimal_places = (3 - exponent).max(0) as usize;
-        let formatted = trim_decimal_zeros(&format!("{value:.decimal_places$}"));
-        // Rounding at a decade boundary can add a digit (for example,
-        // 9999.9 becoming 10000), so switch to scientific notation.
-        if !formatted.contains('.') && formatted.len() > 4 {
-            trim_decimal_zeros(&format!("{value:.3e}"))
-        } else {
-            formatted
+        value.log10().floor() as usize + 1
+    };
+    let mut decimals = 4usize.saturating_sub(integer_digits).min(3);
+    let formatted = loop {
+        let formatted = format!("{value:.decimals$}");
+        if formatted.len() <= 5 || decimals == 0 {
+            break formatted;
         }
+        decimals -= 1;
     };
-    format!("{formatted}TPS")
-}
-
-fn trim_decimal_zeros(value: &str) -> String {
-    let (mantissa, exponent) = value
-        .split_once('e')
-        .map_or((value, None), |(mantissa, exponent)| {
-            (mantissa, Some(exponent))
-        });
-    let mantissa = if mantissa.contains('.') {
-        mantissa.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        mantissa
-    };
-    exponent.map_or_else(
-        || mantissa.to_owned(),
-        |exponent| format!("{mantissa}e{exponent}"),
-    )
+    format!("{formatted:>5}TPS")
 }
 
 fn draw_status(
@@ -1141,7 +1135,7 @@ fn draw_status(
     frame.render_widget(Block::default().style(normal), area);
 
     let spinner = match status.state {
-        SessionState::Working | SessionState::Compacting => {
+        SessionState::Working | SessionState::Compacting | SessionState::Evaluating => {
             SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()]
         }
         SessionState::New | SessionState::Done => " ",
@@ -1160,8 +1154,17 @@ fn draw_status(
         0.0
     };
     let cost = format!("${cost_value:.3} ");
-    let left_width =
-        session.width() + project.width() + context.width() + speed.width() + cost.width();
+    let modes = if status.active_modes.is_empty() {
+        String::new()
+    } else {
+        format!("({}) ", status.active_modes.join(" "))
+    };
+    let left_width = session.width()
+        + project.width()
+        + context.width()
+        + speed.width()
+        + cost.width()
+        + modes.width();
     let left = Paragraph::new(Line::from(vec![
         Span::styled(session, normal),
         Span::styled(project, project_style),
@@ -1169,6 +1172,7 @@ fn draw_status(
         Span::styled(context, normal),
         Span::styled(speed, normal),
         Span::styled(cost, normal),
+        Span::styled(modes, normal),
     ]))
     .style(normal);
 
@@ -1221,28 +1225,10 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     frame.render_widget(
-        Paragraph::new(match menu.kind {
-            crate::menu::MenuKind::Models => {
-                "models | ctrl+h hide/show | alt+h hidden | ctrl+s default"
-            }
-            kind => kind.title(),
-        })
-        .style(Style::default().fg(theme.fg).bg(theme.status_bg)),
+        Paragraph::new(menu.header()).style(Style::default().fg(theme.fg).bg(theme.status_bg)),
         Rect { height: 1, ..area },
     );
-    let model_menu = menu.kind == crate::menu::MenuKind::Models;
-    let command_menu = menu.kind == crate::menu::MenuKind::Commands;
-    let name_width = if model_menu || command_menu {
-        menu.items
-            .iter()
-            .map(|item| item.label.width())
-            .max()
-            .unwrap_or(1)
-            .min((area.width as usize).saturating_sub(16))
-            .max(1)
-    } else {
-        0
-    };
+    let name_width = menu.primary_width(area.width);
     let selected = menu.selected_index();
     let visible = area.height.saturating_sub(1) as usize;
     let start = selected
@@ -1257,20 +1243,12 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
         let style = Style::default().fg(theme.fg).bg(background);
         let name_style = Style::default().fg(theme.menu_command).bg(background);
         let marker = if index == selected { "> " } else { "  " };
-        let spans = if model_menu || command_menu {
-            vec![
-                Span::styled(marker, style),
-                Span::styled(model_name_cell(&item.label, name_width), name_style),
-                Span::styled("  ", style),
-                Span::styled(item.description.clone(), style),
-            ]
-        } else {
-            vec![
-                Span::styled(marker, style),
-                Span::styled(item.label.clone(), name_style),
-                Span::styled(format!("  {}", item.description), style),
-            ]
-        };
+        let spans = vec![
+            Span::styled(marker, style),
+            Span::styled(menu.primary_cell(&item.label, name_width), name_style),
+            Span::styled("  ", style),
+            Span::styled(item.description.clone(), style),
+        ];
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(style),
             Rect {
@@ -1280,31 +1258,6 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
             },
         );
     }
-}
-
-fn model_name_cell(label: &str, width: usize) -> String {
-    if label.width() <= width {
-        return format!("{label}{}", " ".repeat(width - label.width()));
-    }
-    if width == 0 {
-        return String::new();
-    }
-    if width == 1 {
-        return "…".to_owned();
-    }
-    let mut cell = String::new();
-    let mut used = 0;
-    for grapheme in label.graphemes(true) {
-        let grapheme_width = grapheme.width();
-        if used + grapheme_width > width - 1 {
-            break;
-        }
-        cell.push_str(grapheme);
-        used += grapheme_width;
-    }
-    cell.push('…');
-    cell.push_str(&" ".repeat(width - used - 1));
-    cell
 }
 
 fn draw_prompt(
@@ -1407,13 +1360,6 @@ mod tests {
     }
 
     #[test]
-    fn model_name_cells_pad_and_ellipsize_by_terminal_width() {
-        assert_eq!(model_name_cell("GPT-4", 8), "GPT-4   ");
-        assert_eq!(model_name_cell("模型 name", 7), "模型 n…");
-        assert_eq!(model_name_cell("a long model", 1), "…");
-    }
-
-    #[test]
     fn status_clamps_negative_and_negative_zero_cost() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -1463,6 +1409,13 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert!(row(&terminal, 4).contains("comp"));
+
+        app.status.state = SessionState::Evaluating;
+        app.advance_spinner();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).contains("eval"));
     }
 
     #[test]
@@ -1482,7 +1435,7 @@ mod tests {
             .unwrap();
 
         let status = row(&terminal, 4);
-        assert!(status.starts_with("  new   slop/qw 42.19%/130k 42.8TPS $0.137 "));
+        assert!(status.starts_with("  new   slop/qw 42.19%/130k 42.80TPS $0.137 "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
         let project_cell = terminal.backend().buffer().cell((8, 4)).unwrap();
         assert_eq!(project_cell.fg, theme.fg);
@@ -1777,6 +1730,21 @@ mod tests {
     }
 
     #[test]
+    fn active_modes_render_after_cost() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.status.cost_usd = 0.137;
+        app.status.active_modes = vec!["goal", "vthink", "vtools"];
+        let backend = TestBackend::new(100, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 4).contains("$0.137 (goal vthink vtools) "));
+    }
+
+    #[test]
     fn queued_messages_render_above_the_status_bar() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -1793,17 +1761,29 @@ mod tests {
         assert!(screen.contains("Steering: do this"));
         assert!(screen.contains("Follow-up: then that"));
         // The status bar stays on the last row above the prompt.
-        assert!(rows[6].contains("0TPS"));
+        assert!(rows[6].contains("0.000TPS"));
     }
 
     #[test]
-    fn tps_is_compact_and_limited_to_four_significant_figures() {
-        assert_eq!(format_tps(42.8), "42.8TPS");
-        assert_eq!(format_tps(1_234.56), "1235TPS");
-        assert_eq!(format_tps(0.123_456), "0.1235TPS");
-        assert_eq!(format_tps(12_345.6), "1.235e4TPS");
-        assert_eq!(format_tps(9_999.9), "1e4TPS");
-        assert_eq!(format_tps(0.0), "0TPS");
+    fn tps_numeric_field_is_always_five_characters() {
+        assert_eq!(format_tps(0.0), "0.000TPS");
+        assert_eq!(format_tps(123.0), "123.0TPS");
+        assert_eq!(format_tps(1_234.0), " 1234TPS");
+        assert_eq!(format_tps(12.34), "12.34TPS");
+        assert_eq!(format_tps(42.8), "42.80TPS");
+        assert_eq!(format_tps(1_234.56), " 1235TPS");
+        assert_eq!(format_tps(0.123_456), "0.123TPS");
+        assert_eq!(format_tps(12_345.6), "12346TPS");
+        assert_eq!(format_tps(9_999.9), "10000TPS");
+        assert_eq!(format_tps(-5.0), "0.000TPS");
+        assert_eq!(format_tps(f64::INFINITY), "0.000TPS");
+        assert_eq!(format_tps(1_000_000.0), "99999TPS");
+
+        for value in [0.0, 123.0, 1_234.0, 12.34, 42.8, 9_999.9, 99_999.0] {
+            let meter = format_tps(value);
+            let numeric = meter.strip_suffix("TPS").unwrap();
+            assert_eq!(numeric.len(), 5, "{meter}");
+        }
     }
 
     #[test]
@@ -2513,7 +2493,9 @@ third"
         assert!(row(&terminal, 0).contains("branch at prompt"));
         assert!(row(&terminal, 1).contains("first prompt"));
         assert!(row(&terminal, 2).contains("second prompt"));
-        assert!(row(&terminal, 9).contains("enter branch"));
+        assert!(row(&terminal, 7).contains("enter branch"));
+        assert!(row(&terminal, 8).contains("TPS"));
+        assert!(row(&terminal, 9).starts_with("> "));
     }
 
     #[test]
@@ -2540,7 +2522,9 @@ third"
         assert!(row(&terminal, 0).contains("resume session (current folder)"));
         assert!(row(&terminal, 1).contains("saved session"));
         assert!(row(&terminal, 1).contains("1 msgs"));
-        assert!(row(&terminal, 9).contains("enter resume"));
+        assert!(row(&terminal, 7).contains("enter resume"));
+        assert!(row(&terminal, 8).contains("TPS"));
+        assert!(row(&terminal, 9).starts_with("> "));
     }
 
     #[test]
@@ -2563,7 +2547,9 @@ third"
         assert!(row(&terminal, 3).contains("OpenAI Plan"));
         assert!(row(&terminal, 4).contains("OpenCode Go"));
         assert!(row(&terminal, 5).contains("OpenRouter"));
-        assert!(row(&terminal, 9).contains("refresh"));
+        assert!(row(&terminal, 7).contains("refresh"));
+        assert!(row(&terminal, 8).contains("TPS"));
+        assert!(row(&terminal, 9).starts_with("> "));
 
         app.provider_view.as_mut().unwrap().selected = 1;
         app.handle_event(Event::Key(KeyEvent::new(
@@ -2574,8 +2560,8 @@ third"
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 8).contains("api key: ******"));
-        assert!(row(&terminal, 9).contains("enter save"));
+        assert!(row(&terminal, 6).contains("api key: ******"));
+        assert!(row(&terminal, 7).contains("enter save"));
     }
 
     #[test]
@@ -2630,6 +2616,8 @@ third"
                 .modifier
                 .contains(Modifier::BOLD)
         );
+        assert!(row(&terminal, 6).contains("TPS"));
+        assert!(row(&terminal, 7).starts_with("> "));
     }
 
     #[test]
@@ -2762,8 +2750,29 @@ third"
 
         assert_eq!(row(&terminal, 3).trim(), "commands");
         assert!(row(&terminal, 4).contains("branch"));
-        assert!(row(&terminal, 13).contains("retry"));
-        assert!(!row(&terminal, 14).contains("tree"));
+        assert!(row(&terminal, 13).contains("resume"));
+        assert!(!row(&terminal, 14).contains("retry"));
+    }
+
+    #[test]
+    fn argument_menu_renders_subcommands_with_descriptions() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let screen = (0..12)
+            .map(|y| row(&terminal, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("arguments"));
+        assert!(screen.contains("status"));
+        assert!(screen.contains("Pause the goal evaluation loop"));
+        assert!(screen.contains("<goal>"));
     }
 
     #[test]
@@ -2783,10 +2792,34 @@ third"
             .unwrap();
 
         assert_eq!(row(&terminal, 8).trim(), "files");
-        assert!(row(&terminal, 9).contains("main.rs"));
+        assert!(row(&terminal, 9).contains("main.rs  src/main.rs"));
         let label = terminal.backend().buffer().cell((2, 9)).unwrap();
         assert_eq!(label.fg, theme.menu_command);
         assert_eq!(label.bg, theme.menu_selection);
+    }
+
+    #[test]
+    fn hidden_context_items_are_not_rendered() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::User("visible prompt".into()),
+            ChatItem::Context("synthetic goal prompt".into()),
+            ChatItem::Assistant("answer".into()),
+        ]);
+        let backend = TestBackend::new(60, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let screen = (0..8)
+            .map(|y| row(&terminal, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("visible prompt"));
+        assert!(screen.contains("answer"));
+        assert!(!screen.contains("synthetic goal prompt"));
     }
 
     #[test]

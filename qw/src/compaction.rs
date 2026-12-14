@@ -260,7 +260,9 @@ pub fn serialize_conversation(items: &[ChatItem]) -> String {
     let mut parts = Vec::new();
     for item in items {
         match item {
-            ChatItem::User(text) => parts.push(format!("[User]: {text}")),
+            ChatItem::User(text) | ChatItem::Context(text) => {
+                parts.push(format!("[User]: {text}"));
+            }
             ChatItem::Assistant(text) => {
                 if text.trim().is_empty() {
                     continue;

@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::commands;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::commands::{self, ArgKind};
 use crate::providers::{self, ModelChoice, ModelVisibility};
 
 const MAX_RESULTS: usize = 100;
@@ -16,6 +19,7 @@ const MAX_SUGGESTIONS: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     Commands,
+    Arguments,
     Files,
     Models,
 }
@@ -24,6 +28,7 @@ impl MenuKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Commands => "commands",
+            Self::Arguments => "arguments",
             Self::Files => "files",
             Self::Models => "models",
         }
@@ -33,6 +38,11 @@ impl MenuKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     Command(&'static str),
+    Argument {
+        command: &'static str,
+        value: String,
+        placeholder: bool,
+    },
     InsertFile {
         start: usize,
         value: String,
@@ -72,6 +82,45 @@ impl Menu {
         }
         Some(Self {
             kind: MenuKind::Files,
+            items,
+            selected: 0,
+        })
+    }
+
+    /// Build the menu for text that starts with `/`: command names while the
+    /// command is being typed, then that command's argument tree.
+    pub fn slash(text: &str, cursor: usize) -> Option<Self> {
+        let rest = text.strip_prefix('/')?;
+        let cursor = cursor.min(text.len());
+        let name_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..name_len];
+        let name_end = 1 + name_len;
+        if name.is_empty() || cursor <= name_end {
+            return Self::commands(text);
+        }
+        let command = commands::find(name)?;
+        Self::arguments(command.name(), &text[name_end..cursor])
+    }
+
+    /// Build a menu for the current argument token of `command`.
+    pub fn arguments(command: &'static str, args: &str) -> Option<Self> {
+        let items = commands::argument_completions(command, args)
+            .into_iter()
+            .map(|completion| MenuItem {
+                label: completion.value.to_owned(),
+                description: completion.description.to_owned(),
+                action: MenuAction::Argument {
+                    command,
+                    value: completion.value.to_owned(),
+                    placeholder: completion.kind == ArgKind::Placeholder,
+                },
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kind: MenuKind::Arguments,
             items,
             selected: 0,
         })
@@ -181,6 +230,31 @@ impl Menu {
         })
     }
 
+    /// Header line shared by every menu. Only the models menu adds help.
+    pub fn header(&self) -> &'static str {
+        match self.kind {
+            MenuKind::Models => "models | ctrl+h hide/show | alt+h hidden | ctrl+s default",
+            kind => kind.title(),
+        }
+    }
+
+    /// Width of the primary column for a menu rendered in `available` cells.
+    pub fn primary_width(&self, available: u16) -> u16 {
+        let cap = (available as usize).saturating_sub(16).max(1);
+        let width = self
+            .items
+            .iter()
+            .map(|item| item.label.width())
+            .max()
+            .unwrap_or(1);
+        width.min(cap).max(1) as u16
+    }
+
+    /// Pad or ellipsize a primary-column cell to `width`.
+    pub fn primary_cell(&self, label: &str, width: u16) -> String {
+        menu_cell(label, width as usize)
+    }
+
     pub fn selected_index(&self) -> usize {
         self.selected
     }
@@ -190,8 +264,20 @@ impl Menu {
         self.selected = index.min(self.items.len().saturating_sub(1));
     }
 
+    pub fn select_first(&mut self) {
+        self.select_index(0);
+    }
+
+    pub fn select_last(&mut self) {
+        self.select_index(self.items.len().saturating_sub(1));
+    }
+
     pub fn selected_item(&self) -> Option<&MenuItem> {
         self.items.get(self.selected)
+    }
+
+    pub fn selected_action(&self) -> Option<MenuAction> {
+        self.selected_item().map(|item| item.action.clone())
     }
 
     pub fn select(&mut self, forward: bool) {
@@ -450,6 +536,31 @@ fn file_item(scope: &SearchScope, entry: &FileEntry, context: &FileContext) -> M
             cursor_back: usize::from(entry.is_dir && needs_quotes),
         },
     }
+}
+
+fn menu_cell(label: &str, width: usize) -> String {
+    if label.width() <= width {
+        return format!("{label}{}", " ".repeat(width - label.width()));
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_owned();
+    }
+    let mut cell = String::new();
+    let mut used = 0;
+    for grapheme in label.graphemes(true) {
+        let grapheme_width = grapheme.width();
+        if used + grapheme_width > width - 1 {
+            break;
+        }
+        cell.push_str(grapheme);
+        used += grapheme_width;
+    }
+    cell.push('…');
+    cell.push_str(&" ".repeat(width - used - 1));
+    cell
 }
 
 fn depth(path: &str) -> usize {
@@ -741,5 +852,34 @@ mod tests {
         assert_eq!(menu.kind, MenuKind::Commands);
         assert_eq!(menu.items[0].label, "tree");
         assert!(Menu::build("/tr", 3, Path::new(".")).is_none());
+    }
+
+    #[test]
+    fn primary_cells_pad_and_ellipsize_for_every_menu_kind() {
+        assert_eq!(menu_cell("GPT-4", 8), "GPT-4   ");
+        assert_eq!(menu_cell("模型 name", 7), "模型 n…");
+        assert_eq!(menu_cell("a long model", 1), "…");
+    }
+
+    #[test]
+    fn primary_width_is_shared_and_capped_for_the_secondary_column() {
+        let menu = Menu::commands("").unwrap();
+        let widest = menu
+            .items
+            .iter()
+            .map(|item| item.label.width())
+            .max()
+            .unwrap();
+        assert_eq!(menu.primary_width(200) as usize, widest);
+        assert_eq!(menu.primary_width(20), 4);
+    }
+
+    #[test]
+    fn first_and_last_selection_jump_to_the_edges() {
+        let mut menu = Menu::commands("").unwrap();
+        menu.select_last();
+        assert_eq!(menu.selected_index(), menu.items.len() - 1);
+        menu.select_first();
+        assert_eq!(menu.selected_index(), 0);
     }
 }

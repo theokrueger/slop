@@ -253,6 +253,7 @@ impl TreeView {
 
     fn is_hidden(&self, node: &SessionTreeNode) -> bool {
         node.entry.kind == "usage"
+            || node.entry.kind == "context"
             || matches!(node.entry.message, Some(ChatItem::Thinking(_)))
             || matches!(
                 node.entry.kind.as_str(),
@@ -357,6 +358,7 @@ fn mark_containing_active(
 fn entry_kind(entry: &SessionEntry) -> TreeEntryKind {
     match &entry.message {
         Some(ChatItem::User(_)) => TreeEntryKind::User,
+        Some(ChatItem::Context(_)) => TreeEntryKind::Other,
         Some(ChatItem::Assistant(_)) => TreeEntryKind::Assistant,
         Some(ChatItem::ToolCall { .. }) => TreeEntryKind::Tool,
         Some(ChatItem::Thinking(_)) => TreeEntryKind::Thinking,
@@ -381,7 +383,9 @@ fn preview(entry: &SessionEntry) -> String {
             .to_owned()
     };
     match &entry.message {
-        Some(ChatItem::User(text) | ChatItem::Assistant(text)) => first_line(text),
+        Some(ChatItem::User(text) | ChatItem::Assistant(text) | ChatItem::Context(text)) => {
+            first_line(text)
+        }
         Some(ChatItem::Thinking(thinking)) => first_line(&thinking.text),
         Some(ChatItem::System { body, .. }) | Some(ChatItem::Error { body, .. }) => {
             first_line(body)

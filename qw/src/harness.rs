@@ -3,9 +3,9 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::chat::{ChatItem, Thinking, Timing};
@@ -16,6 +16,7 @@ pub enum SessionState {
     New,
     Working,
     Compacting,
+    Evaluating,
     Done,
 }
 
@@ -25,6 +26,7 @@ impl SessionState {
             Self::New => "new",
             Self::Working => "work",
             Self::Compacting => "comp",
+            Self::Evaluating => "eval",
             Self::Done => "done",
         }
     }
@@ -50,6 +52,8 @@ pub struct Status {
     pub cache_missed_cost: f64,
     pub model: String,
     pub thinking_level: String,
+    /// Enabled modes shown after the cost (for example `["goal"]`).
+    pub active_modes: Vec<&'static str>,
 }
 
 impl Status {
@@ -70,6 +74,7 @@ impl Status {
             cache_missed_cost: 0.0,
             model: "no model".to_owned(),
             thinking_level: "medium".to_owned(),
+            active_modes: Vec::new(),
         }
     }
 
@@ -132,6 +137,62 @@ pub enum QueueKind {
 struct QueuedMessage {
     kind: QueueKind,
     text: String,
+    sequence: u64,
+}
+
+/// Pending mid-run messages shared by the UI and the worker. The worker drains
+/// steering together and follow-ups one at a time; the UI can retract the most
+/// recently queued message before it is delivered.
+#[derive(Debug, Default)]
+struct PendingQueues {
+    steering: VecDeque<QueuedMessage>,
+    follow_ups: VecDeque<QueuedMessage>,
+    next_sequence: u64,
+}
+
+impl PendingQueues {
+    fn enqueue(&mut self, kind: QueueKind, text: String) {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let message = QueuedMessage {
+            kind,
+            text,
+            sequence,
+        };
+        match kind {
+            QueueKind::Steer => self.steering.push_back(message),
+            QueueKind::FollowUp => self.follow_ups.push_back(message),
+        }
+    }
+
+    fn take_steering(&mut self) -> Vec<QueuedMessage> {
+        self.steering.drain(..).collect()
+    }
+
+    fn take_follow_up(&mut self) -> Option<QueuedMessage> {
+        self.follow_ups.pop_front()
+    }
+
+    fn take_stop_messages(&mut self) -> Vec<QueuedMessage> {
+        let steering = self.take_steering();
+        if !steering.is_empty() {
+            return steering;
+        }
+        self.take_follow_up().into_iter().collect()
+    }
+
+    fn pop_most_recent(&mut self) -> Option<QueuedMessage> {
+        match (
+            self.steering.back().map(|message| message.sequence),
+            self.follow_ups.back().map(|message| message.sequence),
+        ) {
+            (Some(steering), Some(follow_up)) if steering > follow_up => self.steering.pop_back(),
+            (Some(_), Some(_)) => self.follow_ups.pop_back(),
+            (Some(_), None) => self.steering.pop_back(),
+            (None, Some(_)) => self.follow_ups.pop_back(),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +274,12 @@ pub trait Harness: Debug {
     fn follow_up(&mut self, _prompt: &str) -> bool {
         false
     }
+
+    /// Remove and return the most recently queued message, if it has not been
+    /// delivered yet.
+    fn unqueue_last(&mut self) -> Option<(QueueKind, String)> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -267,7 +334,7 @@ pub struct LiveHarness {
     receiver: Option<Receiver<LiveEvent>>,
     pending: Option<(LiveRun, Duration, Option<ModelChoice>)>,
     cancellation: Option<Arc<AtomicBool>>,
-    queue: Option<mpsc::Sender<QueuedMessage>>,
+    queue: Option<Arc<Mutex<PendingQueues>>>,
 }
 
 impl Harness for LiveHarness {
@@ -303,8 +370,8 @@ impl Harness for LiveHarness {
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
         let (sender, receiver) = mpsc::channel();
-        let (queue_sender, queue_receiver) = mpsc::channel();
-        self.queue = Some(queue_sender);
+        let queue_state = Arc::new(Mutex::new(PendingQueues::default()));
+        self.queue = Some(Arc::clone(&queue_state));
         let cancellation = Arc::new(AtomicBool::new(false));
         let worker_cancellation = Arc::clone(&cancellation);
         self.cancellation = Some(cancellation);
@@ -312,7 +379,6 @@ impl Harness for LiveHarness {
             let started = Instant::now();
             let mut messages = messages;
             let mut items = Vec::new();
-            let mut follow_ups = VecDeque::new();
             let mut tool_rounds = 0;
             let mut usage = providers::Usage::default();
             let specifications = crate::tools::specs();
@@ -374,7 +440,7 @@ impl Harness for LiveHarness {
                         if completion.tool_calls.is_empty() {
                             // The agent would stop here. Steering wins; otherwise
                             // take exactly one follow-up and let it run.
-                            let queued = take_stop_messages(&queue_receiver, &mut follow_ups);
+                            let queued = queue_state.lock().unwrap().take_stop_messages();
                             if queued.is_empty() {
                                 if !completion.thinking.trim().is_empty() {
                                     items.push(ChatItem::Thinking(Thinking::with_replay(
@@ -467,7 +533,7 @@ impl Harness for LiveHarness {
                                 return;
                             }
                         }
-                        let queued = take_steering(&queue_receiver, &mut follow_ups);
+                        let queued = queue_state.lock().unwrap().take_steering();
                         inject_queued(queued, &mut messages, &sender);
                     }
                     Err(error) => {
@@ -573,6 +639,12 @@ impl Harness for LiveHarness {
         self.send_queued(QueueKind::FollowUp, prompt)
     }
 
+    fn unqueue_last(&mut self) -> Option<(QueueKind, String)> {
+        let queue = self.queue.as_ref()?;
+        let message = queue.lock().unwrap().pop_most_recent()?;
+        Some((message.kind, message.text))
+    }
+
     fn is_running(&self) -> bool {
         self.running
     }
@@ -587,12 +659,8 @@ impl LiveHarness {
         let Some(queue) = self.queue.as_ref() else {
             return false;
         };
-        queue
-            .send(QueuedMessage {
-                kind,
-                text: prompt.to_owned(),
-            })
-            .is_ok()
+        queue.lock().unwrap().enqueue(kind, prompt.to_owned());
+        true
     }
 }
 
@@ -634,36 +702,6 @@ fn emit_completion_items(
     }
 }
 
-/// Drain steering messages and stash follow-ups for the next stop.
-fn take_steering(
-    receiver: &Receiver<QueuedMessage>,
-    follow_ups: &mut VecDeque<QueuedMessage>,
-) -> Vec<QueuedMessage> {
-    let mut steering = Vec::new();
-    while let Ok(message) = receiver.try_recv() {
-        match message.kind {
-            QueueKind::Steer => steering.push(message),
-            QueueKind::FollowUp => follow_ups.push_back(message),
-        }
-    }
-    steering
-}
-
-/// Messages to inject when the agent would otherwise stop: every queued
-/// steering message, or exactly one follow-up.
-fn take_stop_messages(
-    receiver: &Receiver<QueuedMessage>,
-    follow_ups: &mut VecDeque<QueuedMessage>,
-) -> Vec<QueuedMessage> {
-    let mut queued = take_steering(receiver, follow_ups);
-    if queued.is_empty()
-        && let Some(message) = follow_ups.pop_front()
-    {
-        queued.push(message);
-    }
-    queued
-}
-
 /// Append queued user messages to the conversation and tell the UI to show
 /// them as delivered.
 fn inject_queued(
@@ -701,7 +739,7 @@ fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec<ChatMessag
                 }
                 index += 1;
             }
-            ChatItem::User(text) => {
+            ChatItem::User(text) | ChatItem::Context(text) => {
                 pending_thinking.clear();
                 pending_signature = None;
                 messages.push(ChatMessage::user(text.clone()));
@@ -813,21 +851,12 @@ mod tests {
 
     #[test]
     fn steering_drains_all_and_follow_ups_wait_for_stops() {
-        let (sender, receiver) = mpsc::channel();
-        for (kind, text) in [
-            (QueueKind::Steer, "first"),
-            (QueueKind::FollowUp, "later"),
-            (QueueKind::Steer, "second"),
-        ] {
-            sender
-                .send(QueuedMessage {
-                    kind,
-                    text: text.into(),
-                })
-                .unwrap();
-        }
-        let mut follow_ups = VecDeque::new();
-        let steering = take_steering(&receiver, &mut follow_ups);
+        let mut queues = PendingQueues::default();
+        queues.enqueue(QueueKind::Steer, "first".into());
+        queues.enqueue(QueueKind::FollowUp, "later".into());
+        queues.enqueue(QueueKind::Steer, "second".into());
+
+        let steering = queues.take_steering();
         assert_eq!(
             steering
                 .iter()
@@ -835,41 +864,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second"]
         );
-        assert_eq!(follow_ups.len(), 1);
-        assert_eq!(follow_ups.pop_front().unwrap().text, "later");
-        assert!(follow_ups.is_empty());
+        assert_eq!(queues.take_follow_up().unwrap().text, "later");
+        assert!(queues.take_follow_up().is_none());
     }
 
     #[test]
     fn stop_takes_all_steering_then_one_follow_up_per_stop() {
-        let (sender, receiver) = mpsc::channel();
-        let mut follow_ups = VecDeque::new();
-        for (kind, text) in [
-            (QueueKind::FollowUp, "later one"),
-            (QueueKind::FollowUp, "later two"),
-            (QueueKind::Steer, "steer"),
-        ] {
-            sender
-                .send(QueuedMessage {
-                    kind,
-                    text: text.into(),
-                })
-                .unwrap();
-        }
+        let mut queues = PendingQueues::default();
+        queues.enqueue(QueueKind::FollowUp, "later one".into());
+        queues.enqueue(QueueKind::FollowUp, "later two".into());
+        queues.enqueue(QueueKind::Steer, "steer".into());
 
-        let first = take_stop_messages(&receiver, &mut follow_ups);
+        let first = queues.take_stop_messages();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].text, "steer");
 
-        let second = take_stop_messages(&receiver, &mut follow_ups);
+        let second = queues.take_stop_messages();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].text, "later one");
 
-        let third = take_stop_messages(&receiver, &mut follow_ups);
+        let third = queues.take_stop_messages();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].text, "later two");
 
-        assert!(take_stop_messages(&receiver, &mut follow_ups).is_empty());
+        assert!(queues.take_stop_messages().is_empty());
+    }
+
+    #[test]
+    fn unqueue_pops_the_most_recent_message_across_queues() {
+        let mut queues = PendingQueues::default();
+        queues.enqueue(QueueKind::Steer, "first".into());
+        queues.enqueue(QueueKind::FollowUp, "second".into());
+        queues.enqueue(QueueKind::Steer, "third".into());
+
+        assert_eq!(queues.pop_most_recent().unwrap().text, "third");
+        assert_eq!(queues.pop_most_recent().unwrap().text, "second");
+        assert_eq!(queues.pop_most_recent().unwrap().text, "first");
+        assert!(queues.pop_most_recent().is_none());
     }
 
     #[test]
@@ -877,6 +908,7 @@ mod tests {
         let mut harness = LiveHarness::default();
         assert!(!harness.steer("steer"));
         assert!(!harness.follow_up("follow up"));
+        assert!(harness.unqueue_last().is_none());
     }
 
     #[test]
@@ -896,6 +928,29 @@ mod tests {
         assert!(
             matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))
         );
+    }
+
+    #[test]
+    fn context_items_are_replayed_as_user_messages() {
+        let model = ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "deepseek-v4.1-flash".into(),
+            name: "DeepSeek".into(),
+            context_window: Some(128_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let messages = history_messages(&[ChatItem::Context("synthetic goal".into())], &model);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "synthetic goal");
     }
 
     #[test]

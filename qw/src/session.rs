@@ -86,6 +86,7 @@ fn is_compaction_message(item: &ChatItem) -> bool {
     matches!(
         item,
         ChatItem::User(_)
+            | ChatItem::Context(_)
             | ChatItem::Assistant(_)
             | ChatItem::Thinking(_)
             | ChatItem::ToolCall { .. }
@@ -107,6 +108,26 @@ impl SessionEntry {
             parent_id,
             timestamp: now(),
             message: Some(message),
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: None,
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+            details: None,
+            system_prompt: None,
+        }
+    }
+
+    fn context(id: String, parent_id: Option<String>, text: String) -> Self {
+        Self {
+            kind: "context".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: Some(ChatItem::Context(text)),
             provider: None,
             model_id: None,
             thinking_level: None,
@@ -465,24 +486,31 @@ impl SessionManager {
     }
 
     pub fn chat_items(&self) -> Vec<ChatItem> {
-        self.projected_items(true)
+        self.projected_items(true, false)
+    }
+
+    /// Display items plus hidden goal/context prompts. Used by the live chat
+    /// log so hidden prompts remain part of the model history and survive a
+    /// session reload without being drawn.
+    pub fn chat_items_with_context(&self) -> Vec<ChatItem> {
+        self.projected_items(true, true)
     }
 
     /// Model-visible history: the latest compaction summary is represented as a
     /// user message followed by the retained and newer messages.
     pub fn context_items(&self) -> Vec<ChatItem> {
-        self.projected_items(false)
+        self.projected_items(false, true)
     }
 
-    fn projected_items(&self, display: bool) -> Vec<ChatItem> {
-        self.projected_entries(display)
+    fn projected_items(&self, display: bool, include_context: bool) -> Vec<ChatItem> {
+        self.projected_entries(display, include_context)
             .into_iter()
             .filter_map(|entry| entry.message)
             .filter(|item| display || is_compaction_message(item))
             .collect()
     }
 
-    fn projected_entries(&self, display: bool) -> Vec<ProjectedEntry> {
+    fn projected_entries(&self, display: bool, include_context: bool) -> Vec<ProjectedEntry> {
         let branch = self.branch();
         let Some(compaction) = branch
             .iter()
@@ -491,6 +519,7 @@ impl SessionManager {
         else {
             return branch
                 .into_iter()
+                .filter(|entry| include_context || entry.kind != "context")
                 .map(|entry| ProjectedEntry {
                     entry_id: entry.id.clone(),
                     message: entry.message.clone(),
@@ -529,7 +558,7 @@ impl SessionManager {
             if Some(entry.id.as_str()) == first_kept {
                 keeping = true;
             }
-            if keeping {
+            if keeping && (include_context || entry.kind != "context") {
                 entries.push(ProjectedEntry {
                     entry_id: entry.id.clone(),
                     message: if entry.kind == "compaction" {
@@ -542,6 +571,9 @@ impl SessionManager {
             }
         }
         for entry in &branch[compaction_index + 1..] {
+            if !include_context && entry.kind == "context" {
+                continue;
+            }
             entries.push(ProjectedEntry {
                 entry_id: entry.id.clone(),
                 message: if entry.kind == "compaction" {
@@ -584,7 +616,7 @@ impl SessionManager {
     /// Prepare a compaction: pick a safe cut in the compacted projection and
     /// collect only the messages that would be dropped.
     pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<CompactionPreparation> {
-        let active = self.projected_entries(false);
+        let active = self.projected_entries(false, true);
         let previous = self.latest_compaction();
         let boundary_start = usize::from(previous.is_some());
         if active.len() <= boundary_start {
@@ -892,6 +924,7 @@ impl SessionManager {
         for item in self.chat_items() {
             match item {
                 ChatItem::User(text) => output.push_str(&format!("## User\n\n{text}\n\n")),
+                ChatItem::Context(_) => {}
                 ChatItem::Assistant(text) => {
                     output.push_str(&format!("## Assistant\n\n{text}\n\n"));
                 }
@@ -1058,6 +1091,11 @@ impl SessionManager {
 
     pub fn append_message(&mut self, message: ChatItem) -> Result<()> {
         let entry = SessionEntry::message(self.next_id(), self.leaf_id.clone(), message);
+        self.append(entry)
+    }
+
+    pub fn append_context(&mut self, text: &str) -> Result<()> {
+        let entry = SessionEntry::context(self.next_id(), self.leaf_id.clone(), text.to_owned());
         self.append(entry)
     }
 
@@ -1547,7 +1585,7 @@ fn short_id() -> String {
 
 fn estimated_message_tokens(item: &ChatItem) -> u64 {
     let text = match item {
-        ChatItem::User(text) | ChatItem::Assistant(text) => text.clone(),
+        ChatItem::User(text) | ChatItem::Context(text) | ChatItem::Assistant(text) => text.clone(),
         ChatItem::Thinking(thinking) => thinking.text.clone(),
         ChatItem::System {
             name, params, body, ..
@@ -1848,6 +1886,43 @@ mod tests {
     }
 
     #[test]
+    fn context_entries_are_model_visible_but_not_display_items() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session.append_context("synthetic goal prompt").unwrap();
+        session
+            .append_message(ChatItem::User("visible prompt".into()))
+            .unwrap();
+
+        assert!(
+            !session
+                .chat_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::Context(_)))
+        );
+        assert!(session.chat_items_with_context().iter().any(
+            |item| matches!(item, ChatItem::Context(text) if text == "synthetic goal prompt")
+        ));
+        assert!(session.context_items().iter().any(
+            |item| matches!(item, ChatItem::Context(text) if text == "synthetic goal prompt")
+        ));
+
+        let path = session.file().unwrap().to_owned();
+        let loaded = SessionManager::open(&path, Some(&sessions)).unwrap();
+        assert!(
+            !loaded
+                .chat_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::Context(_)))
+        );
+        assert!(loaded.chat_items_with_context().iter().any(
+            |item| matches!(item, ChatItem::Context(text) if text == "synthetic goal prompt")
+        ));
+    }
+
+    #[test]
     fn compaction_prepares_a_safe_cut_and_only_dropped_messages() {
         let directory = tempfile::tempdir().unwrap();
         let mut manager = SessionManager::in_memory(directory.path());
@@ -1941,7 +2016,7 @@ mod tests {
             ChatItem::User(text) if text == "run the command"
         ));
         assert!(matches!(
-            &manager.projected_items(false)[0],
+            &manager.projected_items(false, true)[0],
             ChatItem::User(_)
         ));
     }

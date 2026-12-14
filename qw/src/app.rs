@@ -13,6 +13,7 @@ use crate::commands;
 use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
 use crate::config::Config;
 use crate::editor::Editor;
+use crate::goal::{self, Goal};
 use crate::harness::{
     DummyHarness, Harness, HarnessContext, QueueKind, RunMetrics, SessionState, Status,
     StreamUpdate,
@@ -36,6 +37,11 @@ struct CompactionRun {
     preparation: CompactionPreparation,
     model: ModelChoice,
     system_prompt: String,
+}
+
+struct GoalRun {
+    generation: u64,
+    result: anyhow::Result<goal::Evaluation>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -242,6 +248,11 @@ pub struct App {
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
+    goal: Goal,
+    goal_evaluation: Option<Receiver<GoalRun>>,
+    goal_pending_eval: bool,
+    goal_pending_continuation: Option<String>,
+    goal_last_turn_used_tools: bool,
     pub(crate) steer_queue: VecDeque<String>,
     pub(crate) follow_up_queue: VecDeque<String>,
     tps: TpsMeter,
@@ -304,6 +315,11 @@ impl App {
             stream_text_index: None,
             stream_thinking_index: None,
             cache_baseline: None,
+            goal: Goal::default(),
+            goal_evaluation: None,
+            goal_pending_eval: false,
+            goal_pending_continuation: None,
+            goal_last_turn_used_tools: false,
             steer_queue: VecDeque::new(),
             follow_up_queue: VecDeque::new(),
             tps: TpsMeter::default(),
@@ -345,7 +361,7 @@ impl App {
     pub(crate) fn advance_spinner(&mut self) {
         if matches!(
             self.status.state,
-            SessionState::Working | SessionState::Compacting
+            SessionState::Working | SessionState::Compacting | SessionState::Evaluating
         ) {
             self.spinner_frame = (self.spinner_frame + 1) % crate::harness::SPINNER_FRAMES.len();
         }
@@ -368,7 +384,10 @@ impl App {
                     self.push_chat(item);
                     self.chat_scroll.scroll_to_bottom();
                 }
-                StreamUpdate::ToolStart(item) => self.start_live_tool(item),
+                StreamUpdate::ToolStart(item) => {
+                    self.goal_last_turn_used_tools = true;
+                    self.start_live_tool(item);
+                }
                 StreamUpdate::ToolOutput { id, delta } => self.update_live_tool(&id, &delta),
                 StreamUpdate::ToolComplete(item) => self.complete_live_tool(item),
                 StreamUpdate::Usage(tokens) => {
@@ -385,6 +404,9 @@ impl App {
             self.finish_streaming();
             self.steer_queue.clear();
             self.follow_up_queue.clear();
+            let assistant_replied = items
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if !text.trim().is_empty()));
             for item in items {
                 self.push_chat(item);
             }
@@ -398,6 +420,9 @@ impl App {
             };
             self.chat_scroll.scroll_to_bottom();
             self.maybe_compact();
+            if assistant_replied && self.goal.is_active() {
+                self.goal_pending_eval = true;
+            }
         }
         self.tick_live_tool();
         self.refresh_tps(Instant::now(), false);
@@ -658,6 +683,7 @@ impl App {
             self.tps.start_message();
             self.steer_queue.clear();
             self.follow_up_queue.clear();
+            self.pause_goal_after_interrupt();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -783,11 +809,12 @@ impl App {
 
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
+        let previous_session_id = self.session.id().to_owned();
         self.reset_prompt_history();
         self.harness.cancel();
         self.compaction = None;
         self.finish_streaming();
-        let items = session.chat_items();
+        let items = session.chat_items_with_context();
         let model = session.model();
         let thinking = session.thinking_level();
         self.session = session;
@@ -824,6 +851,14 @@ impl App {
         self.tps.reset();
         self.tps_rendered_at = Instant::now();
         self.status.tokens_per_second = 0.0;
+        if self.session.id() != previous_session_id {
+            self.goal = Goal::default();
+            self.goal_evaluation = None;
+            self.goal_pending_eval = false;
+            self.goal_pending_continuation = None;
+            self.goal_last_turn_used_tools = false;
+            self.sync_active_modes();
+        }
         if let Some(level) = thinking {
             self.status.thinking_level = level;
         }
@@ -880,6 +915,18 @@ impl App {
         self.install_session(SessionManager::new(&cwd, custom.as_deref(), persist));
         self.status.context_used = 0;
         self.status.state = SessionState::New;
+    }
+
+    /// Append a model-visible prompt that is hidden from the chat and history.
+    fn push_context(&mut self, text: String) {
+        if let Err(error) = self.session.append_context(&text) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Session save failed: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+        self.chat.push(ChatItem::Context(text));
     }
 
     pub(crate) fn push_chat(&mut self, item: ChatItem) {
@@ -964,6 +1011,398 @@ impl App {
             QueueKind::Steer => self.steer_queue.push_back(text),
             QueueKind::FollowUp => self.follow_up_queue.push_back(text),
         }
+    }
+
+    /// Keep the status-bar mode list in sync with the goal lifecycle.
+    fn sync_active_modes(&mut self) {
+        self.status.active_modes.clear();
+        if self.goal.is_active() {
+            self.status.active_modes.push("goal");
+        }
+        if self.show_thinking {
+            self.status.active_modes.push("vthink");
+        }
+        if self.show_tool_content {
+            self.status.active_modes.push("vtools");
+        }
+    }
+
+    /// Leave the `eval` status when an evaluation is no longer running.
+    fn clear_evaluating_state(&mut self) {
+        if self.status.state == SessionState::Evaluating {
+            self.status.state = if self.chat.is_empty() {
+                SessionState::New
+            } else {
+                SessionState::Done
+            };
+        }
+    }
+
+    fn goal_idle(&self) -> bool {
+        !self.harness.is_running()
+            && self.compaction.is_none()
+            && self.steer_queue.is_empty()
+            && self.follow_up_queue.is_empty()
+    }
+
+    pub(crate) fn set_goal(&mut self, objective: &str) {
+        let objective = objective.trim();
+        if objective.is_empty() {
+            self.show_goal_status();
+            return;
+        }
+        self.goal.set(objective);
+        self.goal_evaluation = None;
+        self.clear_evaluating_state();
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.sync_active_modes();
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "set".into(),
+            body: format!("Goal set: {objective}"),
+            timing: Timing::new(0, 0),
+        });
+        self.start_goal_work(goal::start_prompt(objective));
+    }
+
+    pub(crate) fn pause_goal(&mut self) {
+        if !self.goal.pause() {
+            self.push_chat(ChatItem::System {
+                name: "goal".into(),
+                params: "pause".into(),
+                body: "No goal set. Use /goal <objective>.".into(),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+        self.goal_evaluation = None;
+        self.clear_evaluating_state();
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.sync_active_modes();
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "pause".into(),
+            body: "Goal paused.".into(),
+            timing: Timing::new(0, 0),
+        });
+    }
+
+    pub(crate) fn resume_goal(&mut self) {
+        if !self.goal.resume() {
+            self.push_chat(ChatItem::System {
+                name: "goal".into(),
+                params: "resume".into(),
+                body: "No goal to resume. Use /goal <objective>.".into(),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+        self.goal_evaluation = None;
+        self.clear_evaluating_state();
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.sync_active_modes();
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "resume".into(),
+            body: format!(
+                "Goal resumed: {}",
+                self.goal.objective().unwrap_or_default()
+            ),
+            timing: Timing::new(0, 0),
+        });
+        let objective = self.goal.objective().unwrap_or_default().to_owned();
+        self.start_goal_work(goal::continuation_prompt(
+            &objective,
+            "the user resumed the goal",
+        ));
+    }
+
+    pub(crate) fn show_goal_status(&mut self) {
+        let mut body = match self.goal.objective() {
+            None => "No goal set. Use /goal <objective>.".to_owned(),
+            Some(objective) => format!(
+                "Objective: {objective}\nStatus: {}\nLoops: {}",
+                self.goal.status().label(),
+                self.goal.loops()
+            ),
+        };
+        if let Some(reason) = self.goal.last_reason() {
+            body.push_str(&format!("\nLast evaluation: {reason}"));
+        }
+        if self.goal.is_active() && (self.goal_evaluation.is_some() || self.goal_pending_eval) {
+            body.push_str("\nEvaluation: in progress");
+        }
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "status".into(),
+            body,
+            timing: Timing::new(0, 0),
+        });
+    }
+
+    /// Start a goal turn when the app is idle, or defer it until compaction ends.
+    fn start_goal_work(&mut self, prompt: String) {
+        if self.harness.is_running() {
+            return;
+        }
+        if self.compaction.is_some() {
+            self.goal_pending_continuation = Some(prompt);
+            return;
+        }
+        self.dispatch_goal_prompt(prompt);
+    }
+
+    fn dispatch_goal_prompt(&mut self, prompt: String) {
+        self.push_context(prompt.clone());
+        self.dispatch_prompt(&prompt);
+    }
+
+    fn dispatch_pending_goal_continuation(&mut self) {
+        let Some(prompt) = self.goal_pending_continuation.take() else {
+            return;
+        };
+        if !self.goal.is_active() {
+            return;
+        }
+        if !self.goal_idle() {
+            self.goal_pending_continuation = Some(prompt);
+            return;
+        }
+        self.dispatch_goal_prompt(prompt);
+    }
+
+    /// Collect the assistant's text for the turn that just finished.
+    fn turn_summary(&self) -> String {
+        let start = self
+            .chat
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::User(_) | ChatItem::Context(_)))
+            .map_or(0, |index| index + 1);
+        let mut parts = self
+            .chat
+            .iter()
+            .skip(start)
+            .filter_map(|item| match item {
+                ChatItem::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if parts.is_empty()
+            && let Some(ChatItem::Assistant(text)) =
+                self.chat.iter().rev().find(
+                    |item| matches!(item, ChatItem::Assistant(text) if !text.trim().is_empty()),
+                )
+        {
+            parts.push(text.clone());
+        }
+        parts.join("\n\n")
+    }
+
+    fn start_goal_evaluation(&mut self) {
+        let Some(objective) = self.goal.objective().map(str::to_owned) else {
+            self.goal_pending_eval = false;
+            return;
+        };
+        let Some(model) = self.current_model.clone() else {
+            self.fail_goal("Cannot evaluate the goal without a selected model.");
+            return;
+        };
+        let summary = self.turn_summary();
+        let generation = self.goal.generation();
+        let data_dir = self.provider_data_dir.clone();
+        let session_id = format!("{}-goal", self.session.id());
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = goal::evaluate(&data_dir, &model, &session_id, &objective, &summary);
+            let _ = sender.send(GoalRun { generation, result });
+        });
+        self.goal_evaluation = Some(receiver);
+        self.goal_pending_eval = false;
+        self.status.state = SessionState::Evaluating;
+    }
+
+    fn fail_goal(&mut self, message: &str) {
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.goal_evaluation = None;
+        self.clear_evaluating_state();
+        if self.goal.is_active() {
+            self.goal.pause();
+        }
+        self.sync_active_modes();
+        self.push_chat(ChatItem::Error {
+            source: "goal".into(),
+            body: message.to_owned(),
+            timing: Timing::new(0, 0),
+        });
+    }
+
+    fn apply_goal_usage(&mut self, usage: &providers::Usage) {
+        let Some(model) = self.current_model.as_ref() else {
+            return;
+        };
+        let cost_usd = (usage.input_tokens as f64 * model.input_cost
+            + usage.output_tokens as f64 * model.output_cost
+            + usage.cache_read_tokens as f64 * model.cache_read_cost
+            + usage.cache_write_tokens as f64 * model.cache_write_cost)
+            / 1_000_000.0;
+        if cost_usd <= 0.0 {
+            return;
+        }
+        let _ = self.session.append_usage(SessionUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd,
+            missed_tokens: 0,
+            missed_cost: 0.0,
+        });
+        self.status.cost_usd = (self.status.cost_usd + cost_usd).max(0.0);
+    }
+
+    fn apply_goal_evaluation(&mut self, run: GoalRun) {
+        if run.generation != self.goal.generation() || !self.goal.is_active() {
+            return;
+        }
+        let evaluation = match run.result {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                self.fail_goal(&format!("Goal evaluation failed: {error:#}"));
+                return;
+            }
+        };
+        self.apply_goal_usage(&evaluation.usage);
+        if !self.goal_idle() {
+            // A new turn started while the evaluator ran; judge it when it ends.
+            self.goal_pending_eval = true;
+            return;
+        }
+        if evaluation.reached {
+            self.goal.complete(&evaluation.reason);
+            self.goal_pending_continuation = None;
+            self.sync_active_modes();
+            self.push_chat(ChatItem::System {
+                name: "goal".into(),
+                params: "reached".into(),
+                body: format!(
+                    "Goal reached after {} evaluation(s): {}",
+                    self.goal.loops(),
+                    evaluation.reason
+                ),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+
+        let used_tools = self.goal_last_turn_used_tools;
+        self.goal.record_loop(&evaluation.reason);
+        if !used_tools {
+            self.goal.pause();
+            self.sync_active_modes();
+            self.push_chat(ChatItem::System {
+                name: "goal".into(),
+                params: "paused".into(),
+                body: format!(
+                    "Goal not reached ({} evaluation(s)): {}. The last turn made no tool calls, so the loop is paused to avoid spinning. Use /goal resume to continue.",
+                    self.goal.loops(),
+                    evaluation.reason
+                ),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+        let objective = self.goal.objective().unwrap_or_default().to_owned();
+        self.goal_pending_continuation =
+            Some(goal::continuation_prompt(&objective, &evaluation.reason));
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "continue".into(),
+            body: format!(
+                "Goal not reached ({} evaluation(s)): {}. Continuing.",
+                self.goal.loops(),
+                evaluation.reason
+            ),
+            timing: Timing::new(0, 0),
+        });
+    }
+
+    /// Advance the goal loop: apply a finished evaluation, dispatch a pending
+    /// continuation when idle, then start the next evaluation.
+    pub fn poll_goal(&mut self) {
+        if let Some(receiver) = self.goal_evaluation.as_ref() {
+            match receiver.try_recv() {
+                Ok(run) => {
+                    self.goal_evaluation = None;
+                    self.apply_goal_evaluation(run);
+                    self.clear_evaluating_state();
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.goal_evaluation = None;
+                    self.fail_goal("Goal evaluator stopped unexpectedly.");
+                }
+            }
+        }
+        self.dispatch_pending_goal_continuation();
+        if self.goal_pending_eval
+            && self.goal.is_active()
+            && self.goal_evaluation.is_none()
+            && self.goal_idle()
+        {
+            self.start_goal_evaluation();
+        }
+    }
+
+    fn pause_goal_after_interrupt(&mut self) {
+        if !self.goal.is_active() {
+            return;
+        }
+        self.goal.pause();
+        self.goal_evaluation = None;
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.sync_active_modes();
+        self.push_chat(ChatItem::System {
+            name: "goal".into(),
+            params: "paused".into(),
+            body: "Goal paused because the run was interrupted. Use /goal resume to continue."
+                .into(),
+            timing: Timing::new(0, 0),
+        });
+    }
+
+    /// Pull the most recently queued message back into the prompt editor,
+    /// above whatever is already typed.
+    fn pop_queued_to_editor(&mut self) {
+        let Some((kind, text)) = self.harness.unqueue_last() else {
+            return;
+        };
+        let queue = match kind {
+            QueueKind::Steer => &mut self.steer_queue,
+            QueueKind::FollowUp => &mut self.follow_up_queue,
+        };
+        if let Some(index) = queue.iter().rposition(|item| item == &text) {
+            queue.remove(index);
+        }
+
+        let existing = self.editor.text().to_owned();
+        let cursor = text.len();
+        let combined = if existing.is_empty() {
+            text
+        } else {
+            format!("{text}\n{existing}")
+        };
+        self.reset_prompt_history();
+        self.clear_selection();
+        self.editor.set_text(&combined);
+        self.editor.set_cursor(cursor.min(combined.len()));
+        self.menu = None;
+        self.menu_key = None;
+        self.sync_menu();
     }
 
     /// Refresh the displayed rate at the meter's render cadence, or force an
@@ -1249,6 +1688,10 @@ impl App {
                 &self.model_visibility,
                 self.show_hidden_models,
             )
+        } else if text.starts_with('/') {
+            // Typing a slash command opens command completions; once the
+            // command is followed by a space, show its argument tree.
+            Menu::slash(text, cursor)
         } else {
             Menu::build(text, cursor, &self.completion_root)
         };
@@ -1420,11 +1863,13 @@ impl App {
             }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_thinking = !self.show_thinking;
+                self.sync_active_modes();
                 self.chat_scroll.preserve_bottom_on_next_layout();
                 self.clear_selection();
             }
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_tool_content = !self.show_tool_content;
+                self.sync_active_modes();
                 self.reset_tool_expansion_overrides();
                 self.chat_scroll.preserve_bottom_on_next_layout();
                 self.clear_selection();
@@ -1437,11 +1882,20 @@ impl App {
             KeyCode::BackTab | KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.cycle_thinking_level();
             }
+            KeyCode::Tab if self.menu.is_some() => self.complete_menu(),
             KeyCode::PageUp if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.jump_to_user_prompt(false);
+                if self.menu.is_some() {
+                    self.select_menu_first();
+                } else {
+                    self.scroll_chat_home();
+                }
             }
             KeyCode::PageDown if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.jump_to_user_prompt(true);
+                if self.menu.is_some() {
+                    self.select_menu_last();
+                } else {
+                    self.scroll_chat_end();
+                }
             }
             KeyCode::PageUp if self.menu.is_some() => self.select_menu_page(false),
             KeyCode::PageDown if self.menu.is_some() => self.select_menu_page(true),
@@ -1451,12 +1905,17 @@ impl App {
             KeyCode::PageDown => {
                 self.scroll_chat_down(self.chat_scroll.viewport_height().max(1));
             }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.pop_queued_to_editor();
+            }
             KeyCode::Up if self.menu.is_some() => {
                 self.select_menu(false);
             }
             KeyCode::Down if self.menu.is_some() => {
                 self.select_menu(true);
             }
+            KeyCode::Home if self.menu.is_some() => self.select_menu_first(),
+            KeyCode::End if self.menu.is_some() => self.select_menu_last(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.reset_prompt_history();
                 self.editor.newline();
@@ -1522,14 +1981,8 @@ impl App {
             KeyCode::Down if self.at_last_prompt_line() && self.move_prompt_history(true) => {}
             KeyCode::Up => self.editor.move_up(),
             KeyCode::Down => self.editor.move_down(),
-            KeyCode::Home => {
-                self.chat_scroll.scroll_to(0);
-                self.chat_visible_start = 0;
-            }
-            KeyCode::End => {
-                self.chat_scroll.scroll_to_bottom();
-                self.chat_visible_start = self.chat_scroll.top();
-            }
+            KeyCode::Home => self.scroll_chat_home(),
+            KeyCode::End => self.scroll_chat_end(),
             _ => {}
         }
     }
@@ -1588,25 +2041,14 @@ impl App {
         }
     }
 
-    fn jump_to_user_prompt(&mut self, forward: bool) {
-        let current = self.chat_visible_start;
-        let target = if forward {
-            self.user_prompt_rows
-                .iter()
-                .copied()
-                .filter(|row| *row > current)
-                .min()
-        } else {
-            self.user_prompt_rows
-                .iter()
-                .copied()
-                .filter(|row| *row < current)
-                .max()
-        };
-        if let Some(row) = target {
-            self.chat_scroll.scroll_to(row);
-            self.chat_visible_start = row;
-        }
+    fn scroll_chat_home(&mut self) {
+        self.chat_scroll.scroll_to(0);
+        self.chat_visible_start = 0;
+    }
+
+    fn scroll_chat_end(&mut self) {
+        self.chat_scroll.scroll_to_bottom();
+        self.chat_visible_start = self.chat_scroll.top();
     }
 
     pub(crate) fn tool_content_expanded(&self, index: usize) -> bool {
@@ -2203,6 +2645,7 @@ impl App {
             self.tps.start_message();
             self.steer_queue.clear();
             self.follow_up_queue.clear();
+            self.pause_goal_after_interrupt();
             if let Some(tool) = live_tool
                 && let Err(error) = self.session.append_message(tool.clone())
             {
@@ -2323,13 +2766,20 @@ impl App {
         }
     }
 
+    fn select_menu_first(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            menu.select_first();
+        }
+    }
+
+    fn select_menu_last(&mut self) {
+        if let Some(menu) = &mut self.menu {
+            menu.select_last();
+        }
+    }
+
     fn accept_menu(&mut self) {
-        let Some(action) = self
-            .menu
-            .as_ref()
-            .and_then(Menu::selected_item)
-            .map(|item| item.action.clone())
-        else {
+        let Some(action) = self.menu.as_ref().and_then(Menu::selected_action) else {
             return;
         };
         match action {
@@ -2337,59 +2787,159 @@ impl App {
                 let full_text = command_invocation(command, self.editor.text());
                 self.execute_command(command, &full_text);
             }
+            MenuAction::Argument {
+                command,
+                value,
+                placeholder,
+            } => {
+                self.apply_argument_completion(&value, placeholder);
+                if !placeholder {
+                    let full_text = command_invocation(command, self.editor.text());
+                    self.execute_command(command, &full_text);
+                }
+            }
             MenuAction::InsertFile {
                 start,
                 value,
                 append_space,
                 cursor_back,
-            } => {
-                let mut insertion = value;
-                if append_space {
-                    insertion.push(' ');
-                }
-                let cursor = start + insertion.len().saturating_sub(cursor_back);
-                self.reset_prompt_history();
-                self.editor.replace_before_cursor(start, &insertion);
-                self.editor.set_cursor(cursor);
-                self.menu = None;
-                self.menu_key = None;
-                if append_space {
-                    self.close_menu();
-                }
-            }
+            } => self.apply_file_completion(start, &value, append_space, cursor_back),
             MenuAction::Model {
                 provider,
                 id,
                 name,
                 context_window,
                 ..
-            } => {
-                let model = self
-                    .model_choices
-                    .iter()
-                    .find(|model| model.provider == provider && model.id == id)
-                    .cloned()
-                    .unwrap_or_else(|| ModelChoice {
-                        provider,
-                        provider_name: String::new(),
-                        id,
-                        name,
-                        context_window,
-                        max_tokens: None,
-                        input_cost: 0.0,
-                        output_cost: 0.0,
-                        cache_read_cost: 0.0,
-                        cache_write_cost: 0.0,
-                        thinking_levels: Vec::new(),
-                        default_thinking_level: String::new(),
-                        apis: std::collections::BTreeMap::new(),
-                    });
-                self.select_model(model);
-                self.editor.clear();
-                self.model_choices.clear();
-                self.close_menu();
-            }
+            } => self.apply_model_selection(provider, id, name, context_window),
         }
+    }
+
+    /// Tab accepts the highlighted completion without executing it.
+    fn complete_menu(&mut self) {
+        let Some(action) = self.menu.as_ref().and_then(Menu::selected_action) else {
+            return;
+        };
+        match action {
+            MenuAction::Command(command) => self.complete_command(command),
+            MenuAction::Argument {
+                value, placeholder, ..
+            } => {
+                self.apply_argument_completion(&value, placeholder);
+            }
+            MenuAction::InsertFile {
+                start,
+                value,
+                append_space,
+                cursor_back,
+            } => self.apply_file_completion(start, &value, append_space, cursor_back),
+            MenuAction::Model {
+                provider,
+                id,
+                name,
+                context_window,
+                ..
+            } => self.apply_model_selection(provider, id, name, context_window),
+        }
+    }
+
+    fn complete_command(&mut self, command: &'static str) {
+        // Completing from the Alt+X menu moves the editor into slash-command
+        // mode, so drop the saved draft rather than stranding it.
+        if self.command_menu {
+            self.command_menu_draft = None;
+        }
+        self.command_menu = false;
+        let invocation = command_invocation(command, self.editor.text());
+        let completed = if invocation.contains(char::is_whitespace) {
+            invocation
+        } else {
+            format!("{invocation} ")
+        };
+        self.reset_prompt_history();
+        self.editor.set_text(&completed);
+        self.editor.set_cursor(completed.len());
+        self.menu = None;
+        self.menu_key = None;
+        self.sync_menu();
+    }
+
+    fn apply_argument_completion(&mut self, value: &str, placeholder: bool) {
+        let text = self.editor.text().to_owned();
+        let cursor = self.editor.cursor();
+        let Some(start) = argument_token_start(&text, cursor) else {
+            return;
+        };
+        let insertion = if placeholder {
+            String::new()
+        } else {
+            format!("{value} ")
+        };
+        let new_cursor = start + insertion.len();
+        self.reset_prompt_history();
+        self.editor.replace_before_cursor(start, &insertion);
+        self.editor.set_cursor(new_cursor);
+        self.menu = None;
+        self.menu_key = None;
+        if placeholder {
+            self.close_menu();
+        } else {
+            self.sync_menu();
+        }
+    }
+
+    fn apply_file_completion(
+        &mut self,
+        start: usize,
+        value: &str,
+        append_space: bool,
+        cursor_back: usize,
+    ) {
+        let mut insertion = value.to_owned();
+        if append_space {
+            insertion.push(' ');
+        }
+        let cursor = start + insertion.len().saturating_sub(cursor_back);
+        self.reset_prompt_history();
+        self.editor.replace_before_cursor(start, &insertion);
+        self.editor.set_cursor(cursor);
+        self.menu = None;
+        self.menu_key = None;
+        if append_space {
+            self.close_menu();
+        }
+    }
+
+    fn apply_model_selection(
+        &mut self,
+        provider: String,
+        id: String,
+        name: String,
+        context_window: Option<u64>,
+    ) {
+        let model = self
+            .model_choices
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .cloned()
+            .unwrap_or_else(|| ModelChoice {
+                provider,
+                provider_name: String::new(),
+                id,
+                name,
+                context_window,
+                max_tokens: None,
+                input_cost: 0.0,
+                output_cost: 0.0,
+                cache_read_cost: 0.0,
+                cache_write_cost: 0.0,
+                thinking_levels: Vec::new(),
+                default_thinking_level: String::new(),
+                apis: std::collections::BTreeMap::new(),
+            });
+        self.select_model(model);
+        self.editor.clear();
+        self.model_choices.clear();
+        self.close_menu();
     }
 
     pub(crate) fn open_tree(&mut self) {
@@ -2432,6 +2982,12 @@ impl App {
         if self.editor.text().trim().is_empty() {
             return;
         }
+        // Slash commands run directly even when no completion menu is open.
+        if let Some((command, full_text)) = slash_invocation(self.editor.text()) {
+            self.clear_selection();
+            self.execute_command(command, &full_text);
+            return;
+        }
         if self.harness.is_running() {
             self.queue_prompt(QueueKind::Steer);
             return;
@@ -2456,6 +3012,9 @@ impl App {
     fn dispatch_prompt(&mut self, prompt: &str) {
         self.chat_scroll.scroll_to_bottom();
         self.tps.start_message();
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.goal_last_turn_used_tools = false;
         self.status.state = SessionState::Working;
         let history = self.chat.to_vec();
         let model = self.current_model.clone();
@@ -2517,7 +3076,7 @@ impl App {
                 .iter()
                 .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. })),
             Some(ChatItem::ToolCall { .. } | ChatItem::Thinking(_)) | None => true,
-            Some(ChatItem::User(_) | ChatItem::System { .. }) => false,
+            Some(ChatItem::User(_) | ChatItem::Context(_) | ChatItem::System { .. }) => false,
         }
     }
 
@@ -2624,6 +3183,33 @@ fn navigation_key(key: KeyEvent) -> KeyEvent {
         _ => return key,
     };
     KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn slash_invocation(text: &str) -> Option<(&'static str, String)> {
+    let text = text.trim();
+    let name = text.strip_prefix('/')?.split_whitespace().next()?;
+    let command = commands::find(name)?;
+    Some((command.name(), text.to_owned()))
+}
+
+/// Start of the argument token under the cursor, after a slash command name.
+fn argument_token_start(text: &str, cursor: usize) -> Option<usize> {
+    let cursor = cursor.min(text.len());
+    let rest = text.strip_prefix('/')?;
+    let name_len = rest.find(char::is_whitespace)?;
+    let name_end = 1 + name_len;
+    if cursor <= name_end {
+        return None;
+    }
+    let mut start = cursor;
+    while start > name_end {
+        let character = text[..start].chars().next_back()?;
+        if character.is_whitespace() {
+            break;
+        }
+        start -= character.len_utf8();
+    }
+    Some(start)
 }
 
 fn command_invocation(name: &str, input: &str) -> String {
@@ -2820,6 +3406,7 @@ mod tests {
         running: bool,
         log: std::sync::Arc<std::sync::Mutex<QueueLog>>,
         updates: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<StreamUpdate>>>,
+        pending: std::sync::Arc<std::sync::Mutex<Vec<(QueueKind, String)>>>,
     }
 
     impl Harness for QueueHarness {
@@ -2846,12 +3433,24 @@ mod tests {
 
         fn steer(&mut self, prompt: &str) -> bool {
             self.log.lock().unwrap().steered.push(prompt.to_owned());
+            self.pending
+                .lock()
+                .unwrap()
+                .push((QueueKind::Steer, prompt.to_owned()));
             true
         }
 
         fn follow_up(&mut self, prompt: &str) -> bool {
             self.log.lock().unwrap().followed_up.push(prompt.to_owned());
+            self.pending
+                .lock()
+                .unwrap()
+                .push((QueueKind::FollowUp, prompt.to_owned()));
             true
+        }
+
+        fn unqueue_last(&mut self) -> Option<(QueueKind, String)> {
+            self.pending.lock().unwrap().pop()
         }
     }
 
@@ -2960,6 +3559,7 @@ mod tests {
                 running: false,
                 log: std::sync::Arc::clone(&log),
                 updates: std::sync::Arc::default(),
+                pending: std::sync::Arc::default(),
             }),
         );
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
@@ -2995,6 +3595,43 @@ mod tests {
     }
 
     #[test]
+    fn alt_up_pops_queued_messages_into_the_prompt_editor() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log: std::sync::Arc::clone(&log),
+                updates: std::sync::Arc::default(),
+                pending: std::sync::Arc::default(),
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        start_queue_run(&mut app);
+
+        app.handle_event(Event::Paste("steer one".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("follow later".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT));
+        app.handle_event(Event::Paste("draft reply".into()));
+
+        app.handle_event(key(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.editor.text(), "follow later\ndraft reply");
+        assert_eq!(app.editor.cursor(), "follow later".len());
+
+        app.handle_event(key(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.editor.text(), "steer one\nfollow later\ndraft reply");
+        assert!(app.queued_messages().is_empty());
+
+        app.handle_event(key(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.editor.text(), "steer one\nfollow later\ndraft reply");
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.steered, ["steer one"]);
+        assert_eq!(log.followed_up, ["follow later"]);
+    }
+
+    #[test]
     fn delivered_queue_messages_become_user_chat_items_and_leave_the_queue() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
         let updates = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
@@ -3004,6 +3641,7 @@ mod tests {
                 running: false,
                 log,
                 updates: std::sync::Arc::clone(&updates),
+                pending: std::sync::Arc::default(),
             }),
         );
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
@@ -3184,23 +3822,23 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_pages_jump_between_user_prompts() {
+    fn ctrl_pages_jump_like_home_and_end() {
         let mut app = App::new("qw".into());
-        app.user_prompt_rows = vec![2, 8, 15];
-        app.chat_scroll.update_metrics(30, 5);
-        app.chat_scroll.scroll_to(10);
-        app.chat_visible_start = 10;
+        app.chat_scroll.update_metrics(100, 10);
+        app.chat_scroll.scroll_to(50);
+        app.chat_visible_start = 50;
 
         app.handle_event(key(KeyCode::PageUp, KeyModifiers::CONTROL));
-        assert_eq!(app.chat_visible_start, 8);
+        assert_eq!(app.chat_visible_start, 0);
+        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
+        assert_eq!(app.chat_visible_start, 90);
+
+        app.handle_event(Event::Paste("/".into()));
+        let last = app.menu().unwrap().items.len() - 1;
+        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
+        assert_eq!(app.menu().unwrap().selected_index(), last);
         app.handle_event(key(KeyCode::PageUp, KeyModifiers::CONTROL));
-        assert_eq!(app.chat_visible_start, 2);
-        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
-        assert_eq!(app.chat_visible_start, 8);
-        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
-        assert_eq!(app.chat_visible_start, 15);
-        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
-        assert_eq!(app.chat_visible_start, 15);
+        assert_eq!(app.menu().unwrap().selected_index(), 0);
     }
 
     #[test]
@@ -3260,11 +3898,143 @@ mod tests {
     }
 
     #[test]
-    fn slash_does_not_open_the_command_menu() {
+    fn typing_a_slash_opens_the_filtered_command_menu() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/tr".into()));
-        assert!(app.menu().is_none());
+        let menu = app.menu().expect("command menu");
+        assert_eq!(menu.kind, MenuKind::Commands);
+        assert_eq!(menu.items[0].label, "tree");
         assert_eq!(app.editor.text(), "/tr");
+    }
+
+    #[test]
+    fn home_and_end_jump_to_menu_edges() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/".into()));
+        let first = app.menu().unwrap().items.first().unwrap().label.clone();
+        let last = app.menu().unwrap().items.last().unwrap().label.clone();
+
+        app.handle_event(key(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(
+            app.menu().unwrap().items[app.menu().unwrap().selected_index()].label,
+            last
+        );
+        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(
+            app.menu().unwrap().items[app.menu().unwrap().selected_index()].label,
+            first
+        );
+    }
+
+    #[test]
+    fn tab_completes_a_slash_command_and_opens_its_arguments() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goa".into()));
+        assert!(
+            app.menu()
+                .is_some_and(|menu| menu.kind == MenuKind::Commands)
+        );
+
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/goal ");
+        let menu = app.menu().expect("argument menu");
+        assert_eq!(menu.kind, MenuKind::Arguments);
+        let labels = menu
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&"status"));
+        assert!(labels.contains(&"pause"));
+        assert!(labels.contains(&"resume"));
+        assert!(labels.contains(&"<goal>"));
+    }
+
+    #[test]
+    fn enter_on_an_argument_executes_the_selected_subcommand() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.editor.is_empty());
+        assert!(app.menu().is_none());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "goal" && body.contains("No goal set"))
+        }));
+    }
+
+    #[test]
+    fn tab_completes_an_argument_without_executing_it() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert_eq!(app.editor.text(), "/goal resume ");
+        assert!(app.menu().is_none());
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "goal" && body.contains("No goal to resume"))
+        }));
+    }
+
+    #[test]
+    fn tab_on_a_placeholder_leaves_the_argument_blank() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        for _ in 0..3 {
+            app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert_eq!(app.editor.text(), "/goal ");
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn tab_completes_the_selected_file() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "").unwrap();
+
+        let mut app = App::new("qw".into());
+        app.completion_root = directory.path().to_owned();
+        app.handle_event(Event::Paste("look at @src/ma".into()));
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "look at @src/main.rs ");
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn tab_selects_the_highlighted_model() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        run_command(&mut app, "models");
+        assert!(app.menu().is_some_and(|menu| menu.kind == MenuKind::Models));
+
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            app.current_model.as_ref().map(|model| model.id.as_str()),
+            Some("alpha")
+        );
+        assert!(app.editor.is_empty());
+        assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn slash_command_input_executes_when_there_is_no_menu() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/name my session".into()));
+        assert!(app.menu().is_none());
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.editor.is_empty());
+        assert_eq!(app.session.name().as_deref(), Some("my session"));
     }
 
     #[test]
@@ -4335,8 +5105,10 @@ mod tests {
         assert!(!app.show_tool_content);
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.show_tool_content);
+        assert_eq!(app.status.active_modes, vec!["vtools"]);
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(!app.show_tool_content);
+        assert!(app.status.active_modes.is_empty());
     }
 
     #[test]
@@ -4345,8 +5117,10 @@ mod tests {
         assert!(!app.show_thinking);
         app.handle_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(app.show_thinking);
+        assert_eq!(app.status.active_modes, vec!["vthink"]);
         app.handle_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(!app.show_thinking);
+        assert!(app.status.active_modes.is_empty());
     }
 
     #[test]
@@ -4532,6 +5306,142 @@ mod tests {
         }
     }
 
+    fn goal_test_app() -> App {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log: std::sync::Arc::default(),
+                updates: std::sync::Arc::default(),
+                pending: std::sync::Arc::default(),
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app
+    }
+
+    fn activate_goal_without_a_turn(app: &mut App, objective: &str) {
+        app.goal.set(objective);
+        app.sync_active_modes();
+    }
+
+    fn evaluation_runner(app: &App, reached: bool, reason: &str) -> GoalRun {
+        GoalRun {
+            generation: app.goal.generation(),
+            result: Ok(goal::Evaluation {
+                reached,
+                reason: reason.into(),
+                usage: providers::Usage::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn setting_a_goal_activates_goal_mode_and_starts_a_turn() {
+        let mut app = goal_test_app();
+        app.set_goal("fix the failing test");
+
+        assert!(app.goal.is_active());
+        assert_eq!(app.goal.objective(), Some("fix the failing test"));
+        assert_eq!(app.status.active_modes, vec!["goal"]);
+        assert!(app.harness.is_running());
+        assert!(app.chat.iter().any(
+            |item| matches!(item, ChatItem::Context(text) if text.contains("fix the failing test"))
+        ));
+        assert!(!app.chat.iter().any(
+            |item| matches!(item, ChatItem::User(text) if text.contains("fix the failing test"))
+        ));
+        assert!(
+            !app.prompt_history()
+                .iter()
+                .any(|text| text.contains("fix the failing test"))
+        );
+        assert!(app.session.context_items().iter().any(
+            |item| matches!(item, ChatItem::Context(text) if text.contains("fix the failing test"))
+        ));
+
+        app.pause_goal();
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+        assert!(app.status.active_modes.is_empty());
+
+        app.resume_goal();
+        assert!(app.goal.is_active());
+        assert_eq!(app.status.active_modes, vec!["goal"]);
+    }
+
+    #[test]
+    fn a_failed_goal_evaluation_leaves_the_eval_state() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "fix the test");
+        app.push_chat(ChatItem::Assistant("finished".into()));
+        app.status.state = SessionState::Evaluating;
+
+        app.fail_goal("evaluator unavailable");
+
+        assert_eq!(app.status.state, SessionState::Done);
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+    }
+
+    #[test]
+    fn a_reached_goal_ends_the_loop_and_clears_goal_mode() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "fix the test");
+
+        app.apply_goal_evaluation(evaluation_runner(&app, true, "the test passes"));
+
+        assert_eq!(app.goal.status(), goal::GoalStatus::Reached);
+        assert_eq!(app.goal.loops(), 1);
+        assert_eq!(app.goal.last_reason(), Some("the test passes"));
+        assert!(app.status.active_modes.is_empty());
+        assert!(app.goal_pending_continuation.is_none());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                    if name == "goal" && body.contains("Goal reached"))
+        }));
+    }
+
+    #[test]
+    fn an_unreached_goal_with_tool_use_continues_the_loop() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "fix the test");
+        app.goal_last_turn_used_tools = true;
+
+        app.apply_goal_evaluation(evaluation_runner(&app, false, "the test still fails"));
+        assert!(app.goal.is_active());
+        assert_eq!(app.goal.loops(), 1);
+        assert!(app.goal_pending_continuation.is_some());
+
+        app.poll_goal();
+        assert!(app.harness.is_running());
+        assert!(!app.goal_last_turn_used_tools);
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::Context(text)
+                if text.contains("fix the test") && text.contains("the test still fails"))
+        }));
+        assert!(
+            !app.prompt_history()
+                .iter()
+                .any(|text| text.contains("still fails"))
+        );
+    }
+
+    #[test]
+    fn an_unreached_goal_without_tool_use_pauses_to_avoid_spinning() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "fix the test");
+        app.goal_last_turn_used_tools = false;
+
+        app.apply_goal_evaluation(evaluation_runner(&app, false, "no progress"));
+
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+        assert!(app.status.active_modes.is_empty());
+        assert!(app.goal_pending_continuation.is_none());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "goal" && body.contains("no tool calls"))
+        }));
+    }
+
     #[test]
     fn active_runs_queue_a_second_submission_instead_of_rejecting_it() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
@@ -4541,6 +5451,7 @@ mod tests {
                 running: false,
                 log: std::sync::Arc::clone(&log),
                 updates: std::sync::Arc::default(),
+                pending: std::sync::Arc::default(),
             }),
         );
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));

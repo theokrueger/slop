@@ -146,6 +146,10 @@ impl<'de> Deserialize<'de> for Thinking {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatItem {
     User(String),
+    /// Model-visible context that was not typed by the user (for example a
+    /// goal continuation prompt). It is sent to the model as a user message but
+    /// is hidden from the chat and prompt history.
+    Context(String),
     Assistant(String),
     Thinking(Thinking),
     System {

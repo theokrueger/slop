@@ -116,6 +116,7 @@ impl TerminalSession {
             app.advance_spinner();
             app.poll_harness();
             app.poll_compaction();
+            app.poll_goal();
             self.draw(app, theme)?;
             if event::poll(Duration::from_millis(50)).context("failed to poll terminal input")? {
                 app.handle_event(event::read().context("failed to read terminal input")?);

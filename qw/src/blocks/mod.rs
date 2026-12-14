@@ -44,9 +44,18 @@ pub(crate) trait ChatBlock {
     }
 }
 
+struct HiddenBlock;
+
+impl ChatBlock for HiddenBlock {
+    fn lines(&self, _theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
+        Vec::new()
+    }
+}
+
 pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
     match item {
         ChatItem::User(text) => Box::new(user::UserBlock { text }),
+        ChatItem::Context(_) => Box::new(HiddenBlock),
         ChatItem::Assistant(text) => Box::new(assistant::AssistantBlock { text }),
         ChatItem::Thinking(thinking) => Box::new(thinking::ThinkingBlock {
             text: &thinking.text,

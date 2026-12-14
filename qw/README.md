@@ -9,8 +9,12 @@ cargo run
 
 ## Commands
 
-Press **Alt+X** to open the command menu, then type to filter. Use Up/Down to
-select and Enter to run. If the prompt already contains text, opening the menu
+Type `/` at the start of the prompt (or press **Alt+X**) to open the command
+menu, then type to filter. Use Up/Down to select; Tab completes the command,
+subcommand, file, or model into the prompt and Enter runs it. After a command
+that takes arguments, the menu shows its subcommands and `<argument>`
+placeholders, with nested subcommands completing the same way. All completion
+menus share aligned columns; the file menu shows the basename and full path. If the prompt already contains text, opening the menu
 saves it as a draft, clears the prompt for the command filter, and restores the
 draft when the menu or a command's picker closes. `/tree` opens the full session
 tree with dedicated connectors, role labels, and an active path marker. Up/Down
@@ -54,33 +58,60 @@ the system-prompt state at the boundary.
 `/export` writes a Markdown transcript under the
 qw data directory. Left/Right still move
 through the prompt while a command menu is open, and the prompt cursor remains
-visible.
+visible. The tree, providers, resume, and branch screens render over the chat
+area, leaving the status bar and prompt line visible.
 
 Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
 project files and directories with `fd` (falling back to a directory walk),
 then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
+### Goals
+
+`/goal <objective>` sets a persistent goal and starts working on it. `/goal` or
+`/goal status` shows the objective, lifecycle, loop count, last evaluation, and
+whether an evaluation is in progress. `/goal pause` stops the evaluation loop;
+`/goal resume` reactivates the saved objective and continues work when idle.
+
+Goal continuation prompts are sent to the model as normal user messages but are
+hidden from the chat and prompt history. When a turn finishes while a goal is
+active, the assistant's text for that turn is sent to a clean-context evaluator
+using the current model. The evaluator has
+no conversation history and exactly two tools, `goal_pass` and `goal_fail`; it
+must call one with a short reason. `goal_pass` ends the loop. `goal_fail`
+restates the objective and starts another turn. A turn that made no tool calls
+does not get an automatic continuation: the goal is paused instead so the loop
+cannot spin, and `/goal resume` can restart it.
+
+The parenthesized mode list after the cost shows enabled modes: `goal` while a
+goal is active, `vthink` when thinking traces are shown with Ctrl+T, and
+`vtools` when tool output is expanded with Ctrl+O.
+
 ## Keys
 
 Queued prompts are shown dim above the status bar, labeled `Steering:` or
 `Follow-up:`, and are appended to the chat only when the agent takes them.
+Alt+Up pulls the most recently queued message back into the prompt, prepended
+above whatever is already typed; press it repeatedly to recover the rest.
 
 - **Enter**: submit the prompt; while the agent is running, add it to the
   steering queue, which is injected as a batch after the next assistant turn or
   tool batch
 - **Alt+Enter**: while the agent is running, add the prompt to the follow-up
   queue, which runs one message at a time once the agent yields; otherwise submit
+- **Alt+Up**: pop the most recently queued steering/follow-up message back into
+  the prompt, above the current draft
+- **Tab**: accept the highlighted completion (command, subcommand, file, or model)
 - **Shift+Enter**: insert a newline
 - **Ctrl+F**: edit the prompt in the configured external editor
-- **Alt+X**: open or close the command menu
+- **Alt+X**: open or close the command menu (typing `/` at the start of the prompt opens it too)
 - **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
 - **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output); otherwise quit
 - **Esc**: toggle the session tree (or close the active menu or modal view)
 - **Ctrl+G**: close the active menu or modal view (same cancel behavior as Esc)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
-- **Home / End**: jump to the top / bottom of chat
-- **Ctrl+PageUp / Ctrl+PageDown**: jump to the previous / next user prompt
+- **Home / End**: jump to the top / bottom of chat, or to the first / last item in an active menu
+- **Ctrl+PageUp / Ctrl+PageDown**: same as Home / End (chat boundaries or first / last menu item)
 - **Mouse wheel**: scroll chat
 - **Left mouse drag**: select chat text; click a tool block to toggle its expansion
 - **Ctrl+X**: copy the selected text using OSC 52 clipboard integration
@@ -120,13 +151,15 @@ reasoning fields, Responses reasoning items, and Gemini thought parts. Thinking
 from a different model is dropped. Streamed text, thinking, and tool-call
 arguments feed a rolling five-second TPS window, estimated at four characters
 per token until the provider reports the exact output count, which corrects
-the estimate. Activity stops, entries age out, and the rate fades to zero.
+the estimate. The numeric field stays five characters wide (`0.000`, `12.34`,
+` 1234`). Activity stops, entries age out, and the rate fades to zero.
 Provider usage updates context used and session cost using the cached base
 per-million-token rates. Chat Completions, Anthropic
 Messages, OpenAI Responses, and Gemini GenerateContent stream native deltas
 incrementally without word-splitting or artificial delays. Usage entries are persisted, so cost is restored on resume. Requests run on a
 background thread so the status bar can show the fixed-width state: `new`,
-`done`, `work`, or `comp`, with a reserved spinner slot and single-cell rotating
+`done`, `work`, `comp`, or `eval`, with a reserved spinner slot and single-cell
+rotating
 quadrant frames.
 
 A cache miss above the 1024-token noise floor appends an in-chat notice with the

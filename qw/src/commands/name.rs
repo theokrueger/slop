@@ -1,7 +1,9 @@
 use crate::app::App;
 use crate::chat::{ChatItem, Timing};
 
-use super::Command;
+use super::{ArgCompletion, Command};
+
+static NAME_ARGUMENTS: &[ArgCompletion] = &[ArgCompletion::placeholder("<name>", "Session name")];
 
 #[derive(Debug)]
 pub struct Name;
@@ -13,6 +15,10 @@ impl Command for Name {
 
     fn description(&self) -> &'static str {
         "Name the current session"
+    }
+
+    fn arguments(&self) -> &'static [ArgCompletion] {
+        NAME_ARGUMENTS
     }
 
     fn execute(&self, app: &mut App, full_text: &str) {
