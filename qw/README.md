@@ -212,8 +212,8 @@ parallel-safe calls execute together up to the next unsafe call; the unsafe
 call runs alone and the pattern repeats. Results always stay in call order.
 Each call in the batch appears in the chat immediately; calls waiting behind an
 unsafe barrier show a `pending` counter until they start. Tools expose
-`QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_PROVIDER`, `QW_MODEL`, and
-`QW_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
+`QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_MODEL`, and `QW_REASONING_LEVEL` to
+the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output
 already streamed into the chat.
 

@@ -389,7 +389,6 @@ impl Harness for LiveHarness {
                 data_dir: &data_dir,
                 session_id: &session_id,
                 session_file: session_file.as_deref(),
-                provider: &model.provider,
                 model: &model.id,
                 thinking_level: &thinking_level,
             };
@@ -548,12 +547,8 @@ impl Harness for LiveHarness {
                                             is_error: result.is_error,
                                             timing: Timing::new(elapsed_ms, elapsed_ms),
                                         }));
-                                    messages.push(ChatMessage::tool(
-                                        result.output.clone(),
-                                        call.id.clone(),
-                                    ));
                                 };
-                            crate::tools::execute_batch(
+                            let results = crate::tools::execute_batch(
                                 &tool_calls,
                                 &environment,
                                 &worker_cancellation,
@@ -561,6 +556,12 @@ impl Harness for LiveHarness {
                                 &on_output,
                                 &mut on_complete,
                             );
+                            for (index, (result, _)) in results.into_iter().enumerate() {
+                                if let Some(call) = tool_calls.get(index) {
+                                    messages
+                                        .push(ChatMessage::tool(result.output, call.id.clone()));
+                                }
+                            }
                         }
                         if worker_cancellation.load(Ordering::Relaxed) {
                             return;

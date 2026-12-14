@@ -41,7 +41,6 @@ pub struct ToolEnvironment<'a> {
     pub data_dir: &'a Path,
     pub session_id: &'a str,
     pub session_file: Option<&'a Path>,
-    pub provider: &'a str,
     pub model: &'a str,
     pub thinking_level: &'a str,
 }
@@ -102,23 +101,41 @@ pub(crate) fn execute_batch(
                     on_start(index);
                 }
                 let group = std::thread::scope(|scope| {
+                    let (sender, receiver) = std::sync::mpsc::channel();
                     let handles = (start..end)
                         .map(|index| {
+                            let sender = sender.clone();
                             scope.spawn(move || {
-                                run_one(calls, index, environment, cancelled, on_output)
+                                let (result, elapsed) =
+                                    run_one(calls, index, environment, cancelled, on_output);
+                                let _ = sender.send((index, result, elapsed));
                             })
                         })
                         .collect::<Vec<_>>();
-                    handles
+                    drop(sender);
+                    let mut completed: Vec<Option<(ToolResult, Duration)>> =
+                        (start..end).map(|_| None).collect();
+                    while let Ok((index, result, elapsed)) = receiver.recv() {
+                        on_complete(index, &result, elapsed);
+                        completed[index - start] = Some((result, elapsed));
+                    }
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    completed
                         .into_iter()
-                        .map(|handle| handle.join().unwrap_or_else(|_| panic_result()))
+                        .enumerate()
+                        .map(|(offset, slot)| match slot {
+                            Some(done) => done,
+                            None => {
+                                let value = panic_result();
+                                on_complete(start + offset, &value.0, value.1);
+                                value
+                            }
+                        })
                         .collect::<Vec<_>>()
                 });
-                for (offset, (result, elapsed)) in group.into_iter().enumerate() {
-                    let index = start + offset;
-                    on_complete(index, &result, elapsed);
-                    results.push((result, elapsed));
-                }
+                results.extend(group);
             }
             start = end;
         }
@@ -226,7 +243,6 @@ mod tests {
             data_dir: directory,
             session_id: "test",
             session_file: None,
-            provider: "test",
             model: "test",
             thinking_level: "off",
         };
@@ -291,7 +307,7 @@ mod tests {
     fn batch_callbacks_group_parallel_runs_before_unsafe_calls() {
         let directory = tempfile::tempdir().unwrap();
         let calls = vec![
-            bash_call("p0", "true", Some(true)),
+            bash_call("p0", "sleep 0.15", Some(true)),
             bash_call("p1", "true", Some(true)),
             bash_call("u", "true", None),
             bash_call("p2", "true", Some(true)),
@@ -301,7 +317,6 @@ mod tests {
             data_dir: directory.path(),
             session_id: "test",
             session_file: None,
-            provider: "test",
             model: "test",
             thinking_level: "off",
         };
@@ -319,10 +334,11 @@ mod tests {
                 complete_order.lock().unwrap().push(format!("done {index}"));
             },
         );
+        let observed = order.lock().unwrap().clone();
         assert_eq!(
-            *order.lock().unwrap(),
+            observed,
             [
-                "start 0", "start 1", "done 0", "done 1", "start 2", "done 2", "start 3", "done 3"
+                "start 0", "start 1", "done 1", "done 0", "start 2", "done 2", "start 3", "done 3"
             ]
         );
     }
@@ -351,7 +367,6 @@ mod tests {
             data_dir: Path::new("."),
             session_id: "test",
             session_file: None,
-            provider: "test",
             model: "test",
             thinking_level: "off",
         };

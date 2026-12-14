@@ -5370,12 +5370,16 @@ mod tests {
             id: "call_0".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
-            result: "done".into(),
-            is_error: false,
+            result: "failed".into(),
+            is_error: true,
             timing: Timing::new(900, 900),
         });
         assert_eq!(app.live_tools.len(), 1);
         assert!(app.live_tools.contains_key("call_1"));
+        assert!(matches!(
+            &app.chat[0],
+            ChatItem::ToolCall { is_error: true, result, .. } if result == "failed"
+        ));
 
         app.complete_live_tool(ChatItem::ToolCall {
             id: "call_1".into(),

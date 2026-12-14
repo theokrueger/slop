@@ -167,11 +167,9 @@ fn run(
         .current_dir(environment.cwd)
         .env_remove("QW_SESSION_ID")
         .env_remove("QW_SESSION_FILE")
-        .env_remove("QW_PROVIDER")
         .env_remove("QW_MODEL")
         .env_remove("QW_REASONING_LEVEL")
         .env("QW_SESSION_ID", environment.session_id)
-        .env("QW_PROVIDER", environment.provider)
         .env("QW_MODEL", environment.model)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1023,7 +1021,6 @@ mod tests {
             data_dir: directory,
             session_id: "test",
             session_file: None,
-            provider: "opencode-go",
             model: "test",
             thinking_level: "off",
         };
@@ -1063,7 +1060,6 @@ mod tests {
             data_dir: directory.path(),
             session_id: "test",
             session_file: None,
-            provider: "test",
             model: "test",
             thinking_level: "",
         };
@@ -1166,7 +1162,6 @@ mod tests {
                 data_dir: &directory,
                 session_id: "test",
                 session_file: None,
-                provider: "opencode-go",
                 model: "test",
                 thinking_level: "off",
             };
