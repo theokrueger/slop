@@ -16,6 +16,7 @@ use crate::theme::Theme;
 use crate::tree::{FlatTreeEntry, TreeEntryKind, TreeView};
 
 const MAX_PROMPT_HEIGHT: u16 = 7;
+const MAX_QUEUE_LINES: u16 = 3;
 const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
@@ -62,7 +63,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     let menu_height = menu.as_ref().map_or(0, |menu| {
         (menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16
     });
-    let reserved_height = status_height + 1 + menu_height;
+    let queued = app.queued_messages();
+    let queue_height = (queued.len() as u16).min(MAX_QUEUE_LINES);
+    let reserved_height = status_height + 1 + menu_height + queue_height;
     let max_prompt_height = area.height.saturating_sub(reserved_height).max(1);
     let prompt_height =
         (wrapped.lines.len() as u16).clamp(1, max_prompt_height.min(MAX_PROMPT_HEIGHT));
@@ -71,13 +74,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if menu_height > 0 {
         constraints.push(Constraint::Length(menu_height));
     }
+    if queue_height > 0 {
+        constraints.push(Constraint::Length(queue_height));
+    }
     constraints.extend([
         Constraint::Length(status_height),
         Constraint::Length(prompt_height),
     ]);
     let areas = Layout::vertical(constraints).split(area);
     let chat_area = areas[0];
-    let menu_area = (menu_height > 0).then_some(areas[1]);
+    let mut next = 1;
+    let menu_area = (menu_height > 0).then(|| {
+        let area = areas[next];
+        next += 1;
+        area
+    });
+    let queue_area = (queue_height > 0).then(|| {
+        let area = areas[next];
+        next += 1;
+        area
+    });
     let status_area = areas[areas.len() - 2];
     let prompt_area = areas[areas.len() - 1];
 
@@ -85,8 +101,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if let (Some(menu_area), Some(menu)) = (menu_area, menu.as_ref()) {
         draw_menu(frame, menu_area, menu, theme);
     }
+    if let Some(queue_area) = queue_area {
+        draw_queued(frame, queue_area, &queued, theme);
+    }
     draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
-    draw_query_indicator(frame, status_area, app, theme);
+    // Keep the query overlay on the chat row, above any queued-message lines.
+    draw_query_indicator(frame, queue_area.unwrap_or(status_area), app, theme);
     draw_prompt(frame, prompt_area, &wrapped, theme, app.cursor_visible());
 }
 
@@ -1167,6 +1187,33 @@ fn draw_status(
     );
 }
 
+/// Pending mid-run messages, shown dim above the status bar.
+fn draw_queued(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    queued: &[(&'static str, String)],
+    theme: &Theme,
+) {
+    let style = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let shown = area.height as usize;
+    for (index, (label, text)) in queued.iter().take(shown).enumerate() {
+        let line = if index + 1 == shown && queued.len() > shown {
+            format!("{} more queued", queued.len() - shown + 1)
+        } else {
+            let first = text.lines().next().unwrap_or_default();
+            format!("{label}: {first}")
+        };
+        frame.render_widget(
+            Paragraph::new(line).style(style),
+            Rect {
+                y: area.y + index as u16,
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
 fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     if area.is_empty() {
         return;
@@ -1727,6 +1774,26 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert!(!row(&terminal, 7).contains("query"));
+    }
+
+    #[test]
+    fn queued_messages_render_above_the_status_bar() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.steer_queue.push_back("do this".into());
+        app.follow_up_queue.push_back("then that".into());
+        let backend = TestBackend::new(100, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let rows = (0..8).map(|y| row(&terminal, y)).collect::<Vec<_>>();
+        let screen = rows.join("\n");
+        assert!(screen.contains("Steering: do this"));
+        assert!(screen.contains("Follow-up: then that"));
+        // The status bar stays on the last row above the prompt.
+        assert!(rows[6].contains("0TPS"));
     }
 
     #[test]

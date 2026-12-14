@@ -1,5 +1,6 @@
 //! Model execution, streaming, usage accounting, and the UI/harness boundary.
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
@@ -117,6 +118,22 @@ fn round_significant(value: u64, significant_digits: u32) -> u64 {
     rounded.min(u128::from(u64::MAX)) as u64
 }
 
+/// Which queue a message entered while the agent was working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueKind {
+    /// Injected together with the other queued steering messages after the
+    /// next assistant turn or tool batch.
+    Steer,
+    /// Injected one at a time once the agent would otherwise stop.
+    FollowUp,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedMessage {
+    kind: QueueKind,
+    text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamUpdate {
     Text(String),
@@ -126,6 +143,7 @@ pub enum StreamUpdate {
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
     Usage(u64),
+    QueueDelivered(QueueKind, String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -185,6 +203,16 @@ pub trait Harness: Debug {
     fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
         None
     }
+
+    /// Queue a message to inject after the next assistant turn or tool batch.
+    fn steer(&mut self, _prompt: &str) -> bool {
+        false
+    }
+
+    /// Queue a message to run after the agent would otherwise stop.
+    fn follow_up(&mut self, _prompt: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -226,6 +254,7 @@ enum LiveEvent {
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
     Usage(u64),
+    QueueDelivered(QueueKind, String),
     Done(LiveRun, Duration, ModelChoice),
 }
 
@@ -238,6 +267,7 @@ pub struct LiveHarness {
     receiver: Option<Receiver<LiveEvent>>,
     pending: Option<(LiveRun, Duration, Option<ModelChoice>)>,
     cancellation: Option<Arc<AtomicBool>>,
+    queue: Option<mpsc::Sender<QueuedMessage>>,
 }
 
 impl Harness for LiveHarness {
@@ -273,6 +303,8 @@ impl Harness for LiveHarness {
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
         let (sender, receiver) = mpsc::channel();
+        let (queue_sender, queue_receiver) = mpsc::channel();
+        self.queue = Some(queue_sender);
         let cancellation = Arc::new(AtomicBool::new(false));
         let worker_cancellation = Arc::clone(&cancellation);
         self.cancellation = Some(cancellation);
@@ -280,6 +312,8 @@ impl Harness for LiveHarness {
             let started = Instant::now();
             let mut messages = messages;
             let mut items = Vec::new();
+            let mut follow_ups = VecDeque::new();
+            let mut tool_rounds = 0;
             let mut usage = providers::Usage::default();
             let specifications = crate::tools::specs();
             let environment = crate::tools::ToolEnvironment {
@@ -291,7 +325,7 @@ impl Harness for LiveHarness {
                 model: &model.id,
                 thinking_level: &thinking_level,
             };
-            for _ in 0..MAX_TOOL_ROUNDS {
+            loop {
                 if worker_cancellation.load(Ordering::Relaxed) {
                     return;
                 }
@@ -338,17 +372,45 @@ impl Harness for LiveHarness {
                             .cache_write_tokens
                             .saturating_add(completion.usage.cache_write_tokens);
                         if completion.tool_calls.is_empty() {
-                            if !completion.thinking.trim().is_empty() {
-                                items.push(ChatItem::Thinking(Thinking::with_replay(
-                                    completion.thinking.clone(),
-                                    completion.thinking_signature.clone(),
-                                    model.provider.clone(),
-                                    model.id.clone(),
-                                )));
+                            // The agent would stop here. Steering wins; otherwise
+                            // take exactly one follow-up and let it run.
+                            let queued = take_stop_messages(&queue_receiver, &mut follow_ups);
+                            if queued.is_empty() {
+                                if !completion.thinking.trim().is_empty() {
+                                    items.push(ChatItem::Thinking(Thinking::with_replay(
+                                        completion.thinking.clone(),
+                                        completion.thinking_signature.clone(),
+                                        model.provider.clone(),
+                                        model.id.clone(),
+                                    )));
+                                }
+                                if !completion.text.trim().is_empty() {
+                                    items.push(ChatItem::Assistant(completion.text.clone()));
+                                }
+                                let elapsed = started.elapsed();
+                                let _ = sender.send(LiveEvent::Done(
+                                    LiveRun { items, usage },
+                                    elapsed,
+                                    model,
+                                ));
+                                return;
                             }
-                            if !completion.text.trim().is_empty() {
-                                items.push(ChatItem::Assistant(completion.text.clone()));
-                            }
+                            emit_completion_items(&completion, &model, &sender);
+                            messages.push(ChatMessage::assistant_with_thinking(
+                                completion.text.clone(),
+                                completion.thinking.clone(),
+                                completion.thinking_signature.clone(),
+                            ));
+                            inject_queued(queued, &mut messages, &sender);
+                            continue;
+                        }
+                        tool_rounds += 1;
+                        if tool_rounds > MAX_TOOL_ROUNDS {
+                            items.push(ChatItem::Error {
+                                source: "provider".into(),
+                                body: format!("Tool loop exceeded {MAX_TOOL_ROUNDS} rounds."),
+                                timing: Timing::new(0, 0),
+                            });
                             let elapsed = started.elapsed();
                             let _ = sender.send(LiveEvent::Done(
                                 LiveRun { items, usage },
@@ -357,21 +419,7 @@ impl Harness for LiveHarness {
                             ));
                             return;
                         }
-                        if !completion.thinking.trim().is_empty() {
-                            let _ = sender.send(LiveEvent::Item(ChatItem::Thinking(
-                                Thinking::with_replay(
-                                    completion.thinking.clone(),
-                                    completion.thinking_signature.clone(),
-                                    model.provider.clone(),
-                                    model.id.clone(),
-                                ),
-                            )));
-                        }
-                        if !completion.text.trim().is_empty() {
-                            let _ = sender.send(LiveEvent::Item(ChatItem::Assistant(
-                                completion.text.clone(),
-                            )));
-                        }
+                        emit_completion_items(&completion, &model, &sender);
                         messages.push(ChatMessage::assistant_tools_with_thinking(
                             completion.text.clone(),
                             completion.thinking.clone(),
@@ -419,6 +467,8 @@ impl Harness for LiveHarness {
                                 return;
                             }
                         }
+                        let queued = take_steering(&queue_receiver, &mut follow_ups);
+                        inject_queued(queued, &mut messages, &sender);
                     }
                     Err(error) => {
                         items.push(provider_error_item(&error));
@@ -429,13 +479,6 @@ impl Harness for LiveHarness {
                     }
                 }
             }
-            items.push(ChatItem::Error {
-                source: "provider".into(),
-                body: format!("Tool loop exceeded {MAX_TOOL_ROUNDS} rounds."),
-                timing: Timing::new(0, 0),
-            });
-            let elapsed = started.elapsed();
-            let _ = sender.send(LiveEvent::Done(LiveRun { items, usage }, elapsed, model));
         });
         self.receiver = Some(receiver);
         self.running = true;
@@ -455,10 +498,14 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::ToolOutput { id, delta }) => Some(StreamUpdate::ToolOutput { id, delta }),
             Ok(LiveEvent::ToolComplete(item)) => Some(StreamUpdate::ToolComplete(item)),
             Ok(LiveEvent::Usage(tokens)) => Some(StreamUpdate::Usage(tokens)),
+            Ok(LiveEvent::QueueDelivered(kind, text)) => {
+                Some(StreamUpdate::QueueDelivered(kind, text))
+            }
             Ok(LiveEvent::Done(run, elapsed, model)) => {
                 self.pending = Some((run, elapsed, Some(model)));
                 self.receiver = None;
                 self.cancellation = None;
+                self.queue = None;
                 self.running = false;
                 None
             }
@@ -478,6 +525,7 @@ impl Harness for LiveHarness {
                 ));
                 self.receiver = None;
                 self.cancellation = None;
+                self.queue = None;
                 self.running = false;
                 None
             }
@@ -514,6 +562,15 @@ impl Harness for LiveHarness {
         self.running = false;
         self.receiver = None;
         self.pending = None;
+        self.queue = None;
+    }
+
+    fn steer(&mut self, prompt: &str) -> bool {
+        self.send_queued(QueueKind::Steer, prompt)
+    }
+
+    fn follow_up(&mut self, prompt: &str) -> bool {
+        self.send_queued(QueueKind::FollowUp, prompt)
     }
 
     fn is_running(&self) -> bool {
@@ -522,6 +579,20 @@ impl Harness for LiveHarness {
 
     fn take_metrics(&mut self) -> Option<RunMetrics> {
         self.last_metrics.take()
+    }
+}
+
+impl LiveHarness {
+    fn send_queued(&mut self, kind: QueueKind, prompt: &str) -> bool {
+        let Some(queue) = self.queue.as_ref() else {
+            return false;
+        };
+        queue
+            .send(QueuedMessage {
+                kind,
+                text: prompt.to_owned(),
+            })
+            .is_ok()
     }
 }
 
@@ -538,6 +609,71 @@ fn provider_error_item(error: &anyhow::Error) -> ChatItem {
             body: format!("{error:#}"),
             timing: Timing::new(0, 0),
         }
+    }
+}
+
+/// Send the assistant thinking and text for a turn that will be followed by
+/// more work (tools or a queued message).
+fn emit_completion_items(
+    completion: &providers::Completion,
+    model: &ModelChoice,
+    sender: &mpsc::Sender<LiveEvent>,
+) {
+    if !completion.thinking.trim().is_empty() {
+        let _ = sender.send(LiveEvent::Item(ChatItem::Thinking(Thinking::with_replay(
+            completion.thinking.clone(),
+            completion.thinking_signature.clone(),
+            model.provider.clone(),
+            model.id.clone(),
+        ))));
+    }
+    if !completion.text.trim().is_empty() {
+        let _ = sender.send(LiveEvent::Item(ChatItem::Assistant(
+            completion.text.clone(),
+        )));
+    }
+}
+
+/// Drain steering messages and stash follow-ups for the next stop.
+fn take_steering(
+    receiver: &Receiver<QueuedMessage>,
+    follow_ups: &mut VecDeque<QueuedMessage>,
+) -> Vec<QueuedMessage> {
+    let mut steering = Vec::new();
+    while let Ok(message) = receiver.try_recv() {
+        match message.kind {
+            QueueKind::Steer => steering.push(message),
+            QueueKind::FollowUp => follow_ups.push_back(message),
+        }
+    }
+    steering
+}
+
+/// Messages to inject when the agent would otherwise stop: every queued
+/// steering message, or exactly one follow-up.
+fn take_stop_messages(
+    receiver: &Receiver<QueuedMessage>,
+    follow_ups: &mut VecDeque<QueuedMessage>,
+) -> Vec<QueuedMessage> {
+    let mut queued = take_steering(receiver, follow_ups);
+    if queued.is_empty()
+        && let Some(message) = follow_ups.pop_front()
+    {
+        queued.push(message);
+    }
+    queued
+}
+
+/// Append queued user messages to the conversation and tell the UI to show
+/// them as delivered.
+fn inject_queued(
+    queued: Vec<QueuedMessage>,
+    messages: &mut Vec<ChatMessage>,
+    sender: &mpsc::Sender<LiveEvent>,
+) {
+    for message in queued {
+        messages.push(ChatMessage::user(message.text.clone()));
+        let _ = sender.send(LiveEvent::QueueDelivered(message.kind, message.text));
     }
 }
 
@@ -673,6 +809,74 @@ mod tests {
         for frame in SPINNER_FRAMES {
             assert_eq!(unicode_width::UnicodeWidthStr::width(frame), 1);
         }
+    }
+
+    #[test]
+    fn steering_drains_all_and_follow_ups_wait_for_stops() {
+        let (sender, receiver) = mpsc::channel();
+        for (kind, text) in [
+            (QueueKind::Steer, "first"),
+            (QueueKind::FollowUp, "later"),
+            (QueueKind::Steer, "second"),
+        ] {
+            sender
+                .send(QueuedMessage {
+                    kind,
+                    text: text.into(),
+                })
+                .unwrap();
+        }
+        let mut follow_ups = VecDeque::new();
+        let steering = take_steering(&receiver, &mut follow_ups);
+        assert_eq!(
+            steering
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups.pop_front().unwrap().text, "later");
+        assert!(follow_ups.is_empty());
+    }
+
+    #[test]
+    fn stop_takes_all_steering_then_one_follow_up_per_stop() {
+        let (sender, receiver) = mpsc::channel();
+        let mut follow_ups = VecDeque::new();
+        for (kind, text) in [
+            (QueueKind::FollowUp, "later one"),
+            (QueueKind::FollowUp, "later two"),
+            (QueueKind::Steer, "steer"),
+        ] {
+            sender
+                .send(QueuedMessage {
+                    kind,
+                    text: text.into(),
+                })
+                .unwrap();
+        }
+
+        let first = take_stop_messages(&receiver, &mut follow_ups);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].text, "steer");
+
+        let second = take_stop_messages(&receiver, &mut follow_ups);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].text, "later one");
+
+        let third = take_stop_messages(&receiver, &mut follow_ups);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].text, "later two");
+
+        assert!(take_stop_messages(&receiver, &mut follow_ups).is_empty());
+    }
+
+    #[test]
+    fn live_harness_rejects_queueing_without_a_run() {
+        let mut harness = LiveHarness::default();
+        assert!(!harness.steer("steer"));
+        assert!(!harness.follow_up("follow up"));
     }
 
     #[test]

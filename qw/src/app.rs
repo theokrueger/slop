@@ -14,7 +14,8 @@ use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
 use crate::config::Config;
 use crate::editor::Editor;
 use crate::harness::{
-    DummyHarness, Harness, HarnessContext, RunMetrics, SessionState, Status, StreamUpdate,
+    DummyHarness, Harness, HarnessContext, QueueKind, RunMetrics, SessionState, Status,
+    StreamUpdate,
 };
 use crate::menu::{Menu, MenuAction, MenuKind};
 use crate::providers::{self, ModelChoice, ModelVisibility, ProviderStatus};
@@ -241,6 +242,8 @@ pub struct App {
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
+    pub(crate) steer_queue: VecDeque<String>,
+    pub(crate) follow_up_queue: VecDeque<String>,
     tps: TpsMeter,
     tps_rendered_at: Instant,
     live_tool_start: Option<(String, Instant)>,
@@ -301,6 +304,8 @@ impl App {
             stream_text_index: None,
             stream_thinking_index: None,
             cache_baseline: None,
+            steer_queue: VecDeque::new(),
+            follow_up_queue: VecDeque::new(),
             tps: TpsMeter::default(),
             tps_rendered_at: Instant::now(),
             live_tool_start: None,
@@ -371,10 +376,15 @@ impl App {
                     self.tps.finish_message(tokens, now);
                     self.refresh_tps(now, true);
                 }
+                StreamUpdate::QueueDelivered(kind, text) => {
+                    self.deliver_queued(kind, text);
+                }
             }
         }
         if let Some(items) = self.harness.poll_response() {
             self.finish_streaming();
+            self.steer_queue.clear();
+            self.follow_up_queue.clear();
             for item in items {
                 self.push_chat(item);
             }
@@ -646,6 +656,8 @@ impl App {
             self.harness.cancel();
             self.finish_streaming();
             self.tps.start_message();
+            self.steer_queue.clear();
+            self.follow_up_queue.clear();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -807,6 +819,8 @@ impl App {
                 reported,
             });
         self.status.context_used = self.session.context_tokens();
+        self.steer_queue.clear();
+        self.follow_up_queue.clear();
         self.tps.reset();
         self.tps_rendered_at = Instant::now();
         self.status.tokens_per_second = 0.0;
@@ -893,6 +907,62 @@ impl App {
                 body: format!("Could not record model change: {error:#}"),
                 timing: Timing::new(0, 0),
             });
+        }
+    }
+
+    fn deliver_queued(&mut self, kind: QueueKind, text: String) {
+        match kind {
+            QueueKind::Steer => {
+                self.steer_queue.pop_front();
+            }
+            QueueKind::FollowUp => {
+                self.follow_up_queue.pop_front();
+            }
+        }
+        self.finish_streaming();
+        self.push_chat(ChatItem::User(text));
+        self.chat_scroll.scroll_to_bottom();
+    }
+
+    /// Queued messages in display order, with their queue labels.
+    pub(crate) fn queued_messages(&self) -> Vec<(&'static str, String)> {
+        self.steer_queue
+            .iter()
+            .map(|text| ("Steering", text.clone()))
+            .chain(
+                self.follow_up_queue
+                    .iter()
+                    .map(|text| ("Follow-up", text.clone())),
+            )
+            .collect()
+    }
+
+    /// Move the editor contents into one of the mid-run queues.
+    fn queue_prompt(&mut self, kind: QueueKind) {
+        let text = self.editor.text().trim_end().to_owned();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.reset_prompt_history();
+        self.clear_selection();
+        self.editor.clear();
+        let queued = match kind {
+            QueueKind::Steer => self.harness.steer(&text),
+            QueueKind::FollowUp => self.harness.follow_up(&text),
+        };
+        if !queued {
+            self.push_chat(ChatItem::System {
+                name: "queue".into(),
+                params: String::new(),
+                body: "Could not queue the message.".into(),
+                timing: Timing::new(0, 0),
+            });
+            self.chat_scroll.scroll_to_bottom();
+            return;
+        }
+        match kind {
+            QueueKind::Steer => self.steer_queue.push_back(text),
+            QueueKind::FollowUp => self.follow_up_queue.push_back(text),
         }
     }
 
@@ -1393,6 +1463,9 @@ impl App {
             }
             KeyCode::Enter if self.menu.is_some() => {
                 self.accept_menu();
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.follow_up_submit();
             }
             KeyCode::Enter => self.submit(),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2128,6 +2201,8 @@ impl App {
             self.harness.cancel();
             self.finish_streaming();
             self.tps.start_message();
+            self.steer_queue.clear();
+            self.follow_up_queue.clear();
             if let Some(tool) = live_tool
                 && let Err(error) = self.session.append_message(tool.clone())
             {
@@ -2342,18 +2417,23 @@ impl App {
         }
     }
 
+    fn follow_up_submit(&mut self) {
+        if self.editor.text().trim().is_empty() {
+            return;
+        }
+        if self.harness.is_running() {
+            self.queue_prompt(QueueKind::FollowUp);
+            return;
+        }
+        self.submit();
+    }
+
     fn submit(&mut self) {
         if self.editor.text().trim().is_empty() {
             return;
         }
         if self.harness.is_running() {
-            self.chat.push(ChatItem::System {
-                name: "provider".into(),
-                params: String::new(),
-                body: "Wait for the current response or press Ctrl+C to cancel it.".into(),
-                timing: Timing::new(0, 0),
-            });
-            self.chat_scroll.scroll_to_bottom();
+            self.queue_prompt(QueueKind::Steer);
             return;
         }
         if self.compaction.is_some() {
@@ -2729,6 +2809,59 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct QueueLog {
+        steered: Vec<String>,
+        followed_up: Vec<String>,
+    }
+
+    #[derive(Debug, Default)]
+    struct QueueHarness {
+        running: bool,
+        log: std::sync::Arc<std::sync::Mutex<QueueLog>>,
+        updates: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<StreamUpdate>>>,
+    }
+
+    impl Harness for QueueHarness {
+        fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+            Vec::new()
+        }
+
+        fn submit_with_context(&mut self, _context: HarnessContext<'_>) -> Vec<ChatItem> {
+            self.running = true;
+            Vec::new()
+        }
+
+        fn poll_stream(&mut self) -> Option<StreamUpdate> {
+            self.updates.lock().unwrap().pop_front()
+        }
+
+        fn cancel(&mut self) {
+            self.running = false;
+        }
+
+        fn is_running(&self) -> bool {
+            self.running
+        }
+
+        fn steer(&mut self, prompt: &str) -> bool {
+            self.log.lock().unwrap().steered.push(prompt.to_owned());
+            true
+        }
+
+        fn follow_up(&mut self, prompt: &str) -> bool {
+            self.log.lock().unwrap().followed_up.push(prompt.to_owned());
+            true
+        }
+    }
+
+    fn start_queue_run(app: &mut App) {
+        app.handle_event(Event::Paste("first prompt".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.harness.is_running());
+        assert!(app.editor.is_empty());
+    }
+
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
     }
@@ -2816,6 +2949,83 @@ mod tests {
 
         // 400 characters estimate 100 tokens, corrected up to the reported 200.
         assert!((app.status.tokens_per_second - 200.0 / 0.15).abs() < 1.0);
+    }
+
+    #[test]
+    fn enter_queues_steering_and_alt_enter_queues_follow_ups_while_running() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log: std::sync::Arc::clone(&log),
+                updates: std::sync::Arc::default(),
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        start_queue_run(&mut app);
+
+        app.handle_event(Event::Paste("steer one".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("steer two".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("later".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT));
+
+        assert!(app.editor.is_empty());
+        assert_eq!(
+            app.queued_messages(),
+            vec![
+                ("Steering", "steer one".to_owned()),
+                ("Steering", "steer two".to_owned()),
+                ("Follow-up", "later".to_owned()),
+            ]
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.steered, ["steer one", "steer two"]);
+        assert_eq!(log.followed_up, ["later"]);
+        // Queued prompts stay out of the chat until the harness delivers them.
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::User(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn delivered_queue_messages_become_user_chat_items_and_leave_the_queue() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log,
+                updates: std::sync::Arc::clone(&updates),
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        start_queue_run(&mut app);
+        app.handle_event(Event::Paste("steer one".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("later".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT));
+
+        updates.lock().unwrap().extend([
+            StreamUpdate::QueueDelivered(QueueKind::Steer, "steer one".into()),
+            StreamUpdate::QueueDelivered(QueueKind::FollowUp, "later".into()),
+        ]);
+        app.poll_harness();
+
+        assert!(app.queued_messages().is_empty());
+        assert_eq!(app.chat.last(), Some(&ChatItem::User("later".into())));
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "steer one"))
+        );
     }
 
     #[test]
@@ -4323,8 +4533,16 @@ mod tests {
     }
 
     #[test]
-    fn active_runs_reject_a_second_submission_without_consuming_it() {
-        let mut app = App::with_harness("qw".into(), Box::<AsyncHarness>::default());
+    fn active_runs_queue_a_second_submission_instead_of_rejecting_it() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(QueueLog::default()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log: std::sync::Arc::clone(&log),
+                updates: std::sync::Arc::default(),
+            }),
+        );
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
         app.handle_event(Event::Paste("first".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -4332,7 +4550,8 @@ mod tests {
 
         app.handle_event(Event::Paste("second".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.editor.text(), "second");
+        assert!(app.editor.is_empty());
+        assert_eq!(log.lock().unwrap().steered, ["second"]);
         assert_eq!(
             app.chat
                 .iter()

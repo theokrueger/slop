@@ -62,7 +62,14 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
 ## Keys
 
-- **Enter**: submit the prompt to the selected model
+Queued prompts are shown dim above the status bar, labeled `Steering:` or
+`Follow-up:`, and are appended to the chat only when the agent takes them.
+
+- **Enter**: submit the prompt; while the agent is running, add it to the
+  steering queue, which is injected as a batch after the next assistant turn or
+  tool batch
+- **Alt+Enter**: while the agent is running, add the prompt to the follow-up
+  queue, which runs one message at a time once the agent yields; otherwise submit
 - **Shift+Enter**: insert a newline
 - **Ctrl+F**: edit the prompt in the configured external editor
 - **Alt+X**: open or close the command menu
@@ -91,9 +98,10 @@ prompt grows with wrapped and explicit lines up to seven rows, with `^` / `v`
 indicators for hidden content above or below. Multiline prompts highlight the
 current line's text, hl-line-style, without filling the trailing blank space.
 The prompt cursor blinks while the terminal window has focus and is solid
-otherwise; terminals that do not report focus events always blink. Shift+Enter requires a terminal
-that supports the kitty keyboard protocol; other terminals may report it as a
-plain Enter.
+otherwise; terminals that do not report focus events always blink. Shift+Enter
+and Alt+Enter require a terminal that supports the kitty keyboard protocol;
+other terminals may report them as plain Enter, so Shift+Enter cannot insert a
+newline and Alt+Enter cannot queue a follow-up.
 
 ## Model requests
 
