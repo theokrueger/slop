@@ -55,8 +55,10 @@ turn-prefix checkpoint. A previous checkpoint is updated rather than
 re-summarized, thinking is omitted from the summarization transcript, tool
 results are truncated, and the checkpoint records read and modified files and
 the system-prompt state at the boundary.
-`/export` writes a Markdown transcript under the
-qw data directory. Left/Right still move
+`/aside <question>` asks a side question with a snapshot of the current
+conversation. It runs in parallel with no tools, and its answer is displayed in
+the chat without becoming part of the main model context.
+`/export` writes a Markdown transcript under the qw data directory. Left/Right still move
 through the prompt while a command menu is open, and the prompt cursor remains
 visible. The tree, providers, resume, and branch screens render over the chat
 area, leaving the status bar and prompt line visible.
@@ -83,8 +85,9 @@ does not get an automatic continuation: the goal is paused instead so the loop
 cannot spin, and `/goal resume` can restart it.
 
 The parenthesized mode list after the cost shows enabled modes: `goal` while a
-goal is active, `vthink` when thinking traces are shown with Ctrl+T, and
-`vtools` when tool output is expanded with Ctrl+O.
+goal is active, `vthink` when thinking traces are shown with Ctrl+T, `vtools`
+when tool output is expanded with Ctrl+O, and `Naside` while N side questions
+are in flight.
 
 ## Keys
 
@@ -106,7 +109,7 @@ above whatever is already typed; press it repeatedly to recover the rest.
 - **Alt+X**: open or close the command menu (typing `/` at the start of the prompt opens it too)
 - **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
-- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output); otherwise quit
+- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output, and marking a running tool failed); otherwise quit
 - **Esc**: toggle the session tree (or close the active menu or modal view)
 - **Ctrl+G**: close the active menu or modal view (same cancel behavior as Esc)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
@@ -194,8 +197,8 @@ output is saved under `~/.local/share/qw/tool-output/`. Tool calls appear in the
 chat as execution starts; with detailed tool output enabled, stdout/stderr is
 shown incrementally while the command runs, and expanded logs display only the
 last 15 lines with an omitted-line count. The completed output is persisted
-once the command finishes. A command that is aborted reports `Command aborted`,
-and a timeout reports `Command timed out after <seconds> seconds`. Tool calls
+once the command finishes. A command that is aborted reports `Command aborted` and is
+marked as a failed tool, and a timeout reports `Command timed out after <seconds> seconds`. Tool calls
 show a right-aligned counter: `elapsed/timeout` when a timeout is set, or just
 the elapsed time when none is. The elapsed side counts up while the command
 runs, and the right side is the command's configured timeout. Bash entries

@@ -3,6 +3,7 @@
 
 use crate::app::App;
 
+mod aside;
 mod branch;
 mod clear;
 mod compact;
@@ -122,6 +123,7 @@ fn resolve_arguments<'a>(nodes: &'a [ArgCompletion], args: &str) -> Vec<&'a ArgC
 }
 
 pub static COMMANDS: &[&dyn Command] = &[
+    &aside::Aside,
     &branch::Branch,
     &clear::Clear,
     &compact::Compact,
@@ -159,11 +161,11 @@ mod tests {
 
     #[test]
     fn filters_available_commands() {
-        assert_eq!(candidates("").len(), 12);
-        assert_eq!(candidates("")[0].name(), "branch");
+        assert_eq!(candidates("").len(), 13);
+        assert_eq!(candidates("")[0].name(), "aside");
         assert_eq!(candidates("tr")[0].name(), "tree");
         assert_eq!(candidates("/tr")[0].name(), "tree");
-        assert_eq!(candidates("/").len(), 12);
+        assert_eq!(candidates("/").len(), 13);
         assert!(candidates("he").is_empty());
         assert!(candidates("fork").is_empty());
         assert!(candidates("clone").is_empty());

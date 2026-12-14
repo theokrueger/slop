@@ -53,7 +53,7 @@ pub struct Status {
     pub model: String,
     pub thinking_level: String,
     /// Enabled modes shown after the cost (for example `["goal"]`).
-    pub active_modes: Vec<&'static str>,
+    pub active_modes: Vec<String>,
 }
 
 impl Status {
@@ -715,7 +715,7 @@ fn inject_queued(
     }
 }
 
-fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec<ChatMessage> {
+pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     let mut pending_thinking = String::new();
     let mut pending_signature: Option<String> = None;

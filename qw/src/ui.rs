@@ -1734,7 +1734,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.status.cost_usd = 0.137;
-        app.status.active_modes = vec!["goal", "vthink", "vtools"];
+        app.status.active_modes = vec!["goal".to_owned(), "vthink".to_owned(), "vtools".to_owned()];
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -2724,8 +2724,8 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        let branch = row(&terminal, 4);
-        let clear = row(&terminal, 5);
+        let branch = row(&terminal, 5);
+        let clear = row(&terminal, 6);
         assert!(branch.contains("branch"));
         assert!(clear.contains("clear"));
         assert_eq!(
@@ -2749,9 +2749,9 @@ third"
             .unwrap();
 
         assert_eq!(row(&terminal, 3).trim(), "commands");
-        assert!(row(&terminal, 4).contains("branch"));
-        assert!(row(&terminal, 13).contains("resume"));
-        assert!(!row(&terminal, 14).contains("retry"));
+        assert!(row(&terminal, 4).contains("aside"));
+        assert!(row(&terminal, 13).contains("providers"));
+        assert!(!row(&terminal, 14).contains("resume"));
     }
 
     #[test]

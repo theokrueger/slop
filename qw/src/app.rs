@@ -1,13 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 
+use crate::aside;
 use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
 use crate::commands;
 use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
@@ -42,6 +43,14 @@ struct CompactionRun {
 struct GoalRun {
     generation: u64,
     result: anyhow::Result<goal::Evaluation>,
+}
+
+struct AsideResult {
+    question: String,
+    model: String,
+    elapsed: Duration,
+    cost_usd: f64,
+    outcome: anyhow::Result<aside::AsideAnswer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +262,7 @@ pub struct App {
     goal_pending_eval: bool,
     goal_pending_continuation: Option<String>,
     goal_last_turn_used_tools: bool,
+    aside_runs: Vec<Receiver<AsideResult>>,
     pub(crate) steer_queue: VecDeque<String>,
     pub(crate) follow_up_queue: VecDeque<String>,
     tps: TpsMeter,
@@ -320,6 +330,7 @@ impl App {
             goal_pending_eval: false,
             goal_pending_continuation: None,
             goal_last_turn_used_tools: false,
+            aside_runs: Vec::new(),
             steer_queue: VecDeque::new(),
             follow_up_queue: VecDeque::new(),
             tps: TpsMeter::default(),
@@ -857,6 +868,7 @@ impl App {
             self.goal_pending_eval = false;
             self.goal_pending_continuation = None;
             self.goal_last_turn_used_tools = false;
+            self.aside_runs.clear();
             self.sync_active_modes();
         }
         if let Some(level) = thinking {
@@ -1017,13 +1029,17 @@ impl App {
     fn sync_active_modes(&mut self) {
         self.status.active_modes.clear();
         if self.goal.is_active() {
-            self.status.active_modes.push("goal");
+            self.status.active_modes.push("goal".to_owned());
         }
         if self.show_thinking {
-            self.status.active_modes.push("vthink");
+            self.status.active_modes.push("vthink".to_owned());
         }
         if self.show_tool_content {
-            self.status.active_modes.push("vtools");
+            self.status.active_modes.push("vtools".to_owned());
+        }
+        let asides = self.aside_runs.len();
+        if asides > 0 {
+            self.status.active_modes.push(format!("{asides}aside"));
         }
     }
 
@@ -1403,6 +1419,124 @@ impl App {
         self.menu = None;
         self.menu_key = None;
         self.sync_menu();
+    }
+
+    /// Ask a side question with a snapshot of the current context. The answer
+    /// is displayed but never added to the model-visible conversation.
+    pub(crate) fn start_aside(&mut self, question: &str) {
+        let question = question.trim();
+        if question.is_empty() {
+            self.push_chat(ChatItem::System {
+                name: "aside".into(),
+                params: "usage".into(),
+                body: "Usage: /aside <question>".into(),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        }
+        let Some(model) = self.current_model.clone() else {
+            self.push_chat(ChatItem::Error {
+                source: "aside".into(),
+                body: "Select a model before asking an aside.".into(),
+                timing: Timing::new(0, 0),
+            });
+            return;
+        };
+        let history = self.chat.to_vec();
+        let cwd = self.session.cwd().to_owned();
+        let data_dir = self.provider_data_dir.clone();
+        let system_prompt = self
+            .session
+            .compaction_system_prompt()
+            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, Some(&model)));
+        let thinking_level = self.status.thinking_level.clone();
+        let session_id = self.session.id().to_owned();
+        let question = question.to_owned();
+        let model_label = format!("{}/{}", model.provider, model.id);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = aside::ask(
+                &data_dir,
+                &model,
+                &session_id,
+                &system_prompt,
+                &thinking_level,
+                &history,
+                &question,
+            );
+            let cost_usd = outcome
+                .as_ref()
+                .map(|answer| model_usage_cost(&model, &answer.usage))
+                .unwrap_or_default();
+            let _ = sender.send(AsideResult {
+                question,
+                model: model_label,
+                elapsed: started.elapsed(),
+                cost_usd,
+                outcome,
+            });
+        });
+        self.aside_runs.push(receiver);
+        self.sync_active_modes();
+    }
+
+    /// Collect finished asides and update the in-flight mode count.
+    pub fn poll_asides(&mut self) {
+        let mut index = 0;
+        while index < self.aside_runs.len() {
+            match self.aside_runs[index].try_recv() {
+                Ok(result) => {
+                    self.aside_runs.remove(index);
+                    self.apply_aside(result);
+                    self.sync_active_modes();
+                }
+                Err(TryRecvError::Empty) => index += 1,
+                Err(TryRecvError::Disconnected) => {
+                    self.aside_runs.remove(index);
+                    self.push_chat(ChatItem::Error {
+                        source: "aside".into(),
+                        body: "Aside request ended unexpectedly.".into(),
+                        timing: Timing::new(0, 0),
+                    });
+                    self.sync_active_modes();
+                }
+            }
+        }
+    }
+
+    fn apply_aside(&mut self, result: AsideResult) {
+        if result.cost_usd > 0.0 {
+            let _ = self.session.append_usage(SessionUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: result.cost_usd,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            });
+            self.status.cost_usd = (self.status.cost_usd + result.cost_usd).max(0.0);
+        }
+        let elapsed_ms = result.elapsed.as_millis() as u64;
+        match result.outcome {
+            Ok(answer) => {
+                self.push_chat(ChatItem::System {
+                    name: "aside".into(),
+                    params: format!("{} · not in main context", result.model),
+                    body: format!("{}\n\n{}", result.question, answer.text.trim_end()),
+                    timing: Timing::new(elapsed_ms, elapsed_ms),
+                });
+            }
+            Err(error) => {
+                self.push_chat(ChatItem::Error {
+                    source: "aside".into(),
+                    body: format!("{error:#}"),
+                    timing: Timing::new(elapsed_ms, elapsed_ms),
+                });
+            }
+        }
+        self.chat_scroll.scroll_to_bottom();
     }
 
     /// Refresh the displayed rate at the meter's render cadence, or force an
@@ -2634,26 +2768,28 @@ impl App {
         } else if self.harness.is_running() {
             let text = self.stream_text.clone();
             let thinking = self.stream_thinking.clone();
-            let live_tool = self.live_tool_start.as_ref().and_then(|(id, _)| {
-                self.chat
-                    .iter()
-                    .find(|item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id))
-                    .cloned()
-            });
+            let live_tool_id = self.live_tool_start.as_ref().map(|(id, _)| id.clone());
             self.harness.cancel();
             self.finish_streaming();
             self.tps.start_message();
             self.steer_queue.clear();
             self.follow_up_queue.clear();
             self.pause_goal_after_interrupt();
-            if let Some(tool) = live_tool
-                && let Err(error) = self.session.append_message(tool.clone())
+            if let Some(id) = live_tool_id
+                && let Some(index) = self.chat.iter().position(
+                    |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
+                )
+                && let Some(tool) = self.chat.get(index).cloned()
             {
-                self.chat.push(ChatItem::Error {
-                    source: "session".into(),
-                    body: format!("Session save failed: {error:#}"),
-                    timing: Timing::new(0, 0),
-                });
+                let tool = mark_tool_aborted(tool);
+                if let Err(error) = self.session.append_message(tool.clone()) {
+                    self.chat.push(ChatItem::Error {
+                        source: "session".into(),
+                        body: format!("Session save failed: {error:#}"),
+                        timing: Timing::new(0, 0),
+                    });
+                }
+                self.chat.replace_at(index, tool);
             }
             if !thinking.trim().is_empty() {
                 self.push_chat(ChatItem::Thinking(crate::chat::Thinking::new(thinking)));
@@ -3152,6 +3288,36 @@ fn thinking_level_rank(level: &str) -> usize {
     }
 }
 
+/// A live tool was interrupted before its completion event arrived. Persist the
+/// partial output and mark the tool failed.
+fn mark_tool_aborted(item: ChatItem) -> ChatItem {
+    let ChatItem::ToolCall {
+        id,
+        name,
+        arguments,
+        mut result,
+        timing,
+        ..
+    } = item
+    else {
+        return item;
+    };
+    if !result.contains("Command aborted") {
+        if !result.trim().is_empty() && !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str("Command aborted");
+    }
+    ChatItem::ToolCall {
+        id,
+        name,
+        arguments,
+        result,
+        is_error: true,
+        timing,
+    }
+}
+
 fn trim_live_tool_output(output: &mut String) {
     const MAX_LIVE_BYTES: usize = 50 * 1024;
     const MAX_LIVE_LINES: usize = 2_000;
@@ -3210,6 +3376,14 @@ fn argument_token_start(text: &str, cursor: usize) -> Option<usize> {
         start -= character.len_utf8();
     }
     Some(start)
+}
+
+fn model_usage_cost(model: &ModelChoice, usage: &providers::Usage) -> f64 {
+    (usage.input_tokens as f64 * model.input_cost
+        + usage.output_tokens as f64 * model.output_cost
+        + usage.cache_read_tokens as f64 * model.cache_read_cost
+        + usage.cache_write_tokens as f64 * model.cache_write_cost)
+        / 1_000_000.0
 }
 
 fn command_invocation(name: &str, input: &str) -> String {
@@ -3744,19 +3918,25 @@ mod tests {
 
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
-        assert!(
-            app.chat.iter().any(
-                |item| matches!(item, ChatItem::ToolCall { result, .. } if result == "partial")
+        assert!(app.chat.iter().any(|item| {
+            matches!(
+                item,
+                ChatItem::ToolCall { result, is_error: true, .. }
+                    if result == "partial\nCommand aborted"
             )
-        );
-        assert_eq!(
-            app.session
-                .chat_items()
-                .iter()
-                .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == "call_live"))
-                .count(),
-            1
-        );
+        }));
+        let persisted = app
+            .session
+            .chat_items()
+            .into_iter()
+            .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == "call_live"))
+            .collect::<Vec<_>>();
+        assert_eq!(persisted.len(), 1);
+        assert!(matches!(
+            &persisted[0],
+            ChatItem::ToolCall { is_error: true, result, .. }
+                if result == "partial\nCommand aborted"
+        ));
         assert!(matches!(
             app.chat.last(),
             Some(ChatItem::Error { source, .. }) if source == "aborted"
@@ -5105,7 +5285,7 @@ mod tests {
         assert!(!app.show_tool_content);
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.show_tool_content);
-        assert_eq!(app.status.active_modes, vec!["vtools"]);
+        assert_eq!(app.status.active_modes, vec!["vtools".to_owned()]);
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(!app.show_tool_content);
         assert!(app.status.active_modes.is_empty());
@@ -5117,7 +5297,7 @@ mod tests {
         assert!(!app.show_thinking);
         app.handle_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(app.show_thinking);
-        assert_eq!(app.status.active_modes, vec!["vthink"]);
+        assert_eq!(app.status.active_modes, vec!["vthink".to_owned()]);
         app.handle_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(!app.show_thinking);
         assert!(app.status.active_modes.is_empty());
@@ -5343,7 +5523,7 @@ mod tests {
 
         assert!(app.goal.is_active());
         assert_eq!(app.goal.objective(), Some("fix the failing test"));
-        assert_eq!(app.status.active_modes, vec!["goal"]);
+        assert_eq!(app.status.active_modes, vec!["goal".to_owned()]);
         assert!(app.harness.is_running());
         assert!(app.chat.iter().any(
             |item| matches!(item, ChatItem::Context(text) if text.contains("fix the failing test"))
@@ -5366,7 +5546,95 @@ mod tests {
 
         app.resume_goal();
         assert!(app.goal.is_active());
-        assert_eq!(app.status.active_modes, vec!["goal"]);
+        assert_eq!(app.status.active_modes, vec!["goal".to_owned()]);
+    }
+
+    fn pushed_aside(app: &mut App) -> mpsc::Sender<AsideResult> {
+        let (sender, receiver) = mpsc::channel();
+        app.aside_runs.push(receiver);
+        app.sync_active_modes();
+        sender
+    }
+
+    fn aside_answer(question: &str, answer: &str, reached: bool) -> AsideResult {
+        AsideResult {
+            question: question.into(),
+            model: "test/model".into(),
+            elapsed: Duration::from_millis(1_200),
+            cost_usd: 0.0,
+            outcome: if reached {
+                Ok(aside::AsideAnswer {
+                    text: answer.into(),
+                    usage: providers::Usage::default(),
+                })
+            } else {
+                Err(anyhow::anyhow!(answer.to_owned()))
+            },
+        }
+    }
+
+    #[test]
+    fn asides_track_in_flight_count_and_stay_out_of_context() {
+        let mut app = goal_test_app();
+        app.push_chat(ChatItem::User("main question".into()));
+        app.push_chat(ChatItem::Assistant("main answer".into()));
+
+        let first = pushed_aside(&mut app);
+        let second = pushed_aside(&mut app);
+        assert_eq!(app.status.active_modes, vec!["2aside".to_owned()]);
+
+        first.send(aside_answer("why?", "because", true)).unwrap();
+        app.poll_asides();
+        assert_eq!(app.status.active_modes, vec!["1aside".to_owned()]);
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "aside" && body.contains("why?") && body.contains("because"))
+        }));
+        assert!(
+            !app.session
+                .context_items()
+                .iter()
+                .any(|item| { matches!(item, ChatItem::System { name, .. } if name == "aside") })
+        );
+
+        second
+            .send(aside_answer("failed?", "network down", false))
+            .unwrap();
+        app.poll_asides();
+        assert!(app.status.active_modes.is_empty());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::Error { source, body, .. }
+                if source == "aside" && body.contains("network down"))
+        }));
+    }
+
+    #[test]
+    fn aside_requires_a_question_and_a_model() {
+        let mut app = App::new("qw".into());
+        app.start_aside("   ");
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "aside" && body.contains("Usage: /aside"))
+        }));
+
+        app.start_aside("why?");
+        assert!(app.aside_runs.is_empty());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::Error { source, body, .. }
+                if source == "aside" && body.contains("Select a model"))
+        }));
+    }
+
+    #[test]
+    fn switching_sessions_clears_in_flight_asides() {
+        let mut app = goal_test_app();
+        let sender = pushed_aside(&mut app);
+        assert_eq!(app.status.active_modes, vec!["1aside".to_owned()]);
+
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        assert!(app.aside_runs.is_empty());
+        assert!(app.status.active_modes.is_empty());
+        drop(sender);
     }
 
     #[test]
