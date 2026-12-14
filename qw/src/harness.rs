@@ -33,7 +33,7 @@ impl SessionState {
 }
 
 /// Single-cell rotating quadrant frames; they stay inside the reserved column.
-pub const SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
+pub const SPINNER_FRAMES: [&str; 10] = ["▇", "▆", "▅", "▄", "▃", "▁", "▃", "▄", "▅", "▆"];
 
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -200,6 +200,7 @@ pub enum StreamUpdate {
     Text(String),
     Thinking(String),
     Item(ChatItem),
+    ToolQueued(ChatItem),
     ToolStart(ChatItem),
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
@@ -317,6 +318,7 @@ enum LiveEvent {
     Text(String),
     Thinking(String),
     Item(ChatItem),
+    ToolQueued(ChatItem),
     ToolStart(ChatItem),
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
@@ -493,6 +495,16 @@ impl Harness for LiveHarness {
                             completion.tool_calls.clone(),
                         ));
                         let tool_calls = completion.tool_calls;
+                        for call in &tool_calls {
+                            let _ = sender.send(LiveEvent::ToolQueued(ChatItem::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                                result: String::new(),
+                                is_error: false,
+                                timing: Timing::new(0, 0),
+                            }));
+                        }
                         {
                             let output_sender = Arc::new(Mutex::new(sender.clone()));
                             let on_start = |index: usize| {
@@ -526,6 +538,7 @@ impl Harness for LiveHarness {
                                     let Some(call) = tool_calls.get(index) else {
                                         return;
                                     };
+                                    let elapsed_ms = (elapsed.as_millis() as u64).max(1);
                                     let _ =
                                         sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {
                                             id: call.id.clone(),
@@ -533,10 +546,7 @@ impl Harness for LiveHarness {
                                             arguments: call.arguments.clone(),
                                             result: result.output.clone(),
                                             is_error: result.is_error,
-                                            timing: Timing::new(
-                                                elapsed.as_millis() as u64,
-                                                elapsed.as_millis() as u64,
-                                            ),
+                                            timing: Timing::new(elapsed_ms, elapsed_ms),
                                         }));
                                     messages.push(ChatMessage::tool(
                                         result.output.clone(),
@@ -582,6 +592,7 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::Text(text)) => Some(StreamUpdate::Text(text)),
             Ok(LiveEvent::Thinking(text)) => Some(StreamUpdate::Thinking(text)),
             Ok(LiveEvent::Item(item)) => Some(StreamUpdate::Item(item)),
+            Ok(LiveEvent::ToolQueued(item)) => Some(StreamUpdate::ToolQueued(item)),
             Ok(LiveEvent::ToolStart(item)) => Some(StreamUpdate::ToolStart(item)),
             Ok(LiveEvent::ToolOutput { id, delta }) => Some(StreamUpdate::ToolOutput { id, delta }),
             Ok(LiveEvent::ToolComplete(item)) => Some(StreamUpdate::ToolComplete(item)),

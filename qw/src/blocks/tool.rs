@@ -52,6 +52,13 @@ impl ChatBlock for ToolBlock<'_> {
     }
 
     fn counter(&self) -> Option<String> {
+        if self.timing.current.is_zero()
+            && self.timing.total.is_zero()
+            && !self.is_error
+            && self.result.is_empty()
+        {
+            return Some("pending".to_owned());
+        }
         Some(format_tool_timing(self.timing, self.arguments))
     }
 

@@ -288,6 +288,46 @@ mod tests {
     }
 
     #[test]
+    fn batch_callbacks_group_parallel_runs_before_unsafe_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = vec![
+            bash_call("p0", "true", Some(true)),
+            bash_call("p1", "true", Some(true)),
+            bash_call("u", "true", None),
+            bash_call("p2", "true", Some(true)),
+        ];
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "test",
+            session_file: None,
+            provider: "test",
+            model: "test",
+            thinking_level: "off",
+        };
+        let cancelled = AtomicBool::new(false);
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let start_order = std::sync::Arc::clone(&order);
+        let complete_order = std::sync::Arc::clone(&order);
+        execute_batch(
+            &calls,
+            &environment,
+            &cancelled,
+            &|index| start_order.lock().unwrap().push(format!("start {index}")),
+            &|_, _| {},
+            &mut |index, _, _| {
+                complete_order.lock().unwrap().push(format!("done {index}"));
+            },
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                "start 0", "start 1", "done 0", "done 1", "start 2", "done 2", "start 3", "done 3"
+            ]
+        );
+    }
+
+    #[test]
     fn unsafe_calls_barrier_later_parallel_groups() {
         let directory = tempfile::tempdir().unwrap();
         let calls = vec![

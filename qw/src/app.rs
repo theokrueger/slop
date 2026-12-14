@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -268,6 +268,7 @@ pub struct App {
     tps: TpsMeter,
     tps_rendered_at: Instant,
     live_tools: HashMap<String, Instant>,
+    queued_tools: HashSet<String>,
     compaction: Option<Receiver<CompactionRun>>,
     should_quit: bool,
 }
@@ -336,6 +337,7 @@ impl App {
             tps: TpsMeter::default(),
             tps_rendered_at: Instant::now(),
             live_tools: HashMap::new(),
+            queued_tools: HashSet::new(),
             compaction: None,
             should_quit: false,
         }
@@ -358,7 +360,17 @@ impl App {
     /// when it does not. Terminals that do not report focus events are always
     /// treated as focused.
     pub(crate) fn cursor_visible(&self) -> bool {
-        !self.focused || self.cursor_blink
+        !self.focused || self.cursor_blink || self.cursor_over_text()
+    }
+
+    /// A cursor positioned over an existing character stays solid so the
+    /// character underneath remains visible; only line ends blink.
+    fn cursor_over_text(&self) -> bool {
+        self.editor
+            .text()
+            .get(self.editor.cursor()..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|character| character != '\n' && character != '\r')
     }
 
     pub(crate) fn set_cursor_blink(&mut self, visible: bool) {
@@ -394,6 +406,10 @@ impl App {
                     self.finish_streaming();
                     self.push_chat(item);
                     self.chat_scroll.scroll_to_bottom();
+                }
+                StreamUpdate::ToolQueued(item) => {
+                    self.goal_last_turn_used_tools = true;
+                    self.queue_live_tool(item);
                 }
                 StreamUpdate::ToolStart(item) => {
                     self.goal_last_turn_used_tools = true;
@@ -477,15 +493,22 @@ impl App {
 
     /// Mark every still-running tool failed and persist its partial output.
     fn abort_live_tools(&mut self) {
-        if self.live_tools.is_empty() {
+        if self.live_tools.is_empty() && self.queued_tools.is_empty() {
             return;
         }
-        let running = std::mem::take(&mut self.live_tools);
+        let queued = std::mem::take(&mut self.queued_tools);
+        let running = self
+            .live_tools
+            .keys()
+            .cloned()
+            .chain(queued)
+            .collect::<HashSet<_>>();
+        self.live_tools.clear();
         for index in 0..self.chat.len() {
             let Some(ChatItem::ToolCall { id, .. }) = self.chat.get(index) else {
                 continue;
             };
-            if !running.contains_key(id) {
+            if !running.contains(id) {
                 continue;
             }
             let Some(tool) = self.chat.get(index).cloned() else {
@@ -503,8 +526,35 @@ impl App {
         }
     }
 
+    fn queue_live_tool(&mut self, item: ChatItem) {
+        self.finish_streaming();
+        if let ChatItem::ToolCall { arguments, .. } = &item {
+            self.tps.push_chars(arguments, Instant::now());
+        }
+        if let ChatItem::ToolCall { id, .. } = &item
+            && !id.is_empty()
+        {
+            self.queued_tools.insert(id.clone());
+        }
+        self.chat.push(item);
+        self.clear_selection();
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
     fn start_live_tool(&mut self, item: ChatItem) {
         self.finish_streaming();
+        if let ChatItem::ToolCall { id, .. } = &item
+            && !id.is_empty()
+            && self.chat.iter().any(
+                |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
+            )
+        {
+            self.queued_tools.remove(id);
+            self.live_tools.insert(id.clone(), Instant::now());
+            return;
+        }
         if let ChatItem::ToolCall { arguments, .. } = &item {
             self.tps.push_chars(arguments, Instant::now());
         }
@@ -609,6 +659,7 @@ impl App {
             return;
         };
         self.live_tools.remove(id);
+        self.queued_tools.remove(id);
         if let Some(index) = self.chat.iter().position(
             |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
         ) {
@@ -848,6 +899,7 @@ impl App {
         self.compaction = None;
         self.finish_streaming();
         self.live_tools.clear();
+        self.queued_tools.clear();
         let items = session.chat_items_with_context();
         let model = session.model();
         let thinking = session.thinking_level();
@@ -5351,20 +5403,83 @@ mod tests {
         let started = std::time::Instant::now();
         app.live_tools.insert("call_0".into(), started);
         app.live_tools.insert("call_1".into(), started);
+        let queued = ChatItem::ToolCall {
+            id: "call_2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: String::new(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        app.queue_live_tool(queued);
         app.harness = Box::new(RunningHarness { running: true });
 
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
         assert!(app.live_tools.is_empty());
+        assert!(app.queued_tools.is_empty());
         assert_eq!(
             app.chat
                 .iter()
                 .filter(|item| {
                     matches!(item, ChatItem::ToolCall { is_error: true, result, .. }
-                        if result == "partial\nCommand aborted")
+                        if result.contains("Command aborted"))
                 })
                 .count(),
-            2
+            3
+        );
+    }
+
+    #[test]
+    fn queued_tools_render_before_starting_and_do_not_tick_until_started() {
+        let tool = |id: &str| ChatItem::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 5"}"#.into(),
+            result: String::new(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::new("qw".into());
+        app.queue_live_tool(tool("call_0"));
+        app.queue_live_tool(tool("call_1"));
+        assert_eq!(app.chat.len(), 2);
+        assert_eq!(app.queued_tools.len(), 2);
+        assert!(app.live_tools.is_empty());
+
+        app.start_live_tool(tool("call_0"));
+        assert_eq!(app.chat.len(), 2);
+        assert_eq!(app.queued_tools.len(), 1);
+        assert!(app.live_tools.contains_key("call_0"));
+        app.tick_live_tool();
+        assert!(matches!(
+            &app.chat[0],
+            ChatItem::ToolCall { timing, .. } if timing.current > std::time::Duration::ZERO
+        ));
+        assert!(matches!(
+            &app.chat[1],
+            ChatItem::ToolCall { timing, .. } if timing.current == std::time::Duration::ZERO
+        ));
+    }
+
+    #[test]
+    fn cursor_is_solid_inside_a_prompt_line() {
+        let mut app = App::new("qw".into());
+        app.set_cursor_blink(false);
+        app.editor.set_text("abc");
+        app.editor.set_cursor(1);
+        assert!(app.cursor_visible());
+
+        app.editor.set_cursor(3);
+        assert!(!app.cursor_visible());
+
+        app.editor.set_text("ab\ncd");
+        app.editor.set_cursor(2);
+        assert!(!app.cursor_visible(), "before a newline is a line end");
+        app.editor.set_cursor(3);
+        assert!(
+            app.cursor_visible(),
+            "start of a non-empty line is inside it"
         );
     }
 

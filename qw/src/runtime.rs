@@ -21,6 +21,7 @@ use crate::external_editor;
 use crate::theme::Theme;
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const SPINNER_INTERVAL: Duration = Duration::from_millis(150);
 
 pub fn run(app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
     TerminalSession::new()?.run(app, theme, editor_command)
@@ -111,9 +112,13 @@ impl TerminalSession {
     fn run(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
         let mut blink = true;
         let mut last_blink = Instant::now();
+        let mut last_spinner = Instant::now();
         while !app.should_quit() {
             app.set_cursor_blink(blink);
-            app.advance_spinner();
+            if last_spinner.elapsed() >= SPINNER_INTERVAL {
+                app.advance_spinner();
+                last_spinner = Instant::now();
+            }
             app.poll_harness();
             app.poll_compaction();
             app.poll_goal();

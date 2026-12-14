@@ -1303,13 +1303,18 @@ fn draw_prompt(
             } else {
                 theme.bg
             };
-            Line::from(vec![
-                Span::styled(prefix, style),
+            let text_span = if highlighted && text.is_empty() {
+                Span::styled(
+                    " ".repeat(area.width.saturating_sub(PROMPT_PREFIX.width() as u16) as usize),
+                    Style::default().fg(theme.fg).bg(text_background),
+                )
+            } else {
                 Span::styled(
                     text.as_str(),
                     Style::default().fg(theme.fg).bg(text_background),
-                ),
-            ])
+                )
+            };
+            Line::from(vec![Span::styled(prefix, style), text_span])
         })
         .collect::<Vec<_>>();
 
@@ -2007,6 +2012,28 @@ mod tests {
         assert!(row(&terminal, 0).ends_with("0.1s/5s"));
         assert!(!row(&terminal, 0).contains("(timeout"));
         assert!(row(&terminal, 1).ends_with("1.0s/10.0s"));
+    }
+
+    #[test]
+    fn queued_tool_calls_render_a_pending_counter() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            id: "call_0".into(),
+            is_error: false,
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 1"}"#.into(),
+            result: String::new(),
+            timing: Timing::new(0, 0),
+        }]);
+        let backend = TestBackend::new(40, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let line = row(&terminal, 0);
+        assert!(line.contains("sleep 1"));
+        assert!(line.ends_with("pending"), "{line}");
     }
 
     #[test]
@@ -2857,6 +2884,64 @@ third"
                 theme.bg
             );
         }
+    }
+
+    #[test]
+    fn multiline_prompt_highlights_the_whole_empty_cursor_line() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("first line\n".into()));
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 6).starts_with("> first"));
+        assert!(row(&terminal, 7).starts_with("  "));
+        for x in 0..2 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.bg
+            );
+        }
+        assert_eq!(
+            terminal.backend().buffer().cell((2, 7)).unwrap().bg,
+            theme.cursor
+        );
+        for x in 3..20 {
+            assert_eq!(
+                terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.line_highlight
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_cursor_stays_solid_inside_a_line() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_cursor_blink(false);
+        app.editor.set_text("abc");
+        app.editor.set_cursor(1);
+        let backend = TestBackend::new(20, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer().cell((3, 5)).unwrap().bg,
+            theme.cursor
+        );
+
+        app.editor.set_cursor(3);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_ne!(
+            terminal.backend().buffer().cell((5, 5)).unwrap().bg,
+            theme.cursor
+        );
     }
 
     #[test]

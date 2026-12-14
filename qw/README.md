@@ -130,9 +130,11 @@ above whatever is already typed; press it repeatedly to recover the rest.
 Arrow keys, Backspace/Delete, and bracketed paste are supported. The
 prompt grows with wrapped and explicit lines up to seven rows, with `^` / `v`
 indicators for hidden content above or below. Multiline prompts highlight the
-current line's text, hl-line-style, without filling the trailing blank space.
+current line's text, hl-line-style, without filling the trailing blank space;
+an empty cursor line highlights the whole line instead.
 The prompt cursor blinks while the terminal window has focus and is solid
-otherwise; terminals that do not report focus events always blink. Shift+Enter
+otherwise, except that it stays solid while positioned over existing text
+inside a line; terminals that do not report focus events always blink. Shift+Enter
 and Alt+Enter require a terminal that supports the kitty keyboard protocol;
 other terminals may report them as plain Enter, so Shift+Enter cannot insert a
 newline and Alt+Enter cannot queue a follow-up.
@@ -207,7 +209,9 @@ background when the command exits nonzero; the loop runs up to 20 rounds.
 The bash tool's `parallel` flag (default false) tells qw a call is safe to run
 concurrently with other parallel calls in the same batch. Consecutive
 parallel-safe calls execute together up to the next unsafe call; the unsafe
-call runs alone and the pattern repeats. Results always stay in call order. Tools expose
+call runs alone and the pattern repeats. Results always stay in call order.
+Each call in the batch appears in the chat immediately; calls waiting behind an
+unsafe barrier show a `pending` counter until they start. Tools expose
 `QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_PROVIDER`, `QW_MODEL`, and
 `QW_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output
