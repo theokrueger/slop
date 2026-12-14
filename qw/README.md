@@ -12,9 +12,9 @@ cargo run
 Press **Alt+X** to open the command menu, then type to filter. Use Up/Down to
 select and Enter to run. If the prompt already contains text, opening the menu
 saves it as a draft, clears the prompt for the command filter, and restores the
-draft when the menu or a command's picker closes. `/tree`
-opens the full session tree with pi-style connectors, role labels, and an active
-path marker. Up/Down move, Space folds a branch, Tab toggles the no-tools view,
+draft when the menu or a command's picker closes. `/tree` opens the full session
+tree with dedicated connectors, role labels, and an active path marker. Up/Down
+move, Space folds a branch, Tab toggles the no-tools view,
 and Enter navigates there. Thinking, usage, model, thinking-level, and session
 name entries are hidden by default. Selecting a user message moves to its parent
 and puts the text back in the editor.
@@ -43,9 +43,9 @@ session. `/branch` continues from an earlier prompt in the same file.
 `/compact` summarizes older context into a checkpoint and also runs automatically
 near the model's context limit. `/retry` retries only a failed or aborted
 request; after an abort it continues from the partial response instead of
-starting over. Compaction follows pi: it cuts at a user or
-assistant turn boundary in the already-compacted projection, retains roughly the
-last 20k estimated tokens, and summarizes only the messages that will be
+starting over. Compaction cuts at a user or assistant turn boundary in the
+already-compacted projection, retains roughly the last 20k estimated tokens, and
+summarizes only the messages that will be
 dropped. If the cut splits a turn, the request is summarized separately with a
 turn-prefix checkpoint. A previous checkpoint is updated rather than
 re-summarized, thinking is omitted from the summarization transcript, tool
@@ -109,16 +109,19 @@ assistant text and thinking into the chat and session history. Thinking blocks
 keep their provider replay metadata and are sent back on later turns to the
 model that produced them: Anthropic thinking/signature blocks, Chat Completions
 reasoning fields, Responses reasoning items, and Gemini thought parts. Thinking
-from a different model is dropped, matching pi. Provider usage updates the
-TPS display (output tokens / request time), context used, and session cost
-using the cached base per-million-token rates. Chat Completions, Anthropic
+from a different model is dropped. Streamed text, thinking, and tool-call
+arguments feed a rolling five-second TPS window, estimated at four characters
+per token until the provider reports the exact output count, which corrects
+the estimate. Activity stops, entries age out, and the rate fades to zero.
+Provider usage updates context used and session cost using the cached base
+per-million-token rates. Chat Completions, Anthropic
 Messages, OpenAI Responses, and Gemini GenerateContent stream native deltas
 incrementally without word-splitting or artificial delays. Usage entries are persisted, so cost is restored on resume. Requests run on a
 background thread so the status bar can show the fixed-width state: `new`,
 `done`, `work`, or `comp`, with a reserved spinner slot and single-cell rotating
 quadrant frames.
 
-A cache miss above pi's 1024-token noise floor appends an in-chat notice with the
+A cache miss above the 1024-token noise floor appends an in-chat notice with the
 re-billed prompt tokens and extra cost; miss totals are stored in session usage
 entries. Compaction summarizes older turns into a structured checkpoint, keeps
 roughly the most recent 20k tokens, and stores the checkpoint as a session
@@ -140,8 +143,8 @@ includes example `SYSTEM.md` and `APPEND_SYSTEM.md` files.
 
 ## Tools
 
-The model receives a built-in `bash` tool modeled on pi's. It runs commands
-with `bash -c` in the session working directory, combines stdout/stderr as they
+The model receives a built-in `bash` tool. It runs commands with `bash -c` in
+the session working directory, combines stdout/stderr as they
 stream in, and reports nonzero exits as tool errors. The timeout is optional
 with no default: a positive number of seconds, rejected outright if non-finite,
 not positive, or above 2147483.647. Output is capped at the last 2000 lines or
@@ -157,8 +160,8 @@ the elapsed time when none is. The elapsed side counts up while the command
 runs, and the right side is the command's configured timeout. Bash entries
 render as `$ <command>` and use the error
 background when the command exits nonzero; the loop runs up to 20 rounds. Tools expose
-`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
-`PI_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
+`QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_PROVIDER`, `QW_MODEL`, and
+`QW_REASONING_LEVEL` to the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output
 already streamed into the chat.
 
@@ -166,8 +169,8 @@ already streamed into the chat.
 
 Sessions are append-only JSONL trees stored under
 `~/.local/share/qw/sessions/--<encoded-cwd>--/`. A file is created lazily once
-the first user or assistant message is appended, matching pi's behavior. Entries
-carry ids and parent ids, so the history is branch-ready; qw currently follows
+the first user or assistant message is appended. Entries carry ids and parent
+ids, so the history is branch-ready; qw currently follows
 the newest leaf. Removing a session from the picker moves it to
 `~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file;
 the original is removed only after the compressed archive is safely written.
@@ -225,13 +228,13 @@ each model's API family and base URL. `OPENCODE_API_KEY` and
 
 ### Bifrost
 
-Bifrost follows Pi's Bifrost extension: login asks for the gateway URL and then
-an API key. Bare `host:port` values are normalized to the OpenAI-compatible
+Bifrost login asks for the gateway URL and then an API key. Bare `host:port`
+values are normalized to the OpenAI-compatible
 `/openai/v1` mount. The default is `http://localhost:8080/openai/v1`; local
 gateways may leave the key blank. `BIFROST_URL` and `BIFROST_API_KEY` provide the
 same configuration without an interactive login.
 
-Bifrost supplies context/output limits when available, with Pi-compatible
+Bifrost supplies context/output limits when available, with compatible
 fallbacks. Reasoning uses explicit capability flags when present and conservative
 model-family hints otherwise.
 
@@ -239,9 +242,9 @@ model-family hints otherwise.
 
 OpenRouter refreshes `https://openrouter.ai/api/v1/models` and uses
 `https://openrouter.ai/api/v1/chat/completions` for inference. Set
-`OPENROUTER_API_KEY` or log in through `/providers`. Following Pi's OpenRouter
-provider, the catalog keeps full model IDs and includes tool-capable models,
-with per-token prices converted to per-million-token rates. Newer reasoning
+`OPENROUTER_API_KEY` or log in through `/providers`. The catalog keeps full
+model IDs and includes tool-capable models, with per-token prices converted to
+per-million-token rates. Newer reasoning
 effort/default metadata is used when available, with `supported_parameters` as
 the fallback. Both streaming and tool calls use the existing OpenAI-compatible
 request path.

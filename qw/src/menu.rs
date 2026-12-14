@@ -1,8 +1,8 @@
 //! Reusable completion menu for slash commands and `@` file mentions.
 //!
-//! The `@` detection and fuzzy file search follow pi's autocomplete model:
-//! a token starting at a word boundary opens a file picker, paths are searched
-//! with `fd`, and the selected path is inserted after the `@`.
+//! The `@` detection and fuzzy file search use a completion model: a token
+//! starting at a word boundary opens a file picker, paths are searched with
+//! `fd`, and the selected path is inserted after the `@`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

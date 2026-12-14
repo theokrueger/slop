@@ -23,7 +23,7 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+        "execute a bash command in the current working directory. Returns stdout and stderr. if truncated, full output is saved to a temp file."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -32,11 +32,11 @@ impl Tool for Bash {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute"
+                    "description": "shell command to execute"
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Timeout in seconds (optional, no default timeout)"
+                    "description": "timeout in seconds (default: infinite)"
                 }
             },
             "required": ["command"]
@@ -59,7 +59,7 @@ const MAX_BYTES: usize = 50 * 1024;
 const MAX_TIMEOUT_MILLISECONDS: f64 = 2_147_483_647.0;
 const MAX_TIMEOUT_SECONDS: f64 = MAX_TIMEOUT_MILLISECONDS / 1_000.0;
 /// After the shell exits, keep reading while output still arrives, then let an
-/// idle inherited stdout/stderr handle release us (pi does the same with 100ms).
+/// idle inherited stdout/stderr handle release us after 100ms.
 const OUTPUT_IDLE_GRACE: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const READ_BUFFER_BYTES: usize = 8 * 1024;
@@ -72,7 +72,7 @@ struct Timeout {
     seconds: f64,
 }
 
-/// pi's timeout is optional and has no default. Invalid values are rejected
+/// The timeout is optional and has no default. Invalid values are rejected
 /// before anything runs instead of being clamped.
 fn resolve_timeout(arguments: &serde_json::Value) -> std::result::Result<Option<Timeout>, String> {
     let Some(timeout) = arguments.get("timeout") else {
@@ -154,22 +154,22 @@ fn run(
         .arg("-c")
         .arg(command_text)
         .current_dir(environment.cwd)
-        .env_remove("PI_SESSION_ID")
-        .env_remove("PI_SESSION_FILE")
-        .env_remove("PI_PROVIDER")
-        .env_remove("PI_MODEL")
-        .env_remove("PI_REASONING_LEVEL")
-        .env("PI_SESSION_ID", environment.session_id)
-        .env("PI_PROVIDER", environment.provider)
-        .env("PI_MODEL", environment.model)
+        .env_remove("QW_SESSION_ID")
+        .env_remove("QW_SESSION_FILE")
+        .env_remove("QW_PROVIDER")
+        .env_remove("QW_MODEL")
+        .env_remove("QW_REASONING_LEVEL")
+        .env("QW_SESSION_ID", environment.session_id)
+        .env("QW_PROVIDER", environment.provider)
+        .env("QW_MODEL", environment.model)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(session_file) = environment.session_file {
-        command_builder.env("PI_SESSION_FILE", session_file);
+        command_builder.env("QW_SESSION_FILE", session_file);
     }
     if !environment.thinking_level.is_empty() {
-        command_builder.env("PI_REASONING_LEVEL", environment.thinking_level);
+        command_builder.env("QW_REASONING_LEVEL", environment.thinking_level);
     }
     #[cfg(unix)]
     {
@@ -466,7 +466,7 @@ fn round_tenths(value: f64) -> f64 {
 
 /// Incrementally tracks streaming output with bounded memory, keeping a
 /// decoded tail for display and streaming the full output to a file when it
-/// outgrows the display limits. Ported from pi's `OutputAccumulator`.
+/// outgrows the display limits.
 struct OutputAccumulator {
     max_lines: usize,
     max_bytes: usize,
@@ -835,8 +835,8 @@ fn is_blank_line(line: &str) -> bool {
 }
 
 /// Keep the last `max_lines` lines / `max_bytes` bytes, whichever is hit
-/// first. Ported from pi's `truncateTail`, including the over-long last line
-/// edge case that keeps the end of the line instead of only blank lines.
+/// first, including the over-long last line edge case that keeps the end of
+/// the line instead of only blank lines.
 fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Truncation {
     let total_bytes = content.len();
     let lines = split_lines_for_counting(content);
@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_resolution_is_optional_and_validated_like_pi() {
+    fn timeout_resolution_is_optional_and_validated() {
         assert!(matches!(resolve_timeout(&json!({})), Ok(None)));
 
         let timeout = resolve_timeout(&json!({ "timeout": 0.125 }))

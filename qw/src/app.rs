@@ -19,6 +19,7 @@ use crate::harness::{
 use crate::menu::{Menu, MenuAction, MenuKind};
 use crate::providers::{self, ModelChoice, ModelVisibility, ProviderStatus};
 use crate::session::{self, BranchPoint, SessionInfo, SessionManager, SessionUsage};
+use crate::tps::{self, TpsMeter};
 use crate::tree::TreeView;
 
 const MOUSE_SCROLL_LINES: usize = 1;
@@ -240,6 +241,8 @@ pub struct App {
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
+    tps: TpsMeter,
+    tps_rendered_at: Instant,
     live_tool_start: Option<(String, Instant)>,
     compaction: Option<Receiver<CompactionRun>>,
     should_quit: bool,
@@ -298,6 +301,8 @@ impl App {
             stream_text_index: None,
             stream_thinking_index: None,
             cache_baseline: None,
+            tps: TpsMeter::default(),
+            tps_rendered_at: Instant::now(),
             live_tool_start: None,
             compaction: None,
             should_quit: false,
@@ -345,8 +350,14 @@ impl App {
     pub fn poll_harness(&mut self) {
         while let Some(update) = self.harness.poll_stream() {
             match update {
-                StreamUpdate::Text(delta) => self.append_stream_delta(&delta),
-                StreamUpdate::Thinking(delta) => self.append_stream_thinking(&delta),
+                StreamUpdate::Text(delta) => {
+                    self.tps.push_chars(&delta, Instant::now());
+                    self.append_stream_delta(&delta);
+                }
+                StreamUpdate::Thinking(delta) => {
+                    self.tps.push_chars(&delta, Instant::now());
+                    self.append_stream_thinking(&delta);
+                }
                 StreamUpdate::Item(item) => {
                     self.finish_streaming();
                     self.push_chat(item);
@@ -355,6 +366,11 @@ impl App {
                 StreamUpdate::ToolStart(item) => self.start_live_tool(item),
                 StreamUpdate::ToolOutput { id, delta } => self.update_live_tool(&id, &delta),
                 StreamUpdate::ToolComplete(item) => self.complete_live_tool(item),
+                StreamUpdate::Usage(tokens) => {
+                    let now = Instant::now();
+                    self.tps.finish_message(tokens, now);
+                    self.refresh_tps(now, true);
+                }
             }
         }
         if let Some(items) = self.harness.poll_response() {
@@ -374,6 +390,7 @@ impl App {
             self.maybe_compact();
         }
         self.tick_live_tool();
+        self.refresh_tps(Instant::now(), false);
     }
 
     fn append_stream_delta(&mut self, delta: &str) {
@@ -414,6 +431,9 @@ impl App {
 
     fn start_live_tool(&mut self, item: ChatItem) {
         self.finish_streaming();
+        if let ChatItem::ToolCall { arguments, .. } = &item {
+            self.tps.push_chars(arguments, Instant::now());
+        }
         self.live_tool_start = match &item {
             ChatItem::ToolCall { id, .. } if !id.is_empty() => Some((id.clone(), Instant::now())),
             _ => None,
@@ -622,9 +642,10 @@ impl App {
             if !manual {
                 return false;
             }
-            // pi treats manual compaction as an interrupt.
+            // Manual compaction is treated as an interrupt.
             self.harness.cancel();
             self.finish_streaming();
+            self.tps.start_message();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -786,6 +807,8 @@ impl App {
                 reported,
             });
         self.status.context_used = self.session.context_tokens();
+        self.tps.reset();
+        self.tps_rendered_at = Instant::now();
         self.status.tokens_per_second = 0.0;
         if let Some(level) = thinking {
             self.status.thinking_level = level;
@@ -873,17 +896,34 @@ impl App {
         }
     }
 
-    fn apply_metrics(&mut self, metrics: RunMetrics) {
-        if metrics.context_tokens() == 0 {
-            self.status.tokens_per_second = 0.0;
+    /// Refresh the displayed rate at the meter's render cadence, or force an
+    /// update after the provider reports final usage.
+    fn refresh_tps(&mut self, now: Instant, force: bool) {
+        let interval = if self.tps.has_events() {
+            tps::RENDER_INTERVAL
+        } else {
+            tps::IDLE_INTERVAL
+        };
+        if !force && now.saturating_duration_since(self.tps_rendered_at) < interval {
             return;
         }
-        let seconds = metrics.elapsed.as_secs_f64();
-        self.status.tokens_per_second = if seconds > 0.0 {
-            metrics.output_tokens as f64 / seconds
+        self.tps_rendered_at = now;
+        self.status.tokens_per_second = self.tps.rate(now);
+    }
+
+    fn apply_metrics(&mut self, metrics: RunMetrics) {
+        let now = Instant::now();
+        // Streaming usage already corrected each round; only harnesses that
+        // never reported usage need the run total applied here.
+        if self.tps.reported_since_start() {
+            self.tps.start_message();
         } else {
-            0.0
-        };
+            self.tps.finish_message(metrics.output_tokens, now);
+        }
+        self.refresh_tps(now, true);
+        if metrics.context_tokens() == 0 {
+            return;
+        }
         self.status.context_used = metrics.context_tokens();
         self.status.cost_usd = (self.status.cost_usd + metrics.cost_usd).max(0.0);
         self.status.input_tokens += metrics.input_tokens;
@@ -2087,6 +2127,7 @@ impl App {
             });
             self.harness.cancel();
             self.finish_streaming();
+            self.tps.start_message();
             if let Some(tool) = live_tool
                 && let Err(error) = self.session.append_message(tool.clone())
             {
@@ -2334,6 +2375,7 @@ impl App {
 
     fn dispatch_prompt(&mut self, prompt: &str) {
         self.chat_scroll.scroll_to_bottom();
+        self.tps.start_message();
         self.status.state = SessionState::Working;
         let history = self.chat.to_vec();
         let model = self.current_model.clone();
@@ -2751,6 +2793,29 @@ mod tests {
         app.handle_event(Event::Paste("  \n".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.chat.len(), initial_items);
+    }
+
+    #[test]
+    fn streamed_output_and_reported_usage_feed_the_tps_meter() {
+        let text = "a".repeat(400);
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Text(text.clone()),
+                    StreamUpdate::Usage(200),
+                ]),
+                done: Some(vec![ChatItem::Assistant(text)]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hi".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+
+        // 400 characters estimate 100 tokens, corrected up to the reported 200.
+        assert!((app.status.tokens_per_second - 200.0 / 0.15).abs() < 1.0);
     }
 
     #[test]
@@ -3383,7 +3448,7 @@ mod tests {
 
         app.handle_event(Event::Paste("measure me".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert!((app.status.tokens_per_second - 25.0).abs() < 0.001);
+        assert!((app.status.tokens_per_second - 50.0 / 0.15).abs() < 0.001);
         assert_eq!(app.status.context_used, 180);
         assert_eq!(app.status.context_limit, 1_000_000);
         assert!((app.status.cost_usd - 0.0123).abs() < 1e-9);

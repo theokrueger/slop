@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn roots_and_branches_get_pi_style_connectors() {
+    fn roots_and_branches_get_qw_style_connectors() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = SessionManager::in_memory(directory.path());
         user(&mut session, "root");

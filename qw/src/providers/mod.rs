@@ -301,7 +301,7 @@ pub struct ToolSpec {
 pub struct Completion {
     pub text: String,
     pub thinking: String,
-    /// Provider-specific replay metadata for `thinking`, mirroring pi's
+    /// Provider-specific replay metadata for `thinking`, analogous to
     /// `thinkingSignature`. Anthropic returns an opaque signature, Chat
     /// Completions returns the reasoning field name, Responses returns the
     /// reasoning item JSON, and Gemini returns a thought signature.
@@ -1017,7 +1017,7 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                         "signature": signature,
                     }));
                 } else {
-                    // pi's Anthropic converter falls back to a text block when a
+                    // The Anthropic converter falls back to a text block when a
                     // thinking block has no signature; Anthropic rejects unsigned
                     // thinking blocks.
                     content.push(serde_json::json!({
@@ -1115,9 +1115,9 @@ fn reasoning_detail_text(detail: &serde_json::Value) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Merge streamed reasoning details the way pi does: consecutive text or
-/// summary deltas for the same index grow one entry, while encrypted entries
-/// and entries with a different index stay discrete.
+/// Merge streamed reasoning details: consecutive text or summary deltas for
+/// the same index grow one entry, while encrypted entries and entries with a
+/// different index stay discrete.
 fn append_reasoning_detail(details: &mut Vec<serde_json::Value>, detail: &serde_json::Value) {
     let Some(object) = detail.as_object() else {
         return;
@@ -2591,7 +2591,7 @@ mod tests {
         );
         assert_eq!(body["messages"][0]["content"][1]["text"], "answer");
 
-        // pi falls back to a text block for thinking without a signature.
+        // Thinking without a signature falls back to a text block.
         let messages = ChatMessage::assistant_with_thinking("answer", "plan", None);
         let body = request_body(
             "messages",

@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_constructs_use_pi_style_presentation() {
+    fn markdown_constructs_use_qw_style_presentation() {
         let (theme, lines) = render(
             "# Title\n\n**bold** *italic* `code` [link](https://example.com)\n\n- one\n- two\n\n> quote\n\n---",
         );

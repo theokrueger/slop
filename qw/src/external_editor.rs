@@ -4,8 +4,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-/// Edit prompt text in a temporary Markdown file, mirroring pi's external
-/// editor behavior. The caller is responsible for suspending the terminal UI.
+/// Edit prompt text in a temporary Markdown file. The caller is responsible
+/// for suspending the terminal UI.
 pub fn edit(command: &str, content: &str) -> Result<String> {
     let parts = shell_words::split(command).context("invalid editor command")?;
     let (program, arguments) = parts.split_first().context("editor must not be empty")?;

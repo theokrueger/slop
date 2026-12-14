@@ -1,4 +1,4 @@
-//! OpenRouter catalog and OpenAI-compatible inference, following Pi's provider.
+//! OpenRouter catalog and OpenAI-compatible inference.
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -18,9 +18,9 @@ impl Timing {
 }
 
 /// A reasoning block and the provider-specific replay metadata needed to send
-/// it back with later requests. `signature` is opaque to qw and mirrors pi's
-/// `thinkingSignature`; `provider`/`model` identify the model that produced it
-/// so reasoning is not replayed to a different model.
+/// it back with later requests. `signature` is opaque to qw and mirrors the
+/// `thinkingSignature` concept; `provider`/`model` identify the model that
+/// produced it so reasoning is not replayed to a different model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thinking {
     pub text: String,

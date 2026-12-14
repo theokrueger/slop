@@ -17,5 +17,6 @@ pub mod session;
 pub mod system_prompt;
 pub mod theme;
 pub mod tools;
+pub mod tps;
 pub mod tree;
 pub mod ui;

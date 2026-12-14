@@ -125,6 +125,7 @@ pub enum StreamUpdate {
     ToolStart(ChatItem),
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
+    Usage(u64),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -224,6 +225,7 @@ enum LiveEvent {
     ToolStart(ChatItem),
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
+    Usage(u64),
     Done(LiveRun, Duration, ModelChoice),
 }
 
@@ -322,6 +324,7 @@ impl Harness for LiveHarness {
                         if worker_cancellation.load(Ordering::Relaxed) {
                             return;
                         }
+                        let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
                         usage.input_tokens = usage
                             .input_tokens
                             .saturating_add(completion.usage.input_tokens);
@@ -451,6 +454,7 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::ToolStart(item)) => Some(StreamUpdate::ToolStart(item)),
             Ok(LiveEvent::ToolOutput { id, delta }) => Some(StreamUpdate::ToolOutput { id, delta }),
             Ok(LiveEvent::ToolComplete(item)) => Some(StreamUpdate::ToolComplete(item)),
+            Ok(LiveEvent::Usage(tokens)) => Some(StreamUpdate::Usage(tokens)),
             Ok(LiveEvent::Done(run, elapsed, model)) => {
                 self.pending = Some((run, elapsed, Some(model)));
                 self.receiver = None;

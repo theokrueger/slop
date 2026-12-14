@@ -1,4 +1,4 @@
-//! Context compaction, following pi's checkpoint model.
+//! Context compaction with a checkpoint model.
 //!
 //! Preparation picks a safe cut point in the already-compacted session
 //! projection, summarizes only the messages that will be dropped, and stores
@@ -406,7 +406,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serialization_follows_pi_and_omits_thinking() {
+    fn serialization_omits_thinking() {
         let items = vec![
             ChatItem::User("do it".into()),
             ChatItem::Thinking(crate::chat::Thinking::new("secret")),

@@ -1,4 +1,4 @@
-//! Append-only JSONL session storage modeled on pi's SessionManager.
+//! Append-only JSONL session storage.
 //!
 //! Sessions live under `~/.local/share/qw/sessions/--<encoded-cwd>--/` and
 //! contain a header followed by id/parentId entries. A session file is created
@@ -581,8 +581,8 @@ impl SessionManager {
             .find(|entry| entry.kind == "compaction")
     }
 
-    /// Prepare a pi-style compaction: pick a safe cut in the compacted
-    /// projection and collect only the messages that would be dropped.
+    /// Prepare a compaction: pick a safe cut in the compacted projection and
+    /// collect only the messages that would be dropped.
     pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<CompactionPreparation> {
         let active = self.projected_entries(false);
         let previous = self.latest_compaction();
@@ -1848,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_prepares_a_pi_style_cut_and_only_dropped_messages() {
+    fn compaction_prepares_a_safe_cut_and_only_dropped_messages() {
         let directory = tempfile::tempdir().unwrap();
         let mut manager = SessionManager::in_memory(directory.path());
         manager

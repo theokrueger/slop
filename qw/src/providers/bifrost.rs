@@ -1,4 +1,4 @@
-//! Bifrost's OpenAI-compatible gateway, matching Pi's Bifrost extension.
+//! Bifrost's OpenAI-compatible gateway.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -198,8 +198,8 @@ fn positive(value: Option<u64>) -> Option<u64> {
     value.filter(|value| *value > 0)
 }
 
-/// Prefer explicit capability flags, falling back to the same conservative
-/// model-family hints used by Pi's Bifrost extension.
+/// Prefer explicit capability flags, falling back to conservative
+/// model-family hints.
 fn is_reasoning_model(entry: &Entry, id: &str) -> bool {
     if let Some(reasoning) = entry
         .reasoning
@@ -237,7 +237,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_gateway_urls_like_the_pi_extension() {
+    fn normalizes_gateway_urls() {
         for (input, expected) in [
             ("localhost:8080", DEFAULT_BASE_URL),
             ("http://localhost:8080/openai", DEFAULT_BASE_URL),
