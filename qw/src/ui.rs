@@ -1927,7 +1927,8 @@ mod tests {
         assert!(row(&terminal, 0).starts_with("read src/main.rs"));
         assert!(row(&terminal, 2).starts_with("session demo"));
         assert!(row(&terminal, 4).starts_with("error test"));
-        assert!(row(&terminal, 4).ends_with("0.1s/0.1s"));
+        assert!(row(&terminal, 4).ends_with("0.1s"));
+        assert!(!row(&terminal, 4).contains("0.1s/"));
         assert_eq!(
             terminal.backend().buffer().cell((39, 4)).unwrap().fg,
             theme.fg_light
@@ -3161,10 +3162,11 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(row(&terminal, 0).starts_with("$ printf 'one two'"));
-        assert_eq!(row(&terminal, 1).trim_end(), "one");
-        assert_eq!(row(&terminal, 2).trim_end(), "two");
-        assert!(row(&terminal, 3).trim().is_empty());
+        assert!(row(&terminal, 0).starts_with("$ printf 'one"));
+        assert_eq!(row(&terminal, 1).trim_end(), "  two'");
+        assert_eq!(row(&terminal, 2).trim_end(), "one");
+        assert_eq!(row(&terminal, 3).trim_end(), "two");
+        assert!(row(&terminal, 4).trim().is_empty());
     }
 
     #[test]

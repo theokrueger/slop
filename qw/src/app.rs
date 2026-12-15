@@ -1636,7 +1636,7 @@ impl App {
             Ok(answer) => {
                 self.push_chat(ChatItem::System {
                     name: "aside".into(),
-                    params: format!("{} · not in main context", result.model),
+                    params: result.model,
                     body: format!("{}\n\n{}", result.question, answer.text.trim_end()),
                     timing: Timing::new(elapsed_ms, elapsed_ms),
                 });
@@ -6255,8 +6255,11 @@ mod tests {
         app.poll_asides();
         assert_eq!(app.status.active_modes, vec!["1aside".to_owned()]);
         assert!(app.chat.iter().any(|item| {
-            matches!(item, ChatItem::System { name, body, .. }
-                if name == "aside" && body.contains("why?") && body.contains("because"))
+            matches!(item, ChatItem::System { name, params, body, .. }
+                if name == "aside"
+                    && !params.contains("not in main context")
+                    && body.contains("why?")
+                    && body.contains("because"))
         }));
         assert!(
             !app.session

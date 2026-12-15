@@ -121,8 +121,16 @@ pub(crate) fn format_timing(timing: crate::chat::Timing) -> String {
 }
 
 pub(crate) fn timed_counter(timing: crate::chat::Timing) -> Option<String> {
-    (timing.current > std::time::Duration::ZERO || timing.total > std::time::Duration::ZERO)
-        .then(|| format_timing(timing))
+    (timing.current > std::time::Duration::ZERO || timing.total > std::time::Duration::ZERO).then(
+        || {
+            // Without a distinct timeout/budget, only show the elapsed time.
+            if timing.total == timing.current {
+                format_duration(timing.current)
+            } else {
+                format_timing(timing)
+            }
+        },
+    )
 }
 
 pub(crate) fn format_duration(duration: std::time::Duration) -> String {

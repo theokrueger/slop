@@ -27,7 +27,27 @@ impl ChatBlock for ToolBlock<'_> {
     fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if self.name == "bash" {
-            lines.push(styled_heading("$", &bash_command(self.arguments), theme));
+            let command = bash_command(self.arguments);
+            if show_tool_content {
+                let mut command_lines = command.lines();
+                lines.push(styled_heading(
+                    "$",
+                    command_lines.next().unwrap_or_default(),
+                    theme,
+                ));
+                for continuation in command_lines {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", continuation.trim_end()),
+                        Style::default().fg(theme.fg),
+                    )));
+                }
+            } else {
+                lines.push(styled_heading(
+                    "$",
+                    &command.replace(['\n', '\r', '\t'], " "),
+                    theme,
+                ));
+            }
         } else {
             lines.push(styled_heading(self.name, self.arguments, theme));
         }
@@ -73,7 +93,7 @@ fn bash_command(arguments: &str) -> String {
         .as_ref()
         .and_then(|value| value["command"].as_str().map(str::to_owned))
         .unwrap_or_else(|| arguments.to_owned());
-    command.replace(['\n', '\r', '\t'], " ")
+    command.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn format_tool_timing(timing: Timing, arguments: &str) -> String {
