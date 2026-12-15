@@ -126,6 +126,24 @@ impl Menu {
         })
     }
 
+    /// Keep one placeholder argument visible and selected while its value is
+    /// being typed out.
+    pub fn placeholder_argument(command: &'static str, value: &str, description: &str) -> Self {
+        Self {
+            kind: MenuKind::Arguments,
+            items: vec![MenuItem {
+                label: value.to_owned(),
+                description: description.to_owned(),
+                action: MenuAction::Argument {
+                    command,
+                    value: value.to_owned(),
+                    placeholder: true,
+                },
+            }],
+            selected: 0,
+        }
+    }
+
     /// Build the command menu for the filter text in the prompt.
     pub fn commands(text: &str) -> Option<Self> {
         let items = commands::candidates(text)

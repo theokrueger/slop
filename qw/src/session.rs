@@ -281,6 +281,13 @@ pub struct SessionUsage {
     /// Context size of the final model request in this run, if recorded.
     #[serde(default)]
     pub context_tokens: u64,
+    /// Prompt tokens and cache breakdown of the final model request.
+    #[serde(default)]
+    pub context_prompt_tokens: u64,
+    #[serde(default)]
+    pub context_cache_read_tokens: u64,
+    #[serde(default)]
+    pub context_cache_write_tokens: u64,
     pub cost_usd: f64,
     #[serde(default)]
     pub missed_tokens: u64,
@@ -298,6 +305,34 @@ impl SessionUsage {
                 .saturating_add(self.cache_read_tokens)
                 .saturating_add(self.cache_write_tokens)
                 .saturating_add(self.output_tokens)
+        }
+    }
+
+    /// Prompt tokens of the final request, falling back to the run total for
+    /// sessions written before per-request accounting was stored.
+    pub fn prompt_tokens(self) -> u64 {
+        if self.context_prompt_tokens > 0 {
+            self.context_prompt_tokens
+        } else {
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens)
+        }
+    }
+
+    pub fn cache_read_tokens_last(self) -> u64 {
+        if self.context_prompt_tokens > 0 {
+            self.context_cache_read_tokens
+        } else {
+            self.cache_read_tokens
+        }
+    }
+
+    pub fn cache_write_tokens_last(self) -> u64 {
+        if self.context_prompt_tokens > 0 {
+            self.context_cache_write_tokens
+        } else {
+            self.cache_write_tokens
         }
     }
 }
@@ -818,18 +853,30 @@ impl SessionManager {
         Ok(None)
     }
 
+    /// User prompts on the active path paired with the end of the response
+    /// that followed each one. Branching at a point keeps the prompt and its
+    /// full response instead of cutting right after the prompt.
     pub fn branch_points(&self) -> Vec<BranchPoint> {
-        self.branch()
-            .into_iter()
-            .filter_map(|entry| match &entry.message {
-                Some(ChatItem::User(text)) => Some(BranchPoint {
-                    id: entry.id.clone(),
-                    text: text.lines().next().unwrap_or_default().to_owned(),
-                    timestamp: entry.timestamp,
-                }),
-                _ => None,
-            })
-            .collect()
+        let branch = self.branch();
+        let mut points = Vec::new();
+        for (index, entry) in branch.iter().enumerate() {
+            let Some(ChatItem::User(text)) = &entry.message else {
+                continue;
+            };
+            let mut end = index;
+            for (offset, later) in branch.iter().enumerate().skip(index + 1) {
+                if matches!(later.message, Some(ChatItem::User(_))) {
+                    break;
+                }
+                end = offset;
+            }
+            points.push(BranchPoint {
+                id: branch[end].id.clone(),
+                text: text.lines().next().unwrap_or_default().to_owned(),
+                timestamp: entry.timestamp,
+            });
+        }
+        points
     }
 
     /// Move the leaf to an earlier entry. New entries become a child of it.
@@ -978,6 +1025,9 @@ impl SessionManager {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 0,
+            context_prompt_tokens: 0,
+            context_cache_read_tokens: 0,
+            context_cache_write_tokens: 0,
             cost_usd: 0.0,
             missed_tokens: 0,
             missed_cost: 0.0,
@@ -1006,13 +1056,10 @@ impl SessionManager {
             return None;
         }
         let usage = branch.get(latest_usage?)?.usage?;
-        let prompt = usage
-            .input_tokens
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_write_tokens);
+        let prompt = usage.prompt_tokens();
         (prompt > 0).then_some((
             prompt,
-            usage.cache_read_tokens + usage.cache_write_tokens > 0,
+            usage.cache_read_tokens_last() + usage.cache_write_tokens_last() > 0,
         ))
     }
 
@@ -1024,11 +1071,8 @@ impl SessionManager {
             return None;
         }
         let usage = branch[latest_usage].usage?;
-        let prompt = usage
-            .input_tokens
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_write_tokens);
-        (prompt > 0).then(|| usage.cache_read_tokens as f64 / prompt as f64 * 100.0)
+        let prompt = usage.prompt_tokens();
+        (prompt > 0).then(|| usage.cache_read_tokens_last() as f64 / prompt as f64 * 100.0)
     }
 
     pub fn total_cost(&self) -> f64 {
@@ -1655,6 +1699,9 @@ mod tests {
                 cache_read_tokens: 2,
                 cache_write_tokens: 1,
                 context_tokens: 18,
+                context_prompt_tokens: 13,
+                context_cache_read_tokens: 2,
+                context_cache_write_tokens: 1,
                 cost_usd: 0.25,
                 missed_tokens: 0,
                 missed_cost: 0.0,
@@ -1758,12 +1805,22 @@ mod tests {
         let points = manager.branch_points();
         assert_eq!(points.len(), 2);
         manager.branch_at(&points[0].id).unwrap();
-        assert_eq!(manager.chat_items().len(), 1);
+        assert_eq!(
+            manager
+                .chat_items()
+                .into_iter()
+                .filter_map(|item| match item {
+                    ChatItem::User(text) | ChatItem::Assistant(text) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["first", "first reply"]
+        );
 
         let forked = manager
             .fork_at(&points[0].id, &cwd, Some(&sessions))
             .unwrap();
-        assert_eq!(forked.chat_items().len(), 1);
+        assert_eq!(forked.chat_items().len(), 2);
         assert!(forked.file().unwrap().exists());
         assert!(forked.file().unwrap() != manager.file().unwrap());
 

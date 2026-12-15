@@ -33,6 +33,13 @@ pub enum AppAction {
     CopySelection,
 }
 
+#[derive(Debug, Clone)]
+struct PlaceholderFill {
+    command: &'static str,
+    value: String,
+    description: String,
+}
+
 struct CompactionRun {
     outcome: Result<CompactionOutcome, anyhow::Error>,
     preparation: CompactionPreparation,
@@ -234,6 +241,7 @@ pub struct App {
     pub(crate) menu_key: Option<(String, usize)>,
     command_menu: bool,
     command_menu_draft: Option<(String, usize)>,
+    placeholder_fill: Option<PlaceholderFill>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<String>,
     pub(crate) completion_root: PathBuf,
@@ -301,6 +309,7 @@ impl App {
             menu_key: None,
             command_menu: false,
             command_menu_draft: None,
+            placeholder_fill: None,
             prompt_history_index: None,
             prompt_history_draft: None,
             completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -411,7 +420,7 @@ impl App {
                 StreamUpdate::Item(item) => {
                     self.finish_streaming();
                     self.push_chat(item);
-                    self.chat_scroll.scroll_to_bottom();
+                    self.follow_bottom();
                 }
                 StreamUpdate::ToolQueued(item) => {
                     self.goal_last_turn_used_tools = true;
@@ -462,7 +471,7 @@ impl App {
             } else {
                 SessionState::Done
             };
-            self.chat_scroll.scroll_to_bottom();
+            self.follow_bottom();
             self.maybe_compact();
             if assistant_replied && self.goal.is_active() {
                 self.goal_pending_eval = true;
@@ -856,6 +865,9 @@ impl App {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 0,
+                context_prompt_tokens: 0,
+                context_cache_read_tokens: 0,
+                context_cache_write_tokens: 0,
                 cost_usd,
                 missed_tokens: 0,
                 missed_cost: 0.0,
@@ -894,7 +906,7 @@ impl App {
             body: message.into(),
             timing: crate::chat::Timing::new(0, 0),
         });
-        self.chat_scroll.scroll_to_bottom();
+        self.follow_bottom();
     }
 
     pub fn selected_text(&self) -> Option<&str> {
@@ -1073,7 +1085,7 @@ impl App {
         }
         self.finish_streaming();
         self.push_chat(ChatItem::User(text));
-        self.chat_scroll.scroll_to_bottom();
+        self.follow_bottom();
     }
 
     /// Queued messages in display order, with their queue labels.
@@ -1367,6 +1379,9 @@ impl App {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 0,
+            context_prompt_tokens: 0,
+            context_cache_read_tokens: 0,
+            context_cache_write_tokens: 0,
             cost_usd,
             missed_tokens: 0,
             missed_cost: 0.0,
@@ -1607,6 +1622,9 @@ impl App {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 0,
+                context_prompt_tokens: 0,
+                context_cache_read_tokens: 0,
+                context_cache_write_tokens: 0,
                 cost_usd: result.cost_usd,
                 missed_tokens: 0,
                 missed_cost: 0.0,
@@ -1631,7 +1649,7 @@ impl App {
                 });
             }
         }
-        self.chat_scroll.scroll_to_bottom();
+        self.follow_bottom();
     }
 
     /// Refresh the displayed rate at the meter's render cadence, or force an
@@ -1676,23 +1694,38 @@ impl App {
             self.status.context_limit = context;
         }
 
-        let prompt_tokens = metrics
-            .input_tokens
-            .saturating_add(metrics.cache_read_tokens)
-            .saturating_add(metrics.cache_write_tokens);
-        self.status.cache_hit_rate = (prompt_tokens > 0)
-            .then(|| metrics.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0);
+        // Cache accounting uses the final request, not the run total across
+        // tool rounds, so earlier rounds do not inflate the baseline.
+        let (prompt_tokens, cache_read_last, cache_write_last) =
+            if metrics.context_prompt_tokens > 0 {
+                (
+                    metrics.context_prompt_tokens,
+                    metrics.context_cache_read_tokens,
+                    metrics.context_cache_write_tokens,
+                )
+            } else {
+                (
+                    metrics
+                        .input_tokens
+                        .saturating_add(metrics.cache_read_tokens)
+                        .saturating_add(metrics.cache_write_tokens),
+                    metrics.cache_read_tokens,
+                    metrics.cache_write_tokens,
+                )
+            };
+        self.status.cache_hit_rate =
+            (prompt_tokens > 0).then(|| cache_read_last as f64 / prompt_tokens as f64 * 100.0);
 
         let mut missed_tokens = 0;
         let mut missed_cost = 0.0;
         if prompt_tokens > 0
             && let Some(previous) = self.cache_baseline
-            && (metrics.cache_read_tokens + metrics.cache_write_tokens > 0 || previous.reported)
+            && (cache_read_last + cache_write_last > 0 || previous.reported)
         {
             let missed = previous
                 .prompt_tokens
                 .min(prompt_tokens)
-                .saturating_sub(metrics.cache_read_tokens);
+                .saturating_sub(cache_read_last);
             if missed > 1024 {
                 missed_tokens = missed;
                 if let Some(model) = &self.current_model {
@@ -1706,7 +1739,7 @@ impl App {
         }
         self.cache_baseline = Some(CacheBaseline {
             prompt_tokens,
-            reported: metrics.cache_read_tokens + metrics.cache_write_tokens > 0
+            reported: cache_read_last + cache_write_last > 0
                 || self
                     .cache_baseline
                     .is_some_and(|baseline| baseline.reported),
@@ -1718,6 +1751,9 @@ impl App {
             cache_read_tokens: metrics.cache_read_tokens,
             cache_write_tokens: metrics.cache_write_tokens,
             context_tokens: metrics.context_tokens,
+            context_prompt_tokens: prompt_tokens,
+            context_cache_read_tokens: cache_read_last,
+            context_cache_write_tokens: cache_write_last,
             cost_usd: metrics.cost_usd,
             missed_tokens,
             missed_cost,
@@ -1896,7 +1932,7 @@ impl App {
         };
         self.push_chat(item);
         if scroll {
-            self.chat_scroll.scroll_to_bottom();
+            self.follow_bottom();
             self.clear_selection();
         }
     }
@@ -1908,6 +1944,18 @@ impl App {
         }
         let text = self.editor.text();
         let cursor = self.editor.cursor();
+        if let Some(fill) = &self.placeholder_fill {
+            if placeholder_matches(text, cursor, fill.command) {
+                self.menu = Some(Menu::placeholder_argument(
+                    fill.command,
+                    &fill.value,
+                    &fill.description,
+                ));
+                self.menu_key = Some(key);
+                return;
+            }
+            self.placeholder_fill = None;
+        }
         self.menu = if self.command_menu {
             Menu::commands(text)
         } else if let Some(query) = models_query(text, cursor) {
@@ -1929,6 +1977,7 @@ impl App {
     }
 
     fn close_menu(&mut self) {
+        self.placeholder_fill = None;
         let restore_draft = self.command_menu_draft.is_some()
             && !self.command_menu
             && self
@@ -1969,15 +2018,12 @@ impl App {
 
     pub fn handle_event(&mut self, event: Event) {
         self.sync_menu();
-        if (self.tree_view.is_some()
+        let modal = self.tree_view.is_some()
             || self.provider_view.is_some()
             || self.session_view.is_some()
-            || self.branch_view.is_some())
-            && matches!(event, Event::Mouse(_))
-        {
-            return;
-        }
+            || self.branch_view.is_some();
         match event {
+            Event::Mouse(mouse) if modal => self.scroll_modal(mouse),
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.handle_key(key);
             }
@@ -2271,6 +2317,13 @@ impl App {
         }
     }
 
+    /// Follow new output only when the view is already at the bottom.
+    fn follow_bottom(&mut self) {
+        if self.chat_scroll.offset() == 0 {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
     fn scroll_chat_home(&mut self) {
         self.chat_scroll.scroll_to(0);
         self.chat_visible_start = 0;
@@ -2312,6 +2365,31 @@ impl App {
     fn clear_selection(&mut self) {
         self.chat_selection = None;
         self.selected_text = None;
+    }
+
+    /// Mouse wheel input moves the cursor in modal lists instead of scrolling
+    /// the chat underneath them.
+    fn scroll_modal(&mut self, mouse: MouseEvent) {
+        let forward = match mouse.kind {
+            MouseEventKind::ScrollUp => false,
+            MouseEventKind::ScrollDown => true,
+            _ => return,
+        };
+        for _ in 0..MOUSE_SCROLL_LINES {
+            if let Some(view) = &mut self.tree_view {
+                view.move_selection(forward);
+            } else if let Some(view) = &mut self.provider_view {
+                if view.input.is_none() {
+                    view.select(forward);
+                }
+            } else if let Some(view) = &mut self.session_view {
+                if view.input.is_none() {
+                    view.select(forward);
+                }
+            } else if let Some(view) = &mut self.branch_view {
+                view.select(forward);
+            }
+        }
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
@@ -2995,6 +3073,10 @@ impl App {
     }
 
     fn accept_menu(&mut self) {
+        if self.placeholder_fill.is_some() {
+            self.submit();
+            return;
+        }
         let Some(action) = self.menu.as_ref().and_then(Menu::selected_action) else {
             return;
         };
@@ -3008,7 +3090,7 @@ impl App {
                 value,
                 placeholder,
             } => {
-                self.apply_argument_completion(&value, placeholder);
+                self.apply_argument_completion(command, &value, placeholder);
                 if !placeholder {
                     let full_text = command_invocation(command, self.editor.text());
                     self.execute_command(command, &full_text);
@@ -3038,9 +3120,11 @@ impl App {
         match action {
             MenuAction::Command(command) => self.complete_command(command),
             MenuAction::Argument {
-                value, placeholder, ..
+                command,
+                value,
+                placeholder,
             } => {
-                self.apply_argument_completion(&value, placeholder);
+                self.apply_argument_completion(command, &value, placeholder);
             }
             MenuAction::InsertFile {
                 start,
@@ -3079,7 +3163,7 @@ impl App {
         self.sync_menu();
     }
 
-    fn apply_argument_completion(&mut self, value: &str, placeholder: bool) {
+    fn apply_argument_completion(&mut self, command: &'static str, value: &str, placeholder: bool) {
         let text = self.editor.text().to_owned();
         let cursor = self.editor.cursor();
         let Some(start) = argument_token_start(&text, cursor) else {
@@ -3097,10 +3181,24 @@ impl App {
         self.menu = None;
         self.menu_key = None;
         if placeholder {
-            self.close_menu();
+            let description = commands::find(command)
+                .and_then(|command| {
+                    command
+                        .arguments()
+                        .iter()
+                        .find(|argument| argument.value == value)
+                })
+                .map(|argument| argument.description.to_owned())
+                .unwrap_or_default();
+            self.placeholder_fill = Some(PlaceholderFill {
+                command,
+                value: value.to_owned(),
+                description,
+            });
         } else {
-            self.sync_menu();
+            self.placeholder_fill = None;
         }
+        self.sync_menu();
     }
 
     fn apply_file_completion(
@@ -3413,6 +3511,15 @@ fn slash_invocation(text: &str) -> Option<(&'static str, String)> {
 }
 
 /// Start of the argument token under the cursor, after a slash command name.
+fn placeholder_matches(text: &str, cursor: usize, command: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let name_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name_end = 1 + name_len;
+    name_len < rest.len() && &rest[..name_len] == command && cursor > name_end
+}
+
 fn argument_token_start(text: &str, cursor: usize) -> Option<usize> {
     let cursor = cursor.min(text.len());
     let rest = text.strip_prefix('/')?;
@@ -4043,6 +4150,107 @@ mod tests {
     }
 
     #[test]
+    fn new_tools_and_responses_do_not_snap_a_scrolled_view() {
+        let tool = |result: &str| ChatItem::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            result: result.into(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([
+                    StreamUpdate::Thinking("plan".into()),
+                    StreamUpdate::ToolQueued(tool("")),
+                    StreamUpdate::ToolStart(tool("")),
+                    StreamUpdate::ToolComplete(tool("ok")),
+                    StreamUpdate::Item(ChatItem::Assistant("done".into())),
+                ]),
+                done: Some(vec![ChatItem::Assistant("done".into())]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("run it".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.chat_scroll.update_metrics(200, 10);
+        app.chat_scroll.scroll_up(20);
+        assert_eq!(app.chat_scroll.offset(), 20);
+
+        app.poll_harness();
+        assert_eq!(app.chat_scroll.offset(), 20);
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCall { result, .. } if result == "ok"))
+        );
+        assert!(
+            app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::Assistant(text) if text == "done"))
+        );
+    }
+
+    #[test]
+    fn modal_list_scroll_moves_the_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        for (index, item) in [
+            ChatItem::User("first".into()),
+            ChatItem::Assistant("answer".into()),
+            ChatItem::User("second".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = index;
+            session.append_message(item).unwrap();
+        }
+        let mut app = App::new("qw".into());
+        app.install_session(session);
+        run_command(&mut app, "tree");
+        let selected = app.tree_view.as_ref().unwrap().selected;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.tree_view.as_ref().unwrap().selected, selected - 1);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.tree_view.as_ref().unwrap().selected, selected);
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        run_command(&mut app, "providers");
+        assert!(app.provider_view.as_ref().unwrap().statuses.len() > 1);
+        assert_eq!(app.provider_view.as_ref().unwrap().selected, 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.provider_view.as_ref().unwrap().selected, 1);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.provider_view.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
     fn home_and_end_jump_to_chat_boundaries() {
         let mut app = App::new("qw".into());
         app.chat_scroll.update_metrics(100, 10);
@@ -4217,7 +4425,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_on_a_placeholder_leaves_the_argument_blank() {
+    fn tab_on_a_placeholder_leaves_the_argument_blank_and_keeps_it_selected() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("/goal ".into()));
         for _ in 0..3 {
@@ -4226,6 +4434,52 @@ mod tests {
         app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
 
         assert_eq!(app.editor.text(), "/goal ");
+        let menu = app.menu().expect("placeholder menu");
+        assert_eq!(menu.kind, MenuKind::Arguments);
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[menu.selected_index()].label, "<goal>");
+    }
+
+    #[test]
+    fn placeholder_stays_selected_while_its_argument_is_typed() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        for _ in 0..3 {
+            app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("fix the failing test".into()));
+
+        assert_eq!(app.editor.text(), "/goal fix the failing test");
+        let menu = app.menu().expect("placeholder menu");
+        assert_eq!(menu.kind, MenuKind::Arguments);
+        assert_eq!(menu.items.len(), 1);
+        assert_eq!(menu.items[menu.selected_index()].label, "<goal>");
+        assert_eq!(menu.items[0].description, "Objective to work toward");
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.editor.is_empty());
+        assert!(app.menu().is_none());
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "goal" && body.contains("fix the failing test"))
+        }));
+    }
+
+    #[test]
+    fn placeholder_menu_closes_with_escape_and_clears_on_command_change() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/aside ".into()));
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        let menu = app.menu().expect("placeholder menu");
+        assert_eq!(menu.items[menu.selected_index()].label, "<question>");
+
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/aside ");
+        assert!(app.menu().is_none());
+
+        app.handle_event(Event::Paste("why".into()));
+        assert_eq!(app.editor.text(), "/aside why");
         assert!(app.menu().is_none());
     }
 
@@ -4690,6 +4944,9 @@ mod tests {
             cache_read_tokens: 2_000,
             cache_write_tokens: 0,
             context_tokens: 2_010,
+            context_prompt_tokens: 2_000,
+            context_cache_read_tokens: 2_000,
+            context_cache_write_tokens: 0,
             elapsed: std::time::Duration::from_secs(1),
             cost_usd: 0.001,
         });
@@ -4701,6 +4958,9 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 2_010,
+            context_prompt_tokens: 2_000,
+            context_cache_read_tokens: 0,
+            context_cache_write_tokens: 0,
             elapsed: std::time::Duration::from_secs(1),
             cost_usd: 0.004,
         });
@@ -4712,6 +4972,66 @@ mod tests {
             app.chat
                 .iter()
                 .any(|item| { matches!(item, ChatItem::System { name, .. } if name == "cache") })
+        );
+    }
+
+    #[test]
+    fn cache_misses_ignore_earlier_tool_rounds() {
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: Some(1_000_000),
+            max_tokens: None,
+            input_cost: 2.0,
+            output_cost: 6.0,
+            cache_read_cost: 0.2,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        });
+
+        // A tool-heavy run: three requests summed, only the last one is the
+        // context that the next run can reuse.
+        app.apply_metrics(RunMetrics {
+            input_tokens: 30_000,
+            output_tokens: 900,
+            cache_read_tokens: 270_000,
+            cache_write_tokens: 0,
+            context_tokens: 100_400,
+            context_prompt_tokens: 100_000,
+            context_cache_read_tokens: 90_000,
+            context_cache_write_tokens: 0,
+            elapsed: std::time::Duration::from_secs(1),
+            cost_usd: 0.001,
+        });
+        assert_eq!(app.status.cache_missed_tokens, 0);
+
+        // The next single-request run reuses the previous final prompt almost
+        // entirely; the aggregate baseline must not report the old rounds as a
+        // miss.
+        app.apply_metrics(RunMetrics {
+            input_tokens: 2_000,
+            output_tokens: 100,
+            cache_read_tokens: 100_000,
+            cache_write_tokens: 0,
+            context_tokens: 102_100,
+            context_prompt_tokens: 102_000,
+            context_cache_read_tokens: 100_000,
+            context_cache_write_tokens: 0,
+            elapsed: std::time::Duration::from_secs(1),
+            cost_usd: 0.001,
+        });
+        assert_eq!(app.status.cache_missed_tokens, 0);
+        assert_eq!(app.status.cache_missed_cost, 0.0);
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::System { name, .. } if name == "cache"))
         );
     }
 
@@ -4729,6 +5049,9 @@ mod tests {
                     cache_read_tokens: 20,
                     cache_write_tokens: 10,
                     context_tokens: 180,
+                    context_prompt_tokens: 130,
+                    context_cache_read_tokens: 20,
+                    context_cache_write_tokens: 10,
                     elapsed: std::time::Duration::from_secs(2),
                     cost_usd: 0.0123,
                 }),
@@ -4781,6 +5104,9 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     context_tokens: 30_000,
+                    context_prompt_tokens: 30_000,
+                    context_cache_read_tokens: 0,
+                    context_cache_write_tokens: 0,
                     elapsed: std::time::Duration::from_secs(1),
                     cost_usd: 0.0,
                 }),
@@ -6143,6 +6469,9 @@ mod tests {
                 cache_read_tokens: 20,
                 cache_write_tokens: 10,
                 context_tokens: 180,
+                context_prompt_tokens: 130,
+                context_cache_read_tokens: 20,
+                context_cache_write_tokens: 10,
                 cost_usd: 0.01,
                 missed_tokens: 0,
                 missed_cost: 0.0,

@@ -18,9 +18,9 @@ menus share aligned columns; the file menu shows the basename and full path. If 
 saves it as a draft, clears the prompt for the command filter, and restores the
 draft when the menu or a command's picker closes. `/tree` opens the full session
 tree with dedicated connectors, role labels, and an active path marker. Up/Down
-move, Space folds a branch, Tab toggles the no-tools view,
-and Enter navigates there. Thinking, usage, model, thinking-level, and session
-name entries are hidden by default. Selecting a user message moves to its parent
+move, Space folds a branch, Tab toggles tool entries (hidden by default),
+and Enter navigates there. Thinking, usage, model, thinking-level, tool, and
+session name entries are hidden by default. Selecting a user message moves to its parent
 and puts the text back in the editor.
 
 `/models` opens the cached model picker. Enter selects a model for the session;

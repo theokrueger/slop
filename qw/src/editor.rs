@@ -15,6 +15,8 @@ pub struct Editor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedText {
     pub lines: Vec<String>,
+    /// Logical (newline-delimited) line index for each rendered row.
+    pub row_logical: Vec<usize>,
     pub cursor_row: usize,
     pub cursor_column: usize,
 }
@@ -192,6 +194,8 @@ impl Editor {
     pub fn wrapped(&self, width: usize) -> WrappedText {
         let width = width.max(1);
         let mut lines = vec![String::new()];
+        let mut row_logical = vec![0usize];
+        let mut logical = 0;
         let mut row = 0;
         let mut column = 0;
         let mut cursor = None;
@@ -202,6 +206,8 @@ impl Editor {
                     cursor = Some((row, column.min(width.saturating_sub(1))));
                 }
                 lines.push(String::new());
+                logical += 1;
+                row_logical.push(logical);
                 row += 1;
                 column = 0;
                 continue;
@@ -210,6 +216,7 @@ impl Editor {
             let character_width = UnicodeWidthStr::width(grapheme);
             if column > 0 && column + character_width > width {
                 lines.push(String::new());
+                row_logical.push(logical);
                 row += 1;
                 column = 0;
             }
@@ -223,6 +230,7 @@ impl Editor {
         if self.cursor == self.text.len() {
             if column >= width {
                 lines.push(String::new());
+                row_logical.push(logical);
                 row += 1;
                 column = 0;
             }
@@ -232,6 +240,7 @@ impl Editor {
         let (cursor_row, cursor_column) = cursor.unwrap_or((0, 0));
         WrappedText {
             lines,
+            row_logical,
             cursor_row,
             cursor_column,
         }
@@ -351,7 +360,12 @@ mod tests {
     fn explicit_newlines_create_visual_rows() {
         let wrapped = editor("one\ntwo", 4).wrapped(20);
         assert_eq!(wrapped.lines, ["one", "two"]);
+        assert_eq!(wrapped.row_logical, [0, 1]);
         assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (1, 0));
+
+        let wrapped = editor("abcdefghi\njk", 11).wrapped(8);
+        assert_eq!(wrapped.lines, ["abcdefgh", "i", "jk"]);
+        assert_eq!(wrapped.row_logical, [0, 0, 1]);
     }
 
     #[test]

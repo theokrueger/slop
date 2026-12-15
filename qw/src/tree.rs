@@ -64,7 +64,7 @@ impl TreeView {
         let mut view = Self {
             roots,
             collapsed: HashSet::new(),
-            show_tools: true,
+            show_tools: false,
             active_path: HashSet::new(),
             multiple_roots: false,
             entries: Vec::new(),
@@ -546,7 +546,8 @@ mod tests {
             })
             .unwrap();
 
-        let view = TreeView::open(&session).unwrap();
+        let mut view = TreeView::open(&session).unwrap();
+        view.toggle_tools(&session);
         let styles = view
             .entries
             .iter()
@@ -564,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_can_be_hidden_without_losing_the_following_response() {
+    fn tools_are_hidden_by_default_without_losing_the_following_response() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = SessionManager::in_memory(directory.path());
         user(&mut session, "run a command");
@@ -581,8 +582,7 @@ mod tests {
         assistant(&mut session, "command finished");
 
         let mut view = TreeView::open(&session).unwrap();
-        assert_eq!(view.entries.len(), 3);
-        view.toggle_tools(&session);
+        assert_eq!(view.entries.len(), 2);
         let rendered = view
             .entries
             .iter()
@@ -592,6 +592,8 @@ mod tests {
         assert!(view.entries.iter().all(|entry| entry.depth == 0));
         view.toggle_tools(&session);
         assert_eq!(view.entries.len(), 3);
+        view.toggle_tools(&session);
+        assert_eq!(view.entries.len(), 2);
     }
 
     #[test]
@@ -606,6 +608,9 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 2,
+                context_prompt_tokens: 1,
+                context_cache_read_tokens: 0,
+                context_cache_write_tokens: 0,
                 cost_usd: 0.0,
                 missed_tokens: 0,
                 missed_cost: 0.0,

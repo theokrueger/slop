@@ -220,6 +220,10 @@ pub struct RunMetrics {
     pub cache_write_tokens: u64,
     /// Context size of the final model request, not the sum over tool rounds.
     pub context_tokens: u64,
+    /// Prompt tokens of the final model request, for cache accounting.
+    pub context_prompt_tokens: u64,
+    pub context_cache_read_tokens: u64,
+    pub context_cache_write_tokens: u64,
     pub elapsed: Duration,
     pub cost_usd: f64,
 }
@@ -308,7 +312,7 @@ impl Harness for DummyHarness {
 struct LiveRun {
     items: Vec<ChatItem>,
     usage: providers::Usage,
-    context_tokens: u64,
+    last_usage: providers::Usage,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -378,7 +382,7 @@ impl Harness for LiveHarness {
             let mut messages = messages;
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
-            let mut context_tokens = 0;
+            let mut last_usage = providers::Usage::default();
             let specifications = crate::tools::specs();
             let environment = crate::tools::ToolEnvironment {
                 cwd: &cwd,
@@ -422,7 +426,7 @@ impl Harness for LiveHarness {
                             return;
                         }
                         let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
-                        context_tokens = completion.usage.context_tokens();
+                        last_usage = completion.usage;
                         usage.input_tokens = usage
                             .input_tokens
                             .saturating_add(completion.usage.input_tokens);
@@ -456,7 +460,7 @@ impl Harness for LiveHarness {
                                     LiveRun {
                                         items,
                                         usage,
-                                        context_tokens,
+                                        last_usage,
                                     },
                                     elapsed,
                                     model,
@@ -562,7 +566,7 @@ impl Harness for LiveHarness {
                             LiveRun {
                                 items,
                                 usage,
-                                context_tokens,
+                                last_usage,
                             },
                             elapsed,
                             model,
@@ -612,7 +616,7 @@ impl Harness for LiveHarness {
                             timing: Timing::new(0, 0),
                         }],
                         usage: providers::Usage::default(),
-                        context_tokens: 0,
+                        last_usage: providers::Usage::default(),
                     },
                     Duration::ZERO,
                     None,
@@ -640,7 +644,12 @@ impl Harness for LiveHarness {
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
-                context_tokens: run.context_tokens,
+                context_tokens: run.last_usage.context_tokens(),
+                context_prompt_tokens: run.last_usage.input_tokens
+                    + run.last_usage.cache_read_tokens
+                    + run.last_usage.cache_write_tokens,
+                context_cache_read_tokens: run.last_usage.cache_read_tokens,
+                context_cache_write_tokens: run.last_usage.cache_write_tokens,
                 elapsed,
                 cost_usd,
             });

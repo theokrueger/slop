@@ -1073,9 +1073,12 @@ fn draw_query_indicator(frame: &mut Frame<'_>, status_area: Rect, app: &App, the
         height: 1,
     };
     frame.render_widget(
-        Paragraph::new(text)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(theme.fg).bg(theme.status_bg)),
+        Paragraph::new(text).alignment(Alignment::Center).style(
+            Style::default()
+                .fg(theme.fg)
+                .bg(theme.status_bg)
+                .remove_modifier(Modifier::all()),
+        ),
         area,
     );
 }
@@ -1280,6 +1283,12 @@ fn draw_prompt(
         .min(wrapped.lines.len().saturating_sub(height));
     let hidden_above = first_row > 0;
     let hidden_below = first_row + height < wrapped.lines.len();
+    let cursor_logical = wrapped
+        .row_logical
+        .get(wrapped.cursor_row)
+        .copied()
+        .unwrap_or(0);
+    let logical_multiline = wrapped.row_logical.first() != wrapped.row_logical.last();
     let lines = wrapped
         .lines
         .iter()
@@ -1299,7 +1308,8 @@ fn draw_prompt(
                     Style::default().fg(theme.fg).add_modifier(Modifier::DIM),
                 )
             };
-            let highlighted = wrapped.lines.len() > 1 && index == wrapped.cursor_row;
+            let highlighted = logical_multiline
+                && wrapped.row_logical.get(index).copied() == Some(cursor_logical);
             let text_background = if highlighted {
                 theme.line_highlight
             } else {
@@ -1715,7 +1725,7 @@ mod tests {
             items.push(ChatItem::User(format!("question {query}")));
             items.push(ChatItem::Assistant(
                 (0..20)
-                    .map(|line| format!("answer {query} line {line}"))
+                    .map(|line| format!("*answer {query} line {line}*"))
                     .collect::<Vec<_>>()
                     .join(
                         "
@@ -1739,10 +1749,9 @@ mod tests {
             .unwrap();
         assert!(row(&terminal, 7).contains("query 2/3"));
         assert!(row(&terminal, 8).contains("done"));
-        assert_eq!(
-            terminal.backend().buffer().cell((25, 7)).unwrap().bg,
-            theme.status_bg
-        );
+        let indicator = terminal.backend().buffer().cell((25, 7)).unwrap();
+        assert_eq!(indicator.bg, theme.status_bg);
+        assert!(!indicator.modifier.contains(Modifier::ITALIC));
 
         app.chat_scroll.scroll_to_bottom();
         terminal
@@ -2898,6 +2907,94 @@ third"
         for x in [14, 19] {
             assert_eq!(
                 terminal.backend().buffer().cell((x, 7)).unwrap().bg,
+                theme.bg
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_line_highlight_breaks_at_newlines_not_visual_wraps() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("abcdefghi\njk".into()));
+        let backend = TestBackend::new(10, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let rows = (0..10).map(|y| row(&terminal, y)).collect::<Vec<_>>();
+        let first = rows
+            .iter()
+            .position(|line| line.starts_with("> "))
+            .expect("prompt row");
+        assert!(rows[first].starts_with("> abcdefgh"));
+        assert!(rows[first + 1].starts_with("  i"));
+        assert!(rows[first + 2].starts_with("  jk"));
+
+        // Cursor is on the second typed line: only that row is highlighted.
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((2, first as u16))
+                .unwrap()
+                .bg,
+            theme.bg
+        );
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((2, first as u16 + 1))
+                .unwrap()
+                .bg,
+            theme.bg
+        );
+        for x in 2..4 {
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, first as u16 + 2))
+                    .unwrap()
+                    .bg,
+                theme.line_highlight
+            );
+        }
+
+        // Moving to the first typed line highlights both of its wrapped rows.
+        app.editor.set_cursor(0);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        for x in 3..10 {
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, first as u16))
+                    .unwrap()
+                    .bg,
+                theme.line_highlight
+            );
+        }
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((2, first as u16 + 1))
+                .unwrap()
+                .bg,
+            theme.line_highlight
+        );
+        for x in 2..4 {
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, first as u16 + 2))
+                    .unwrap()
+                    .bg,
                 theme.bg
             );
         }
