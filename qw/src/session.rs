@@ -278,6 +278,9 @@ pub struct SessionUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Context size of the final model request in this run, if recorded.
+    #[serde(default)]
+    pub context_tokens: u64,
     pub cost_usd: f64,
     #[serde(default)]
     pub missed_tokens: u64,
@@ -287,10 +290,15 @@ pub struct SessionUsage {
 
 impl SessionUsage {
     pub fn context_tokens(self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
-            .saturating_add(self.output_tokens)
+        if self.context_tokens > 0 {
+            self.context_tokens
+        } else {
+            // Older sessions stored only the aggregate run usage.
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens)
+                .saturating_add(self.output_tokens)
+        }
     }
 }
 
@@ -969,6 +977,7 @@ impl SessionManager {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            context_tokens: 0,
             cost_usd: 0.0,
             missed_tokens: 0,
             missed_cost: 0.0,
@@ -1645,6 +1654,7 @@ mod tests {
                 output_tokens: 5,
                 cache_read_tokens: 2,
                 cache_write_tokens: 1,
+                context_tokens: 18,
                 cost_usd: 0.25,
                 missed_tokens: 0,
                 missed_cost: 0.0,

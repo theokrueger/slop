@@ -384,7 +384,11 @@ impl App {
     pub(crate) fn advance_spinner(&mut self) {
         if matches!(
             self.status.state,
-            SessionState::Working | SessionState::Compacting | SessionState::Evaluating
+            SessionState::Working
+                | SessionState::Thinking
+                | SessionState::Tool
+                | SessionState::Compacting
+                | SessionState::Evaluating
         ) {
             self.spinner_frame = (self.spinner_frame + 1) % crate::harness::SPINNER_FRAMES.len();
         }
@@ -395,10 +399,12 @@ impl App {
         while let Some(update) = self.harness.poll_stream() {
             match update {
                 StreamUpdate::Text(delta) => {
+                    self.status.state = SessionState::Working;
                     self.tps.push_chars(&delta, Instant::now());
                     self.append_stream_delta(&delta);
                 }
                 StreamUpdate::Thinking(delta) => {
+                    self.status.state = SessionState::Thinking;
                     self.tps.push_chars(&delta, Instant::now());
                     self.append_stream_thinking(&delta);
                 }
@@ -409,20 +415,31 @@ impl App {
                 }
                 StreamUpdate::ToolQueued(item) => {
                     self.goal_last_turn_used_tools = true;
+                    self.status.state = SessionState::Tool;
                     self.queue_live_tool(item);
                 }
                 StreamUpdate::ToolStart(item) => {
                     self.goal_last_turn_used_tools = true;
+                    self.status.state = SessionState::Tool;
                     self.start_live_tool(item);
                 }
-                StreamUpdate::ToolOutput { id, delta } => self.update_live_tool(&id, &delta),
-                StreamUpdate::ToolComplete(item) => self.complete_live_tool(item),
+                StreamUpdate::ToolOutput { id, delta } => {
+                    self.status.state = SessionState::Tool;
+                    self.update_live_tool(&id, &delta);
+                }
+                StreamUpdate::ToolComplete(item) => {
+                    self.complete_live_tool(item);
+                    if self.live_tools.is_empty() && self.queued_tools.is_empty() {
+                        self.status.state = SessionState::Working;
+                    }
+                }
                 StreamUpdate::Usage(tokens) => {
                     let now = Instant::now();
                     self.tps.finish_message(tokens, now);
                     self.refresh_tps(now, true);
                 }
                 StreamUpdate::QueueDelivered(kind, text) => {
+                    self.status.state = SessionState::Working;
                     self.deliver_queued(kind, text);
                 }
             }
@@ -838,6 +855,7 @@ impl App {
                 output_tokens: 0,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                context_tokens: 0,
                 cost_usd,
                 missed_tokens: 0,
                 missed_cost: 0.0,
@@ -1348,6 +1366,7 @@ impl App {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            context_tokens: 0,
             cost_usd,
             missed_tokens: 0,
             missed_cost: 0.0,
@@ -1587,6 +1606,7 @@ impl App {
                 output_tokens: 0,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                context_tokens: 0,
                 cost_usd: result.cost_usd,
                 missed_tokens: 0,
                 missed_cost: 0.0,
@@ -1639,10 +1659,10 @@ impl App {
             self.tps.finish_message(metrics.output_tokens, now);
         }
         self.refresh_tps(now, true);
-        if metrics.context_tokens() == 0 {
+        if metrics.context_tokens == 0 {
             return;
         }
-        self.status.context_used = metrics.context_tokens();
+        self.status.context_used = metrics.context_tokens;
         self.status.cost_usd = (self.status.cost_usd + metrics.cost_usd).max(0.0);
         self.status.input_tokens += metrics.input_tokens;
         self.status.output_tokens += metrics.output_tokens;
@@ -1697,6 +1717,7 @@ impl App {
             output_tokens: metrics.output_tokens,
             cache_read_tokens: metrics.cache_read_tokens,
             cache_write_tokens: metrics.cache_write_tokens,
+            context_tokens: metrics.context_tokens,
             cost_usd: metrics.cost_usd,
             missed_tokens,
             missed_cost,
@@ -3282,41 +3303,15 @@ impl App {
         if !self.last_request_failed_or_aborted() {
             return;
         }
-        let Some(last_user) = self
-            .chat
-            .iter()
-            .rposition(|item| matches!(item, ChatItem::User(_)))
-        else {
-            return;
-        };
-        let trailing = self.chat.iter().skip(last_user + 1).collect::<Vec<_>>();
-        let partial = trailing
-            .iter()
-            .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. }));
-        let aborted = matches!(
-            trailing.last(),
-            Some(ChatItem::Error { source, .. }) if source == "aborted"
-        );
-        let Some(prompt) = self.chat.get(last_user).and_then(|item| match item {
+        let Some(prompt) = self.chat.iter().rev().find_map(|item| match item {
             ChatItem::User(text) => Some(text.clone()),
             _ => None,
         }) else {
             return;
         };
-        if aborted && partial {
-            // The partial response is already in the transcript. Continue from it
-            // instead of branching back to the user prompt.
-            self.dispatch_prompt(&prompt);
-            return;
-        }
-        let Some(point) = self.session.branch_points().last().cloned() else {
-            return;
-        };
-        if self.session.branch_at(&point.id).is_err() {
-            return;
-        }
-        let session = self.session.clone();
-        self.install_session(session);
+        // Re-issue the model request against the transcript as it stands. The
+        // failed or aborted history stays in place, so the model sees the same
+        // messages as the previous attempt.
         self.dispatch_prompt(&prompt);
     }
 }
@@ -4468,6 +4463,10 @@ mod tests {
                 .count(),
             1
         );
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::Error { source, .. } if source.starts_with("provider")
+        )));
     }
 
     #[test]
@@ -4528,6 +4527,90 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, ChatItem::Assistant(text) if text == "later"))
         );
+    }
+
+    #[test]
+    fn status_reflects_thinking_and_tool_states() {
+        #[derive(Debug)]
+        struct GatedHarness {
+            updates: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<StreamUpdate>>>,
+            running: bool,
+        }
+
+        impl Harness for GatedHarness {
+            fn submit(&mut self, _prompt: &str) -> Vec<ChatItem> {
+                Vec::new()
+            }
+
+            fn submit_with_context(&mut self, _context: HarnessContext<'_>) -> Vec<ChatItem> {
+                self.running = true;
+                Vec::new()
+            }
+
+            fn poll_stream(&mut self) -> Option<StreamUpdate> {
+                self.updates.lock().unwrap().pop_front()
+            }
+
+            fn cancel(&mut self) {
+                self.running = false;
+            }
+
+            fn is_running(&self) -> bool {
+                self.running
+            }
+        }
+
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(GatedHarness {
+                updates: std::sync::Arc::clone(&updates),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hello".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.status.state, SessionState::Working);
+
+        let push = |update| updates.lock().unwrap().push_back(update);
+
+        push(StreamUpdate::Thinking("plan".into()));
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Thinking);
+        assert_eq!(app.status.state.abbreviation(), "thnk");
+
+        let tool = |result: &str| ChatItem::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            result: result.into(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        push(StreamUpdate::ToolQueued(tool("")));
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Tool);
+        assert_eq!(app.status.state.abbreviation(), "tool");
+
+        push(StreamUpdate::ToolStart(tool("")));
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Tool);
+
+        push(StreamUpdate::ToolOutput {
+            id: "call_1".into(),
+            delta: "out".into(),
+        });
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Tool);
+
+        push(StreamUpdate::ToolComplete(tool("out")));
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Working);
+
+        push(StreamUpdate::Text("answer".into()));
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Working);
     }
 
     #[test]
@@ -4606,6 +4689,7 @@ mod tests {
             output_tokens: 10,
             cache_read_tokens: 2_000,
             cache_write_tokens: 0,
+            context_tokens: 2_010,
             elapsed: std::time::Duration::from_secs(1),
             cost_usd: 0.001,
         });
@@ -4616,6 +4700,7 @@ mod tests {
             output_tokens: 10,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            context_tokens: 2_010,
             elapsed: std::time::Duration::from_secs(1),
             cost_usd: 0.004,
         });
@@ -4643,6 +4728,7 @@ mod tests {
                     output_tokens: 50,
                     cache_read_tokens: 20,
                     cache_write_tokens: 10,
+                    context_tokens: 180,
                     elapsed: std::time::Duration::from_secs(2),
                     cost_usd: 0.0123,
                 }),
@@ -4679,6 +4765,54 @@ mod tests {
         resumed.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
         assert!((resumed.status.cost_usd - 0.0123).abs() < 1e-9);
         assert_eq!(resumed.status.context_used, 180);
+    }
+
+    #[test]
+    fn context_usage_tracks_one_request_not_the_run_total() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(MetricsHarness {
+                metrics: Some(RunMetrics {
+                    input_tokens: 90_000,
+                    output_tokens: 30_000,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    context_tokens: 30_000,
+                    elapsed: std::time::Duration::from_secs(1),
+                    cost_usd: 0.0,
+                }),
+            }),
+        );
+        app.install_session(SessionManager::new(&cwd, Some(&sessions), true));
+        app.current_model = Some(ModelChoice {
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test Model".into(),
+            context_window: Some(100_000),
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        });
+
+        app.handle_event(Event::Paste("many tool rounds".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.status.context_used, 30_000);
+        assert_eq!(app.session.context_tokens(), 30_000);
+        assert!(app.compaction.is_none());
+
+        let path = app.session.file().unwrap().to_owned();
+        let mut resumed = App::new("qw".into());
+        resumed.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
+        assert_eq!(resumed.status.context_used, 30_000);
     }
 
     #[test]
@@ -6008,6 +6142,7 @@ mod tests {
                 output_tokens: 50,
                 cache_read_tokens: 20,
                 cache_write_tokens: 10,
+                context_tokens: 180,
                 cost_usd: 0.01,
                 missed_tokens: 0,
                 missed_cost: 0.0,

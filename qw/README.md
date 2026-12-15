@@ -46,8 +46,9 @@ one. `/clear` resets the leaf so the next prompt becomes a new root in the same
 session. `/branch` continues from an earlier prompt in the same file.
 `/compact` summarizes older context into a checkpoint and also runs automatically
 near the model's context limit. `/retry` retries only a failed or aborted
-request; after an abort it continues from the partial response instead of
-starting over. Compaction cuts at a user or assistant turn boundary in the
+request in place: the transcript is left intact and the model request is
+re-issued against it, continuing from any partial response instead of starting
+over. Compaction cuts at a user or assistant turn boundary in the
 already-compacted projection, retains roughly the last 20k estimated tokens, and
 summarizes only the messages that will be
 dropped. If the cut splits a turn, the request is summarized separately with a
@@ -205,7 +206,7 @@ show a right-aligned counter: `elapsed/timeout` when a timeout is set, or just
 the elapsed time when none is. The elapsed side counts up while the command
 runs, and the right side is the command's configured timeout. Bash entries
 render as `$ <command>` and use the error
-background when the command exits nonzero; the loop runs up to 20 rounds.
+background when the command exits nonzero.
 The bash tool's `parallel` flag (default false) tells qw a call is safe to run
 concurrently with other parallel calls in the same batch. Consecutive
 parallel-safe calls execute together up to the next unsafe call; the unsafe

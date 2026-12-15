@@ -15,6 +15,8 @@ use crate::providers::{self, ChatMessage, ModelChoice};
 pub enum SessionState {
     New,
     Working,
+    Thinking,
+    Tool,
     Compacting,
     Evaluating,
     Done,
@@ -25,6 +27,8 @@ impl SessionState {
         match self {
             Self::New => "new",
             Self::Working => "work",
+            Self::Thinking => "thnk",
+            Self::Tool => "tool",
             Self::Compacting => "comp",
             Self::Evaluating => "eval",
             Self::Done => "done",
@@ -214,17 +218,10 @@ pub struct RunMetrics {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Context size of the final model request, not the sum over tool rounds.
+    pub context_tokens: u64,
     pub elapsed: Duration,
     pub cost_usd: f64,
-}
-
-impl RunMetrics {
-    pub fn context_tokens(self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
-            .saturating_add(self.output_tokens)
-    }
 }
 
 /// Everything a live harness needs beyond the prompt text.
@@ -311,6 +308,7 @@ impl Harness for DummyHarness {
 struct LiveRun {
     items: Vec<ChatItem>,
     usage: providers::Usage,
+    context_tokens: u64,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -326,8 +324,6 @@ enum LiveEvent {
     QueueDelivered(QueueKind, String),
     Done(LiveRun, Duration, ModelChoice),
 }
-
-const MAX_TOOL_ROUNDS: usize = 20;
 
 #[derive(Debug, Default)]
 pub struct LiveHarness {
@@ -381,8 +377,8 @@ impl Harness for LiveHarness {
             let started = Instant::now();
             let mut messages = messages;
             let mut items = Vec::new();
-            let mut tool_rounds = 0;
             let mut usage = providers::Usage::default();
+            let mut context_tokens = 0;
             let specifications = crate::tools::specs();
             let environment = crate::tools::ToolEnvironment {
                 cwd: &cwd,
@@ -426,6 +422,7 @@ impl Harness for LiveHarness {
                             return;
                         }
                         let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
+                        context_tokens = completion.usage.context_tokens();
                         usage.input_tokens = usage
                             .input_tokens
                             .saturating_add(completion.usage.input_tokens);
@@ -456,7 +453,11 @@ impl Harness for LiveHarness {
                                 }
                                 let elapsed = started.elapsed();
                                 let _ = sender.send(LiveEvent::Done(
-                                    LiveRun { items, usage },
+                                    LiveRun {
+                                        items,
+                                        usage,
+                                        context_tokens,
+                                    },
                                     elapsed,
                                     model,
                                 ));
@@ -470,21 +471,6 @@ impl Harness for LiveHarness {
                             ));
                             inject_queued(queued, &mut messages, &sender);
                             continue;
-                        }
-                        tool_rounds += 1;
-                        if tool_rounds > MAX_TOOL_ROUNDS {
-                            items.push(ChatItem::Error {
-                                source: "provider".into(),
-                                body: format!("Tool loop exceeded {MAX_TOOL_ROUNDS} rounds."),
-                                timing: Timing::new(0, 0),
-                            });
-                            let elapsed = started.elapsed();
-                            let _ = sender.send(LiveEvent::Done(
-                                LiveRun { items, usage },
-                                elapsed,
-                                model,
-                            ));
-                            return;
                         }
                         emit_completion_items(&completion, &model, &sender);
                         messages.push(ChatMessage::assistant_tools_with_thinking(
@@ -572,8 +558,15 @@ impl Harness for LiveHarness {
                     Err(error) => {
                         items.push(provider_error_item(&error));
                         let elapsed = started.elapsed();
-                        let _ =
-                            sender.send(LiveEvent::Done(LiveRun { items, usage }, elapsed, model));
+                        let _ = sender.send(LiveEvent::Done(
+                            LiveRun {
+                                items,
+                                usage,
+                                context_tokens,
+                            },
+                            elapsed,
+                            model,
+                        ));
                         return;
                     }
                 }
@@ -619,6 +612,7 @@ impl Harness for LiveHarness {
                             timing: Timing::new(0, 0),
                         }],
                         usage: providers::Usage::default(),
+                        context_tokens: 0,
                     },
                     Duration::ZERO,
                     None,
@@ -646,6 +640,7 @@ impl Harness for LiveHarness {
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
+                context_tokens: run.context_tokens,
                 elapsed,
                 cost_usd,
             });

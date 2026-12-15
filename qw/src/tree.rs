@@ -605,6 +605,7 @@ mod tests {
                 output_tokens: 1,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                context_tokens: 2,
                 cost_usd: 0.0,
                 missed_tokens: 0,
                 missed_cost: 0.0,

@@ -1135,9 +1135,11 @@ fn draw_status(
     frame.render_widget(Block::default().style(normal), area);
 
     let spinner = match status.state {
-        SessionState::Working | SessionState::Compacting | SessionState::Evaluating => {
-            SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()]
-        }
+        SessionState::Working
+        | SessionState::Thinking
+        | SessionState::Tool
+        | SessionState::Compacting
+        | SessionState::Evaluating => SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()],
         SessionState::New | SessionState::Done => " ",
     };
     let session = format!("{spinner} {:<5} ", status.state.abbreviation());
@@ -1407,6 +1409,21 @@ mod tests {
             .unwrap();
         assert!(row(&terminal, 4).starts_with(SPINNER_FRAMES[1]));
         assert!(row(&terminal, 4).contains("work"));
+
+        app.status.state = SessionState::Thinking;
+        app.advance_spinner();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).starts_with(SPINNER_FRAMES[2]));
+        assert!(row(&terminal, 4).contains("thnk"));
+
+        app.status.state = SessionState::Tool;
+        app.advance_spinner();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).contains("tool"));
 
         app.status.state = SessionState::Compacting;
         app.advance_spinner();

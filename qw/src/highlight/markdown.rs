@@ -136,7 +136,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             Tag::Heading { level, .. } => {
-                self.finish_line();
+                self.blank();
                 let mut style = Style::default()
                     .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD);
@@ -479,6 +479,23 @@ second",
         assert!(lines.iter().any(|line| text(line).contains("22")));
         let numbers = lines.iter().find(|line| text(line).contains("22")).unwrap();
         assert_eq!(text(numbers), "| longer |    22 |");
+    }
+
+    #[test]
+    fn headings_have_one_blank_line_above_and_below() {
+        let (_, lines) = render("intro\n\n# Title\nbody\n## Second\n\nnext");
+        let rendered = lines.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            ["intro", "", "Title", "", "body", "", "Second", "", "next",]
+        );
+    }
+
+    #[test]
+    fn leading_heading_does_not_gain_a_blank_line_above() {
+        let (_, lines) = render("# Title\n\nbody");
+        let rendered = lines.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(rendered, ["Title", "", "body"]);
     }
 
     #[test]
