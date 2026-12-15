@@ -528,8 +528,18 @@ fn prepare_request(
         body["parallel_tool_calls"] = serde_json::json!(true);
         body["tool_choice"] = serde_json::json!("auto");
     }
-    let mut request = ureq::post(&endpoint)
-        .timeout(Duration::from_secs(120))
+    // Streaming responses can legitimately run for longer than any fixed total
+    // budget, so only bound connection setup and idle socket reads there.
+    let agent = if stream {
+        ureq::builder()
+            .timeout_connect(Duration::from_secs(120))
+            .timeout_read(Duration::from_secs(120))
+            .build()
+    } else {
+        ureq::builder().timeout(Duration::from_secs(120)).build()
+    };
+    let mut request = agent
+        .post(&endpoint)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .set("User-Agent", "qw/0.1");
