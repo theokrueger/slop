@@ -152,10 +152,14 @@ struct PendingQueues {
     steering: VecDeque<QueuedMessage>,
     follow_ups: VecDeque<QueuedMessage>,
     next_sequence: u64,
+    sealed: bool,
 }
 
 impl PendingQueues {
-    fn enqueue(&mut self, kind: QueueKind, text: String) {
+    fn enqueue(&mut self, kind: QueueKind, text: String) -> bool {
+        if self.sealed {
+            return false;
+        }
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         let message = QueuedMessage {
@@ -167,6 +171,7 @@ impl PendingQueues {
             QueueKind::Steer => self.steering.push_back(message),
             QueueKind::FollowUp => self.follow_ups.push_back(message),
         }
+        true
     }
 
     fn take_steering(&mut self) -> Vec<QueuedMessage> {
@@ -177,12 +182,22 @@ impl PendingQueues {
         self.follow_ups.pop_front()
     }
 
-    fn take_stop_messages(&mut self) -> Vec<QueuedMessage> {
+    /// Seal under the same lock as the empty check so a late enqueue cannot
+    /// succeed once the worker has decided to finish.
+    fn take_stop_messages_or_seal(&mut self) -> Vec<QueuedMessage> {
         let steering = self.take_steering();
         if !steering.is_empty() {
             return steering;
         }
-        self.take_follow_up().into_iter().collect()
+        let follow_up = self.take_follow_up();
+        if follow_up.is_none() {
+            self.seal();
+        }
+        follow_up.into_iter().collect()
+    }
+
+    fn seal(&mut self) {
+        self.sealed = true;
     }
 
     fn pop_most_recent(&mut self) -> Option<QueuedMessage> {
@@ -383,7 +398,7 @@ impl Harness for LiveHarness {
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
             let mut last_usage = providers::Usage::default();
-            let specifications = crate::tools::specs_for(&data_dir, &cwd);
+            let mut tools = crate::tools::RunTools::new(&data_dir, &cwd);
             let environment = crate::tools::ToolEnvironment {
                 cwd: &cwd,
                 data_dir: &data_dir,
@@ -396,6 +411,7 @@ impl Harness for LiveHarness {
                 if worker_cancellation.load(Ordering::Relaxed) {
                     return;
                 }
+                let specifications = tools.specifications(&environment);
                 let stream_sender = sender.clone();
                 let streamed = providers::complete_streaming_with_options(
                     &data_dir,
@@ -442,7 +458,7 @@ impl Harness for LiveHarness {
                         if completion.tool_calls.is_empty() {
                             // The agent would stop here. Steering wins; otherwise
                             // take exactly one follow-up and let it run.
-                            let queued = queue_state.lock().unwrap().take_stop_messages();
+                            let queued = queue_state.lock().unwrap().take_stop_messages_or_seal();
                             if queued.is_empty() {
                                 if !completion.thinking.trim().is_empty() {
                                     items.push(ChatItem::Thinking(Thinking::with_replay(
@@ -542,6 +558,7 @@ impl Harness for LiveHarness {
                                         }));
                                 };
                             let results = crate::tools::execute_batch(
+                                &mut tools,
                                 &tool_calls,
                                 &environment,
                                 &worker_cancellation,
@@ -567,6 +584,7 @@ impl Harness for LiveHarness {
                         inject_queued(queued, &mut messages, &sender);
                     }
                     Err(error) => {
+                        queue_state.lock().unwrap().seal();
                         items.push(provider_error_item(&error));
                         let elapsed = started.elapsed();
                         let _ = sender.send(LiveEvent::Done(
@@ -704,8 +722,7 @@ impl LiveHarness {
         let Some(queue) = self.queue.as_ref() else {
             return false;
         };
-        queue.lock().unwrap().enqueue(kind, prompt.to_owned());
-        true
+        queue.lock().unwrap().enqueue(kind, prompt.to_owned())
     }
 }
 
@@ -744,6 +761,11 @@ fn emit_completion_items(
         let _ = sender.send(LiveEvent::Item(ChatItem::Assistant(
             completion.text.clone(),
         )));
+    } else if !completion.tool_calls.is_empty() {
+        // A tool-only turn is still a separate assistant message. Without
+        // this boundary, history replay merges consecutive batches (notably
+        // tool_search followed by a call to one of the tools it revealed).
+        let _ = sender.send(LiveEvent::Item(ChatItem::Assistant(String::new())));
     }
 }
 
@@ -909,9 +931,9 @@ mod tests {
     #[test]
     fn steering_drains_all_and_follow_ups_wait_for_stops() {
         let mut queues = PendingQueues::default();
-        queues.enqueue(QueueKind::Steer, "first".into());
-        queues.enqueue(QueueKind::FollowUp, "later".into());
-        queues.enqueue(QueueKind::Steer, "second".into());
+        assert!(queues.enqueue(QueueKind::Steer, "first".into()));
+        assert!(queues.enqueue(QueueKind::FollowUp, "later".into()));
+        assert!(queues.enqueue(QueueKind::Steer, "second".into()));
 
         let steering = queues.take_steering();
         assert_eq!(
@@ -928,35 +950,77 @@ mod tests {
     #[test]
     fn stop_takes_all_steering_then_one_follow_up_per_stop() {
         let mut queues = PendingQueues::default();
-        queues.enqueue(QueueKind::FollowUp, "later one".into());
-        queues.enqueue(QueueKind::FollowUp, "later two".into());
-        queues.enqueue(QueueKind::Steer, "steer".into());
+        assert!(queues.enqueue(QueueKind::FollowUp, "later one".into()));
+        assert!(queues.enqueue(QueueKind::FollowUp, "later two".into()));
+        assert!(queues.enqueue(QueueKind::Steer, "steer".into()));
 
-        let first = queues.take_stop_messages();
+        let first = queues.take_stop_messages_or_seal();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].text, "steer");
 
-        let second = queues.take_stop_messages();
+        let second = queues.take_stop_messages_or_seal();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].text, "later one");
 
-        let third = queues.take_stop_messages();
+        let third = queues.take_stop_messages_or_seal();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].text, "later two");
 
-        assert!(queues.take_stop_messages().is_empty());
+        assert!(queues.take_stop_messages_or_seal().is_empty());
     }
 
     #[test]
     fn unqueue_pops_the_most_recent_message_across_queues() {
         let mut queues = PendingQueues::default();
-        queues.enqueue(QueueKind::Steer, "first".into());
-        queues.enqueue(QueueKind::FollowUp, "second".into());
-        queues.enqueue(QueueKind::Steer, "third".into());
+        assert!(queues.enqueue(QueueKind::Steer, "first".into()));
+        assert!(queues.enqueue(QueueKind::FollowUp, "second".into()));
+        assert!(queues.enqueue(QueueKind::Steer, "third".into()));
 
         assert_eq!(queues.pop_most_recent().unwrap().text, "third");
         assert_eq!(queues.pop_most_recent().unwrap().text, "second");
         assert_eq!(queues.pop_most_recent().unwrap().text, "first");
+        assert!(queues.pop_most_recent().is_none());
+    }
+
+    #[test]
+    fn live_harness_rejects_queueing_after_idle_stop_before_done() {
+        let queue = Arc::new(Mutex::new(PendingQueues::default()));
+        let mut harness = LiveHarness {
+            running: true,
+            queue: Some(Arc::clone(&queue)),
+            ..LiveHarness::default()
+        };
+
+        assert!(harness.follow_up("accepted"));
+        let queued = queue.lock().unwrap().take_stop_messages_or_seal();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "accepted");
+        // Taking the last message continues the run and keeps the queue open.
+        assert!(harness.steer("also accepted"));
+        let queued = queue.lock().unwrap().take_stop_messages_or_seal();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "also accepted");
+
+        assert!(
+            queue
+                .lock()
+                .unwrap()
+                .take_stop_messages_or_seal()
+                .is_empty()
+        );
+        assert!(harness.is_running());
+        assert!(!harness.steer("too late"));
+        assert!(!harness.follow_up("too late"));
+        assert!(harness.unqueue_last().is_none());
+    }
+
+    #[test]
+    fn sealing_preserves_already_accepted_messages() {
+        let mut queues = PendingQueues::default();
+        assert!(queues.enqueue(QueueKind::FollowUp, "accepted".into()));
+        queues.seal();
+        assert!(!queues.enqueue(QueueKind::FollowUp, "too late".into()));
+        assert_eq!(queues.pop_most_recent().unwrap().text, "accepted");
         assert!(queues.pop_most_recent().is_none());
     }
 
@@ -1059,6 +1123,78 @@ mod tests {
         let messages = history_messages(&history, &model);
         assert!(messages[1].thinking.is_empty());
         assert!(messages[1].thinking_signature.is_none());
+    }
+
+    #[test]
+    fn search_and_discovered_tool_replay_as_separate_turns_after_reopen() {
+        let model = ModelChoice {
+            input: Vec::new(),
+            provider: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            id: "test".into(),
+            name: "Test".into(),
+            context_window: None,
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut session =
+            crate::session::SessionManager::new(directory.path(), Some(directory.path()), true);
+        session
+            .append_message(ChatItem::User("find a tool".into()))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        for (index, name) in ["tool_search", "mcp__fake__sum"].into_iter().enumerate() {
+            let call = providers::ToolCall {
+                id: format!("call_{index}"),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+            emit_completion_items(
+                &providers::Completion {
+                    text: String::new(),
+                    thinking: String::new(),
+                    thinking_signature: None,
+                    usage: providers::Usage::default(),
+                    tool_calls: vec![call.clone()],
+                },
+                &model,
+                &sender,
+            );
+            let LiveEvent::Item(boundary) = receiver.try_recv().unwrap() else {
+                panic!("expected a turn boundary");
+            };
+            session.append_message(boundary).unwrap();
+            session
+                .append_message(ChatItem::ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                    result: "result".into(),
+                    images: Vec::new(),
+                    is_error: false,
+                    timing: Timing::new(0, 0),
+                })
+                .unwrap();
+        }
+        let reopened = crate::session::SessionManager::open(session.file().unwrap(), None).unwrap();
+        assert_eq!(
+            reopened.chat_items().len(),
+            3,
+            "boundaries are not displayed"
+        );
+        let history = history_messages(&reopened.chat_items_with_context(), &model);
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[1].tool_calls.len(), 1);
+        assert_eq!(history[1].tool_calls[0].name, "tool_search");
+        assert_eq!(history[3].tool_calls.len(), 1);
+        assert_eq!(history[3].tool_calls[0].name, "mcp__fake__sum");
     }
 
     #[test]

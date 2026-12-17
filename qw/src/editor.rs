@@ -1,11 +1,11 @@
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 pub const PROMPT_PREFIX: &str = "> ";
 pub const CONTINUATION_PREFIX: &str = "  ";
 
-/// A small, byte-indexed text editor. Cursor positions always fall on UTF-8
-/// character boundaries; wrapping is visual and does not modify the text.
+/// A small, byte-indexed text editor. Cursor positions always fall on grapheme
+/// boundaries; wrapping is visual and does not modify the text.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Editor {
     text: String,
@@ -37,15 +37,17 @@ impl Editor {
     /// Replace the text between `start` and the cursor, leaving the cursor at
     /// the end of the replacement.
     pub fn replace_before_cursor(&mut self, start: usize, replacement: &str) {
-        self.text.replace_range(start..self.cursor, replacement);
-        self.cursor = start + replacement.len();
+        self.replace_range(start..self.cursor, replacement);
+    }
+
+    pub(crate) fn replace_range(&mut self, range: std::ops::Range<usize>, replacement: &str) {
+        let end = range.start + replacement.len();
+        self.text.replace_range(range, replacement);
+        self.cursor = self.snap_cursor(end, true);
     }
 
     pub fn set_cursor(&mut self, cursor: usize) {
-        self.cursor = cursor.min(self.text.len());
-        while !self.text.is_char_boundary(self.cursor) {
-            self.cursor -= 1;
-        }
+        self.cursor = self.snap_cursor(cursor, false);
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -56,20 +58,31 @@ impl Editor {
 
     pub fn insert(&mut self, character: char) {
         self.text.insert(self.cursor, character);
-        self.cursor += character.len_utf8();
+        self.cursor = self.snap_cursor(self.cursor + character.len_utf8(), true);
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        let normalized = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ");
-        let normalized: String = normalized
-            .chars()
-            .filter(|character| !character.is_control() || *character == '\n')
-            .collect();
+        if !text.chars().any(|ch| ch.is_control() && ch != '\n') {
+            self.text.insert_str(self.cursor, text);
+            self.cursor = self.snap_cursor(self.cursor + text.len(), true);
+            return;
+        }
+
+        let mut normalized = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    chars.next_if_eq(&'\n');
+                    normalized.push('\n');
+                }
+                '\t' => normalized.push_str("    "),
+                ch if !ch.is_control() || ch == '\n' => normalized.push(ch),
+                _ => {}
+            }
+        }
         self.text.insert_str(self.cursor, &normalized);
-        self.cursor += normalized.len();
+        self.cursor = self.snap_cursor(self.cursor + normalized.len(), true);
     }
 
     pub fn newline(&mut self) {
@@ -99,19 +112,20 @@ impl Editor {
     pub fn backspace_word(&mut self) {
         let start = self.previous_word_boundary();
         self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.cursor = self.snap_cursor(start, false);
     }
 
     pub fn backspace(&mut self) {
         if let Some(previous) = self.previous_boundary(self.cursor) {
             self.text.replace_range(previous..self.cursor, "");
-            self.cursor = previous;
+            self.cursor = self.snap_cursor(previous, false);
         }
     }
 
     pub fn delete(&mut self) {
         if let Some(next) = self.next_boundary(self.cursor) {
             self.text.replace_range(self.cursor..next, "");
+            self.cursor = self.snap_cursor(self.cursor, false);
         }
     }
 
@@ -300,19 +314,32 @@ impl Editor {
         cursor
     }
 
+    fn snap_cursor(&self, offset: usize, forward: bool) -> usize {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let mut cursor = GraphemeCursor::new(offset, self.text.len(), true);
+        // The entire buffer is available, so no call can need another chunk.
+        if cursor.is_boundary(&self.text, 0).unwrap() {
+            offset
+        } else if forward {
+            self.next_boundary(offset).unwrap_or(self.text.len())
+        } else {
+            self.previous_boundary(offset).unwrap_or(0)
+        }
+    }
+
     fn previous_boundary(&self, cursor: usize) -> Option<usize> {
-        self.text[..cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map(|(index, _)| index)
+        GraphemeCursor::new(cursor, self.text.len(), true)
+            .prev_boundary(&self.text, 0)
+            .unwrap()
     }
 
     fn next_boundary(&self, cursor: usize) -> Option<usize> {
-        self.text[cursor..]
-            .grapheme_indices(true)
-            .nth(1)
-            .map(|(index, _)| cursor + index)
-            .or((cursor < self.text.len()).then_some(self.text.len()))
+        GraphemeCursor::new(cursor, self.text.len(), true)
+            .next_boundary(&self.text, 0)
+            .unwrap()
     }
 
     fn line_start(&self, cursor: usize) -> usize {
@@ -435,6 +462,30 @@ mod tests {
         input.insert_str("e\u{301}x");
         let wrapped = input.wrapped(1);
         assert_eq!(wrapped.lines, ["e\u{301}", "x", ""]);
+    }
+
+    #[test]
+    fn moving_and_editing_prefer_whole_graphemes() {
+        let mut input = Editor::default();
+        input.set_text("xe\u{301}y");
+        input.set_cursor(2); // between the e and accent
+        assert_eq!(input.cursor(), 1);
+        input.delete();
+        assert_eq!(input.text(), "xy");
+
+        input.set_text("👩👩");
+        input.move_left();
+        input.insert('\u{200d}'); // joins both sides of the insertion
+        assert_eq!(input.cursor(), input.text().len());
+        assert_eq!(input.wrapped(20).cursor_column, 2);
+        input.backspace();
+        assert!(input.is_empty());
+
+        input.set_text("🇬-🇧");
+        input.move_left();
+        input.backspace(); // removing the separator creates a single flag
+        assert_eq!(input.text(), "🇬🇧");
+        assert_eq!(input.cursor(), 0);
     }
 
     #[test]

@@ -384,27 +384,8 @@ impl Client {
             cursor = Some(next);
         }
 
-        if self.stateless && self.transport.is_http() {
-            let mut kept = Vec::new();
-            let mut bindings = HashMap::new();
-            for (name, description, input_schema) in raw_tools {
-                match tool_header_bindings(&input_schema) {
-                    Ok(tool_bindings) => {
-                        if !tool_bindings.is_empty() {
-                            bindings.insert(name.clone(), tool_bindings);
-                        }
-                        kept.push((name, description, input_schema));
-                    }
-                    Err(_error) => {
-                        // Tools with invalid x-mcp-header annotations are excluded.
-                    }
-                }
-            }
-            self.tool_headers = bindings;
-            raw_tools = kept;
-        } else {
-            self.tool_headers.clear();
-        }
+        self.tool_headers.clear();
+        raw_tools.retain(|(name, _, schema)| self.bind_tool_headers(name, schema));
 
         let names = raw_tools
             .iter()
@@ -420,6 +401,25 @@ impl Client {
                 input_schema,
             })
             .collect())
+    }
+
+    pub(super) fn restore_tool_headers(&mut self, tools: &mut Vec<RemoteTool>) {
+        self.tool_headers.clear();
+        tools.retain(|tool| self.bind_tool_headers(&tool.name, &tool.input_schema));
+    }
+
+    fn bind_tool_headers(&mut self, name: &str, schema: &Value) -> bool {
+        if !self.stateless || !self.transport.is_http() {
+            return true;
+        }
+        let Ok(bindings) = tool_header_bindings(schema) else {
+            // Tools with invalid x-mcp-header annotations are excluded.
+            return false;
+        };
+        if !bindings.is_empty() {
+            self.tool_headers.insert(name.to_owned(), bindings);
+        }
+        true
     }
 
     pub fn call_tool(
@@ -507,6 +507,9 @@ fn connect_once(
             match discover_stateless(&mut client, timeout) {
                 Ok(()) => Ok(client),
                 Err(discover_error) => {
+                    if discover_error.is::<OAuthRequiredError>() {
+                        return Err(discover_error);
+                    }
                     let answered = discover_error.downcast_ref::<McpRpcError>().is_some();
                     let connection_lost = is_connection_lost(&discover_error);
                     if kind == RejectionKind::Stateless && !answered && !connection_lost {

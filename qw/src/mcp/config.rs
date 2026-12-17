@@ -17,20 +17,18 @@ const PROJECT_DIR: &str = ".qw";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Exposure {
     #[default]
-    Codemode,
-    Deferred,
     Direct,
+    Search,
     Hidden,
 }
 
 impl Exposure {
-    pub const ALL: [Self; 4] = [Self::Codemode, Self::Deferred, Self::Direct, Self::Hidden];
+    pub const ALL: [Self; 3] = [Self::Direct, Self::Search, Self::Hidden];
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "codemode" | "codemode-deferred" => Some(Self::Codemode),
-            "deferred" => Some(Self::Deferred),
-            "direct" => Some(Self::Direct),
+            "direct" | "codemode" => Some(Self::Direct),
+            "search" | "deferred" | "codemode-deferred" => Some(Self::Search),
             "hidden" => Some(Self::Hidden),
             _ => None,
         }
@@ -38,27 +36,21 @@ impl Exposure {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Codemode => "codemode",
-            Self::Deferred => "deferred",
             Self::Direct => "direct",
+            Self::Search => "search",
             Self::Hidden => "hidden",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Codemode => Self::Deferred,
-            Self::Deferred => Self::Direct,
-            Self::Direct => Self::Hidden,
-            Self::Hidden => Self::Codemode,
+            Self::Direct => Self::Search,
+            Self::Search => Self::Hidden,
+            Self::Hidden => Self::Direct,
         }
     }
 
-    /// Whether qw declares this tool to the model.
-    ///
-    /// qw has no codemode or tool_search tool, so every exposure except
-    /// `hidden` is declared directly. The other values are kept so existing
-    /// pi configurations keep their meaning and can be managed from `/mcp`.
+    /// Whether the model can reach this tool directly or through search.
     pub fn is_reachable(self) -> bool {
         self != Self::Hidden
     }
@@ -653,9 +645,7 @@ fn parse_exposure(value: &Value, name: &str, field: &str) -> std::result::Result
         return Err(format!("server \"{name}\": {field} must be a string"));
     };
     Exposure::parse(text).ok_or_else(|| {
-        format!(
-            "server \"{name}\": {field} must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
-        )
+        format!("server \"{name}\": {field} must be one of \"direct\", \"search\", \"hidden\"")
     })
 }
 
@@ -759,6 +749,7 @@ pub fn set_server_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool
             } else {
                 entry.insert("enabled".into(), Value::Bool(enabled));
             }
+            Ok(())
         },
     )
 }
@@ -776,11 +767,52 @@ pub fn set_server_exposure(
         name,
         config.override_only,
         |entry, keep_defaults| {
-            if exposure == Exposure::Codemode && !keep_defaults {
+            if exposure == Exposure::default() && !keep_defaults {
                 entry.remove("exposure");
             } else {
                 entry.insert("exposure".into(), Value::String(exposure.as_str().into()));
             }
+            Ok(())
+        },
+    )
+}
+
+/// Set a per-tool exposure in the `mcp.json` that defines or overrides its server.
+pub fn set_server_tool_exposure(
+    data_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    exposure: Exposure,
+) -> Result<()> {
+    anyhow::ensure!(
+        !tool.contains('*'),
+        "cannot set an exact override for tool {tool:?}: '*' is reserved for patterns"
+    );
+    let config = find_server(data_dir, cwd, server)?;
+    edit_server(
+        &config.source_path,
+        server,
+        config.override_only,
+        |entry, override_only| {
+            let tool_exposure = entry
+                .entry("toolExposure")
+                .or_insert_with(|| {
+                    // A project's map replaces the inherited map, so seed it on first edit.
+                    let mut overrides = Map::new();
+                    if override_only {
+                        overrides.extend(config.tool_exposure.iter().map(|(key, exposure)| {
+                            (key.clone(), Value::String(exposure.as_str().into()))
+                        }));
+                    }
+                    Value::Object(overrides)
+                })
+                .as_object_mut()
+                .with_context(|| {
+                    format!("server \"{server}\": toolExposure must map tool names to exposures")
+                })?;
+            tool_exposure.insert(tool.into(), Value::String(exposure.as_str().into()));
+            Ok(())
         },
     )
 }
@@ -955,7 +987,7 @@ fn edit_server(
     path: &Path,
     name: &str,
     override_only: bool,
-    edit: impl FnOnce(&mut Map<String, Value>, bool),
+    edit: impl FnOnce(&mut Map<String, Value>, bool) -> Result<()>,
 ) -> Result<()> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let original = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -978,7 +1010,7 @@ fn edit_server(
         .with_context(|| format!("{} does not define MCP server \"{name}\"", path.display()))?
         .as_object_mut()
         .with_context(|| format!("{}: server \"{name}\" must be an object", path.display()))?;
-    edit(entry, override_only);
+    edit(entry, override_only)?;
     let indent = detect_indent(original).unwrap_or_else(|| "  ".to_owned());
     write_json(path, &parsed, &indent)
 }
@@ -995,6 +1027,20 @@ fn detect_indent(text: &str) -> Option<String> {
 }
 
 fn write_json(path: &Path, value: &Value, indent: &str) -> Result<()> {
+    let resolved;
+    let path = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => {
+            resolved = path.canonicalize().with_context(|| {
+                format!("failed to resolve MCP config symlink {}", path.display())
+            })?;
+            resolved.as_path()
+        }
+        Ok(_) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path,
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
     let parent = path
         .parent()
         .context("configuration path must have a parent directory")?;
@@ -1007,6 +1053,14 @@ fn write_json(path: &Path, value: &Value, indent: &str) -> Result<()> {
     buffer.push(b'\n');
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("failed to set MCP config permissions")?;
+    }
     temporary
         .write_all(&buffer)
         .and_then(|()| temporary.as_file().sync_all())
@@ -1017,8 +1071,19 @@ fn write_json(path: &Path, value: &Value, indent: &str) -> Result<()> {
         .with_context(|| format!("failed to replace {}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(directory)
+            .and_then(|file| file.sync_all())
+            .with_context(|| {
+                format!(
+                    "updated {} but could not sync its directory",
+                    path.display()
+                )
+            })?;
     }
     Ok(())
 }
@@ -1177,6 +1242,7 @@ mod tests {
         assert!(docs.override_only);
         assert!(matches!(docs.transport, TransportConfig::Http { .. }));
         let fs = loaded.servers.iter().find(|s| s.name == "fs").unwrap();
+        assert_eq!(fs.exposure, Exposure::Direct);
         assert_eq!(fs.source_path, user_config_path(&data));
         assert!(!fs.override_only);
     }
@@ -1222,6 +1288,26 @@ mod tests {
     }
 
     #[test]
+    fn exposure_uses_canonical_names_and_accepts_legacy_aliases() {
+        assert_eq!(Exposure::default(), Exposure::Direct);
+        assert_eq!(
+            Exposure::ALL.map(Exposure::as_str),
+            ["direct", "search", "hidden"]
+        );
+        assert_eq!(
+            Exposure::ALL.map(Exposure::next),
+            [Exposure::Search, Exposure::Hidden, Exposure::Direct]
+        );
+        for exposure in Exposure::ALL {
+            assert_eq!(Exposure::parse(exposure.as_str()), Some(exposure));
+        }
+        assert_eq!(Exposure::parse("codemode"), Some(Exposure::Direct));
+        assert_eq!(Exposure::parse("deferred"), Some(Exposure::Search));
+        assert_eq!(Exposure::parse("codemode-deferred"), Some(Exposure::Search));
+        assert_eq!(Exposure::parse("unknown"), None);
+    }
+
+    #[test]
     fn effective_exposure_prefers_exact_names_then_patterns() {
         let mut server = ServerConfig {
             name: "exa".into(),
@@ -1235,21 +1321,21 @@ mod tests {
             description: None,
             timeout: Duration::from_secs(60),
             protocol: ProtocolMode::Auto,
-            exposure: Exposure::Codemode,
+            exposure: Exposure::Direct,
             tool_exposure: vec![
                 ("get_*".into(), Exposure::Hidden),
-                ("web_*".into(), Exposure::Direct),
-                ("search_code".into(), Exposure::Direct),
+                ("*_page".into(), Exposure::Search),
+                ("get_code".into(), Exposure::Direct),
             ],
             source_path: PathBuf::from("mcp.json"),
             override_only: false,
         };
-        assert_eq!(server.effective_exposure("search_code"), Exposure::Direct);
-        assert_eq!(server.effective_exposure("web_fetch"), Exposure::Direct);
+        assert_eq!(server.effective_exposure("get_code"), Exposure::Direct);
+        assert_eq!(server.effective_exposure("web_page"), Exposure::Search);
         assert_eq!(server.effective_exposure("get_page"), Exposure::Hidden);
-        assert_eq!(server.effective_exposure("other"), Exposure::Codemode);
-        server.exposure = Exposure::Deferred;
-        assert_eq!(server.effective_exposure("other"), Exposure::Deferred);
+        assert_eq!(server.effective_exposure("other"), Exposure::Direct);
+        server.exposure = Exposure::Search;
+        assert_eq!(server.effective_exposure("other"), Exposure::Search);
     }
 
     #[test]
@@ -1278,15 +1364,145 @@ mod tests {
         assert_eq!(value["mcpServers"]["docs"]["headers"]["X-Test"], "1");
         assert_eq!(value["extra"], true);
 
-        set_server_exposure(&data, &cwd, "docs", Exposure::Direct).unwrap();
+        set_server_exposure(&data, &cwd, "docs", Exposure::Search).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["mcpServers"]["docs"]["exposure"], "direct");
+        assert_eq!(value["mcpServers"]["docs"]["exposure"], "search");
 
         set_server_enabled(&data, &cwd, "docs", true).unwrap();
-        set_server_exposure(&data, &cwd, "docs", Exposure::Codemode).unwrap();
+        set_server_exposure(&data, &cwd, "docs", Exposure::Direct).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(value["mcpServers"]["docs"].get("enabled").is_none());
         assert!(value["mcpServers"]["docs"].get("exposure").is_none());
+    }
+
+    #[test]
+    fn updates_exact_tool_exposure_in_defining_file() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        write(
+            &path,
+            r#"{
+  "extra": true,
+  "mcpServers": {
+    "docs": {
+      "command": "server",
+      "exposure": "codemode-deferred",
+      "toolExposure": { "get_*": "hidden", "web_page": "deferred" }
+    },
+    "other": { "command": "other-server" }
+  }
+}"#,
+        );
+        set_server_tool_exposure(&data, &cwd, "docs", "get_Page", Exposure::Search).unwrap();
+        set_server_tool_exposure(&data, &cwd, "docs", "get_Page", Exposure::Direct).unwrap();
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let docs = &value["mcpServers"]["docs"];
+        assert_eq!(docs["toolExposure"]["get_Page"], "direct");
+        assert_eq!(docs["toolExposure"]["get_*"], "hidden");
+        assert_eq!(docs["toolExposure"]["web_page"], "deferred");
+        assert_eq!(docs["exposure"], "codemode-deferred");
+        assert_eq!(value["extra"], true);
+        assert_eq!(value["mcpServers"]["other"]["command"], "other-server");
+        assert!(!project_config_path(&cwd).exists());
+
+        let docs = find_server(&data, &cwd, "docs").unwrap();
+        assert_eq!(docs.effective_exposure("get_Page"), Exposure::Direct);
+        assert_eq!(docs.effective_exposure("get_page"), Exposure::Hidden);
+        assert_eq!(docs.effective_exposure("web_page"), Exposure::Search);
+        assert_eq!(docs.effective_exposure("other"), Exposure::Search);
+    }
+
+    #[test]
+    fn seeds_inherited_tool_exposure_when_project_override_has_no_map() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let user = user_config_path(&data);
+        let project = project_config_path(&cwd);
+        let original = r#"{"mcpServers":{"docs":{
+            "command":"server","exposure":"deferred",
+            "toolExposure":{"get_*":"hidden","*_page":"codemode-deferred","pinned":"codemode"}
+        }}}"#;
+        write(&user, original);
+        write(&project, r#"{"mcpServers":{"docs":{"enabled":false}}}"#);
+
+        set_server_tool_exposure(&data, &cwd, "docs", "get_code", Exposure::Direct).unwrap();
+        set_server_exposure(&data, &cwd, "docs", Exposure::Direct).unwrap();
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), original);
+
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        let docs = &value["mcpServers"]["docs"];
+        assert_eq!(docs["exposure"], "direct");
+        assert!(docs.get("command").is_none());
+        assert_eq!(docs["toolExposure"]["*_page"], "search");
+        assert_eq!(docs["toolExposure"]["pinned"], "direct");
+
+        let docs = find_server(&data, &cwd, "docs").unwrap();
+        assert!(!docs.enabled);
+        assert_eq!(docs.effective_exposure("get_code"), Exposure::Direct);
+        assert_eq!(docs.effective_exposure("get_page"), Exposure::Hidden);
+        assert_eq!(docs.effective_exposure("web_page"), Exposure::Search);
+    }
+
+    #[test]
+    fn keeps_project_tool_exposure_map_independent_when_present() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let project = project_config_path(&cwd);
+        write(
+            &user_config_path(&data),
+            r#"{"mcpServers":{"docs":{"command":"server","toolExposure":{"get_*":"hidden"}}}}"#,
+        );
+        write(&project, r#"{"mcpServers":{"docs":{"toolExposure":{}}}}"#);
+
+        set_server_tool_exposure(&data, &cwd, "docs", "get_code", Exposure::Hidden).unwrap();
+        let docs = find_server(&data, &cwd, "docs").unwrap();
+        assert_eq!(
+            docs.tool_exposure,
+            vec![("get_code".into(), Exposure::Hidden)]
+        );
+        assert_eq!(docs.effective_exposure("get_page"), Exposure::Direct);
+    }
+
+    #[test]
+    fn exact_tool_edit_never_accidentally_writes_a_pattern() {
+        let directory = tempdir().unwrap();
+        let data = directory.path();
+        let path = user_config_path(data);
+        let original = r#"{"mcpServers":{"docs":{"command":"server"}}}"#;
+        write(&path, original);
+        assert!(set_server_tool_exposure(data, data, "docs", "get_*", Exposure::Hidden).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_exposure_edit_preserves_config_symlink_and_updates_its_target() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        let target = directory.path().join("shared.json");
+        let original = r#"{"mcpServers":{"docs":{"command":"server"}}}"#;
+        write(&target, original);
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        set_server_tool_exposure(&data, &cwd, "docs", "get_code", Exposure::Search).unwrap();
+        assert!(path.is_symlink());
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            updated["mcpServers"]["docs"]["toolExposure"]["get_code"],
+            "search"
+        );
+        let docs = find_server(&data, &cwd, "docs").unwrap();
+        assert_eq!(docs.effective_exposure("get_code"), Exposure::Search);
     }
 
     #[test]

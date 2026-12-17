@@ -1,6 +1,7 @@
 //! Image attachments: detection, normalization, resizing, and helpers for
 //! model content blocks.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, RgbImage};
 use serde::{Deserialize, Serialize};
 
 pub const SUPPORTED_MIME_TYPES: [&str; 5] = [
@@ -58,6 +59,7 @@ pub struct ResizeOptions {
     pub max_height: u32,
     /// Maximum base64-encoded payload size.
     pub max_bytes: usize,
+    /// Maximum JPEG quality to try when re-encoding.
     pub jpeg_quality: u8,
 }
 
@@ -157,13 +159,11 @@ fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn encode_jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
+fn encode_jpeg(image: &RgbImage, quality: u8) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    {
-        let mut cursor = Cursor::new(&mut bytes);
-        let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
-        encoder.encode_image(image).ok()?;
-    }
+    JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode_image(image)
+        .ok()?;
     Some(bytes)
 }
 
@@ -171,9 +171,33 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     image::load_from_memory(bytes).ok()
 }
 
-/// Convert unsupported-but-decodable image bytes to PNG.
-fn convert_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    encode_png(&decode(bytes)?)
+fn has_transparency(image: &DynamicImage) -> bool {
+    match image {
+        DynamicImage::ImageLumaA8(image) => image.pixels().any(|pixel| pixel[1] != u8::MAX),
+        DynamicImage::ImageRgba8(image) => image.pixels().any(|pixel| pixel[3] != u8::MAX),
+        DynamicImage::ImageLumaA16(image) => image.pixels().any(|pixel| pixel[1] != u16::MAX),
+        DynamicImage::ImageRgba16(image) => image.pixels().any(|pixel| pixel[3] != u16::MAX),
+        _ => image.has_alpha(),
+    }
+}
+
+fn fitting_jpeg(image: &DynamicImage, options: ResizeOptions) -> Option<Vec<u8>> {
+    let rgb;
+    let image = if let Some(image) = image.as_rgb8() {
+        image
+    } else {
+        rgb = image.to_rgb8();
+        &rgb
+    };
+    let max_quality = options.jpeg_quality.clamp(1, 100);
+    std::iter::once(max_quality)
+        .chain(
+            [85, 70, 55, 40]
+                .into_iter()
+                .filter(|&quality| quality < max_quality),
+        )
+        .filter_map(|quality| encode_jpeg(image, quality))
+        .find(|bytes| bytes_base64_size(bytes.len()) < options.max_bytes)
 }
 
 pub fn process_image(
@@ -183,46 +207,38 @@ pub fn process_image(
     options: ResizeOptions,
 ) -> Result<ProcessedImage, ProcessImageError> {
     let normalized_mime = normalize_mime(mime_type);
+    let image = decode(bytes).ok_or_else(|| {
+        if normalized_mime.is_some() {
+            ProcessImageError::Undecodable
+        } else {
+            ProcessImageError::Unsupported(base_mime(mime_type))
+        }
+    })?;
     let (normalized_bytes, normalized_mime, converted_from) = match normalized_mime {
-        Some(mime) => (bytes.to_vec(), mime.to_owned(), None),
+        Some(mime) => (Cow::Borrowed(bytes), mime, None),
         None => {
-            let png = convert_to_png(bytes)
-                .ok_or_else(|| ProcessImageError::Unsupported(base_mime(mime_type)))?;
-            (png, "image/png".to_owned(), Some(base_mime(mime_type)))
+            let mime = base_mime(mime_type);
+            let Some(png) = encode_png(&image) else {
+                return Err(ProcessImageError::Unsupported(mime));
+            };
+            (Cow::Owned(png), "image/png", Some(mime))
         }
     };
 
-    if !auto_resize {
-        let (width, height) = decode(&normalized_bytes)
-            .map(|image| (image.width(), image.height()))
-            .unwrap_or((0, 0));
-        return Ok(ProcessedImage {
-            data: BASE64.encode(&normalized_bytes),
-            mime_type: normalized_mime,
-            hints: conversion_hint(converted_from.as_deref(), None),
-            width,
-            height,
-            original_width: width,
-            original_height: height,
-            was_resized: false,
-            converted_from,
-        });
-    }
-
-    let Some(image) = decode(&normalized_bytes) else {
-        return Err(ProcessImageError::Undecodable);
-    };
     let original_width = image.width();
     let original_height = image.height();
-    let input_base64_size = bytes_base64_size(normalized_bytes.len());
-    if original_width <= options.max_width
-        && original_height <= options.max_height
-        && input_base64_size < options.max_bytes
+    if !auto_resize
+        || (original_width <= options.max_width
+            && original_height <= options.max_height
+            && bytes_base64_size(normalized_bytes.len()) < options.max_bytes)
     {
         return Ok(ProcessedImage {
             data: BASE64.encode(&normalized_bytes),
-            mime_type: normalized_mime.clone(),
-            hints: conversion_hint(converted_from.as_deref(), Some(&normalized_mime)),
+            mime_type: normalized_mime.to_owned(),
+            hints: conversion_hint(
+                converted_from.as_deref(),
+                auto_resize.then_some(normalized_mime),
+            ),
             width: original_width,
             height: original_height,
             original_width,
@@ -247,45 +263,40 @@ pub fn process_image(
     target_width = target_width.max(1);
     target_height = target_height.max(1);
 
-    let mut qualities = vec![options.jpeg_quality];
-    for quality in [85, 70, 55, 40] {
-        if !qualities.contains(&quality) {
-            qualities.push(quality);
-        }
-    }
+    let mut jpeg_allowed = None;
     let mut current_width = target_width;
     let mut current_height = target_height;
     loop {
-        let resized =
-            image::imageops::resize(&image, current_width, current_height, FilterType::Lanczos3);
-        let dynamic = DynamicImage::ImageRgba8(resized);
-        let png = encode_png(&dynamic);
-        let jpegs = qualities
-            .iter()
-            .filter_map(|quality| encode_jpeg(&dynamic, *quality))
-            .collect::<Vec<_>>();
-        let mut candidates = Vec::new();
-        if let Some(png) = png {
-            candidates.push(("image/png", png));
-        }
-        for jpeg in jpegs {
-            candidates.push(("image/jpeg", jpeg));
-        }
-        candidates.sort_by_key(|(_, bytes)| bytes_base64_size(bytes.len()));
-        for (candidate_mime, candidate_bytes) in candidates {
-            if bytes_base64_size(candidate_bytes.len()) < options.max_bytes {
-                return Ok(ProcessedImage {
-                    data: BASE64.encode(&candidate_bytes),
-                    mime_type: candidate_mime.to_owned(),
-                    hints: conversion_hint(converted_from.as_deref(), Some(candidate_mime)),
-                    width: current_width,
-                    height: current_height,
-                    original_width,
-                    original_height,
-                    was_resized: true,
-                    converted_from,
-                });
-            }
+        let resized;
+        let candidate = if (current_width, current_height) == (original_width, original_height) {
+            &image
+        } else {
+            resized = image.resize_exact(current_width, current_height, FilterType::Lanczos3);
+            &resized
+        };
+        let encoded = encode_png(candidate)
+            .filter(|bytes| bytes_base64_size(bytes.len()) < options.max_bytes)
+            .map(|bytes| ("image/png", bytes))
+            .or_else(|| {
+                // Only discard an alpha channel if the source is fully opaque.
+                if *jpeg_allowed.get_or_insert_with(|| !has_transparency(&image)) {
+                    fitting_jpeg(candidate, options).map(|bytes| ("image/jpeg", bytes))
+                } else {
+                    None
+                }
+            });
+        if let Some((candidate_mime, candidate_bytes)) = encoded {
+            return Ok(ProcessedImage {
+                data: BASE64.encode(&candidate_bytes),
+                mime_type: candidate_mime.to_owned(),
+                hints: conversion_hint(converted_from.as_deref(), Some(candidate_mime)),
+                width: current_width,
+                height: current_height,
+                original_width,
+                original_height,
+                was_resized: true,
+                converted_from,
+            });
         }
         if current_width <= 1 && current_height <= 1 {
             return Err(ProcessImageError::TooLarge);
@@ -637,6 +648,15 @@ mod tests {
         encode_png(&image).unwrap()
     }
 
+    fn patterned_rgba(alpha: u8) -> DynamicImage {
+        let mut state = 1_u32;
+        DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 64, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [red, green, blue, _] = state.to_be_bytes();
+            image::Rgba([red, green, blue, alpha])
+        }))
+    }
+
     #[test]
     fn detects_supported_image_signatures() {
         assert_eq!(detect_mime(&png_fixture(1, 1)), Some("image/png"));
@@ -676,6 +696,121 @@ mod tests {
                 .iter()
                 .any(|hint| hint.contains("original 16x8"))
         );
+    }
+
+    #[test]
+    fn prefers_lossless_png_even_when_jpeg_is_smaller() {
+        let image = patterned_rgba(255);
+        let bytes = encode_png(&image).unwrap();
+        let resized = image.resize_exact(48, 48, FilterType::Lanczos3);
+        let png = encode_png(&resized).unwrap();
+        let jpeg = encode_jpeg(&resized.to_rgb8(), 80).unwrap();
+        assert!(bytes_base64_size(jpeg.len()) < bytes_base64_size(png.len()));
+        let options = ResizeOptions {
+            max_width: 48,
+            max_height: 48,
+            max_bytes: bytes_base64_size(png.len()) + 1,
+            ..ResizeOptions::default()
+        };
+
+        let processed = process_image(&bytes, "image/png", true, options).unwrap();
+        assert_eq!(processed.mime_type, "image/png");
+        assert_eq!(BASE64.decode(&processed.data).unwrap(), png);
+    }
+
+    #[test]
+    fn tries_jpeg_in_descending_order_without_exceeding_configured_quality() {
+        let image = patterned_rgba(255);
+        let png = encode_png(&image).unwrap();
+        let rgb = image.to_rgb8();
+        let jpeg_85 = encode_jpeg(&rgb, 85).unwrap();
+        let jpeg_80 = encode_jpeg(&rgb, 80).unwrap();
+        let jpeg_70 = encode_jpeg(&rgb, 70).unwrap();
+        let jpeg_40 = encode_jpeg(&rgb, 40).unwrap();
+        let generous_limit = bytes_base64_size(jpeg_85.len()) + 1;
+        let tight_limit = bytes_base64_size(jpeg_80.len());
+        assert!(generous_limit < bytes_base64_size(png.len()));
+        assert!(tight_limit < generous_limit);
+        assert!(bytes_base64_size(jpeg_70.len()) < tight_limit);
+        assert!(bytes_base64_size(jpeg_40.len()) < bytes_base64_size(jpeg_70.len()));
+
+        for (max_bytes, expected) in [(generous_limit, jpeg_80), (tight_limit, jpeg_70)] {
+            let options = ResizeOptions {
+                max_bytes,
+                ..ResizeOptions::default()
+            };
+            let processed = process_image(&png, "image/png", true, options).unwrap();
+            assert_eq!(processed.mime_type, "image/jpeg");
+            assert!(processed.was_resized);
+            assert_eq!((processed.width, processed.height), (64, 64));
+            assert_eq!(BASE64.decode(&processed.data).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn shrinks_transparent_images_instead_of_falling_back_to_jpeg() {
+        let image = patterned_rgba(100);
+        let png = encode_png(&image).unwrap();
+        let jpeg = encode_jpeg(&image.to_rgb8(), 80).unwrap();
+        let max_bytes = bytes_base64_size(jpeg.len()) + 1;
+        assert!(max_bytes < bytes_base64_size(png.len()));
+        let options = ResizeOptions {
+            max_bytes,
+            ..ResizeOptions::default()
+        };
+
+        let processed = process_image(&png, "image/png", true, options).unwrap();
+        assert_eq!(processed.mime_type, "image/png");
+        assert!(processed.was_resized);
+        assert!(processed.width < 64);
+        assert!(processed.data.len() < max_bytes);
+        let decoded = decode(&BASE64.decode(&processed.data).unwrap()).unwrap();
+        assert!(
+            decoded
+                .as_rgba8()
+                .unwrap()
+                .pixels()
+                .all(|pixel| pixel[3] == 100)
+        );
+    }
+
+    #[test]
+    fn rejects_undecodable_images_with_or_without_resizing() {
+        for auto_resize in [false, true] {
+            assert!(matches!(
+                process_image(
+                    b"not a PNG",
+                    "image/png",
+                    auto_resize,
+                    ResizeOptions::default()
+                ),
+                Err(ProcessImageError::Undecodable)
+            ));
+            assert!(matches!(
+                process_image(b"not a BMP", "image/bmp", auto_resize, ResizeOptions::default()),
+                Err(ProcessImageError::Unsupported(mime)) if mime == "image/bmp"
+            ));
+        }
+    }
+
+    #[test]
+    fn converts_bmp_to_png_with_or_without_resizing_enabled() {
+        let image = patterned_rgba(255);
+        let mut bmp = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bmp), ImageFormat::Bmp)
+            .unwrap();
+        for auto_resize in [false, true] {
+            let processed =
+                process_image(&bmp, "image/bmp", auto_resize, ResizeOptions::default()).unwrap();
+            assert_eq!(processed.mime_type, "image/png");
+            assert_eq!(processed.converted_from.as_deref(), Some("image/bmp"));
+            assert_eq!((processed.width, processed.height), (64, 64));
+            assert!(!processed.was_resized);
+            let png = BASE64.decode(&processed.data).unwrap();
+            assert_eq!(detect_mime(&png), Some("image/png"));
+            assert_eq!(decode(&png).unwrap().to_rgba8(), image.to_rgba8());
+        }
     }
 
     #[test]

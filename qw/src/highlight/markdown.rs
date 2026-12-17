@@ -245,6 +245,7 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Item => {
                 self.finish_line();
+                self.prefix.clear();
                 self.continuation_prefix.clear();
             }
             TagEnd::BlockQuote(_) => {
@@ -301,7 +302,7 @@ impl<'a> Renderer<'a> {
         if spans.iter().any(|span| !span.content.trim().is_empty()) {
             self.output.push(Line::from(spans));
         }
-        self.prefix = std::mem::take(&mut self.continuation_prefix);
+        self.prefix.clone_from(&self.continuation_prefix);
     }
 
     fn blank(&mut self) {
@@ -426,6 +427,13 @@ mod tests {
         let (_, lines) = render("first paragraph\n\nsecond paragraph");
         let rendered = lines.iter().map(text).collect::<Vec<_>>();
         assert_eq!(rendered, ["first paragraph", "", "second paragraph"]);
+    }
+
+    #[test]
+    fn all_hard_breaks_keep_the_list_continuation_indent() {
+        let (_, lines) = render("- first  \n  second  \n  third");
+        let rows: Vec<_> = lines.iter().map(text).collect();
+        assert_eq!(rows, ["- first", "  second", "  third", ""]);
     }
 
     #[test]

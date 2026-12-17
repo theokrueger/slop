@@ -50,7 +50,6 @@ pub struct TreeView {
     roots: Vec<SessionTreeNode>,
     collapsed: HashSet<String>,
     show_tools: bool,
-    active_path: HashSet<String>,
     multiple_roots: bool,
     pub entries: Vec<FlatTreeEntry>,
     pub selected: usize,
@@ -65,7 +64,6 @@ impl TreeView {
             roots,
             collapsed: HashSet::new(),
             show_tools: false,
-            active_path: HashSet::new(),
             multiple_roots: false,
             entries: Vec::new(),
             selected: 0,
@@ -85,28 +83,36 @@ impl TreeView {
             .get(self.selected)
             .map(|entry| entry.id.clone());
         self.entries.clear();
-        self.active_path = active_path_ids(&self.roots, leaf);
+        let active_path = active_path_ids(&self.roots, leaf);
         let mut containing_active = HashSet::new();
         for root in &self.roots {
-            mark_containing_active(root, &self.active_path, &mut containing_active);
+            mark_containing_active(root, &active_path, &mut containing_active);
         }
-        let roots = self.visible_roots();
-        self.multiple_roots = roots.len() > 1;
-        let ordered_roots = order_roots(&roots, &containing_active);
+        let roots = visible_nodes(&self.roots, self.show_tools);
+        let multiple_roots = roots.len() > 1;
+        let mut flattener = TreeFlattener {
+            entries: &mut self.entries,
+            collapsed: &self.collapsed,
+            show_tools: self.show_tools,
+            active_path: &active_path,
+            containing_active: &containing_active,
+            multiple_roots,
+            leaf,
+        };
+        let ordered_roots = order_siblings(&roots, &containing_active);
         let last = ordered_roots.len().saturating_sub(1);
         for (index, root) in ordered_roots.into_iter().enumerate() {
-            self.push_visible(
-                &root,
-                if self.multiple_roots { 1 } else { 0 },
-                self.multiple_roots,
-                self.multiple_roots,
+            flattener.push_visible(
+                root,
+                usize::from(multiple_roots),
+                multiple_roots,
+                multiple_roots,
                 index == last,
                 Vec::new(),
-                self.multiple_roots,
-                leaf,
-                &containing_active,
+                multiple_roots,
             );
         }
+        self.multiple_roots = multiple_roots;
         if let Some(id) = selected_id {
             self.select_nearest(Some(&id));
         }
@@ -134,110 +140,6 @@ impl TreeView {
         }
     }
 
-    fn visible_roots(&self) -> Vec<SessionTreeNode> {
-        let mut roots = Vec::new();
-        self.push_visible_roots(&self.roots, &mut roots);
-        roots
-    }
-
-    fn push_visible_roots(&self, nodes: &[SessionTreeNode], roots: &mut Vec<SessionTreeNode>) {
-        for node in nodes {
-            if self.is_hidden(node) {
-                self.push_visible_roots(&node.children, roots);
-            } else {
-                roots.push(node.clone());
-            }
-        }
-    }
-
-    fn visible_children(&self, node: &SessionTreeNode) -> Vec<SessionTreeNode> {
-        let mut children = Vec::new();
-        for child in &node.children {
-            if self.is_hidden(child) {
-                children.extend(self.visible_children(child));
-            } else {
-                children.push(child.clone());
-            }
-        }
-        children
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_visible(
-        &mut self,
-        node: &SessionTreeNode,
-        depth: usize,
-        just_branched: bool,
-        show_connector: bool,
-        is_last: bool,
-        gutters: Vec<TreeGutter>,
-        is_virtual_root_child: bool,
-        leaf: Option<&str>,
-        containing_active: &HashSet<String>,
-    ) {
-        let children = self.visible_children(node);
-        let has_children = !children.is_empty();
-        let collapsed = self.collapsed.contains(&node.entry.id);
-        let kind = entry_kind(&node.entry);
-        self.entries.push(FlatTreeEntry {
-            id: node.entry.id.clone(),
-            depth,
-            preview: preview(&node.entry),
-            kind,
-            has_children,
-            collapsed,
-            is_leaf: Some(node.entry.id.as_str()) == leaf,
-            italic: matches!(kind, TreeEntryKind::Assistant | TreeEntryKind::Tool),
-            show_connector,
-            is_last,
-            gutters: gutters.clone(),
-            is_virtual_root_child,
-            on_active_path: self.active_path.contains(&node.entry.id),
-        });
-        if collapsed {
-            return;
-        }
-
-        let children = order_roots(&children, containing_active);
-        let multiple_children = children.len() > 1;
-        let child_depth = if multiple_children || (just_branched && depth > 0) {
-            depth + 1
-        } else {
-            depth
-        };
-        let connector_displayed = show_connector && !is_virtual_root_child;
-        let display_depth = if self.multiple_roots {
-            depth.saturating_sub(1)
-        } else {
-            depth
-        };
-        let connector_position = display_depth.saturating_sub(1);
-        let child_gutters = if connector_displayed {
-            let mut child_gutters = gutters;
-            child_gutters.push(TreeGutter {
-                position: connector_position,
-                show: !is_last,
-            });
-            child_gutters
-        } else {
-            gutters
-        };
-        let last = children.len().saturating_sub(1);
-        for (index, child) in children.into_iter().enumerate() {
-            self.push_visible(
-                &child,
-                child_depth,
-                multiple_children,
-                multiple_children,
-                index == last,
-                child_gutters.clone(),
-                false,
-                leaf,
-                containing_active,
-            );
-        }
-    }
-
     pub fn move_selection(&mut self, forward: bool) {
         if self.entries.is_empty() {
             return;
@@ -249,17 +151,6 @@ impl TreeView {
                 .checked_sub(1)
                 .unwrap_or(self.entries.len() - 1)
         };
-    }
-
-    fn is_hidden(&self, node: &SessionTreeNode) -> bool {
-        node.entry.kind == "usage"
-            || node.entry.kind == "context"
-            || matches!(node.entry.message, Some(ChatItem::Thinking(_)))
-            || matches!(
-                node.entry.kind.as_str(),
-                "model_change" | "thinking_level_change" | "session_info"
-            )
-            || (!self.show_tools && matches!(node.entry.message, Some(ChatItem::ToolCall { .. })))
     }
 
     pub fn show_tools(&self) -> bool {
@@ -300,19 +191,139 @@ impl TreeView {
     }
 }
 
-fn order_roots(
-    roots: &[SessionTreeNode],
-    containing_active: &HashSet<String>,
-) -> Vec<SessionTreeNode> {
-    let mut ordered = Vec::with_capacity(roots.len());
-    for root in roots {
-        if containing_active.contains(&root.entry.id) {
-            ordered.push(root.clone());
+struct TreeFlattener<'a> {
+    entries: &'a mut Vec<FlatTreeEntry>,
+    collapsed: &'a HashSet<String>,
+    show_tools: bool,
+    active_path: &'a HashSet<String>,
+    containing_active: &'a HashSet<String>,
+    multiple_roots: bool,
+    leaf: Option<&'a str>,
+}
+
+impl TreeFlattener<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn push_visible(
+        &mut self,
+        node: &SessionTreeNode,
+        depth: usize,
+        just_branched: bool,
+        show_connector: bool,
+        is_last: bool,
+        gutters: Vec<TreeGutter>,
+        is_virtual_root_child: bool,
+    ) {
+        let children = visible_nodes(&node.children, self.show_tools);
+        let has_children = !children.is_empty();
+        let collapsed = self.collapsed.contains(&node.entry.id);
+        let kind = entry_kind(&node.entry);
+        self.entries.push(FlatTreeEntry {
+            id: node.entry.id.clone(),
+            depth,
+            preview: preview(&node.entry),
+            kind,
+            has_children,
+            collapsed,
+            is_leaf: Some(node.entry.id.as_str()) == self.leaf,
+            italic: matches!(kind, TreeEntryKind::Assistant | TreeEntryKind::Tool),
+            show_connector,
+            is_last,
+            gutters: gutters.clone(),
+            is_virtual_root_child,
+            on_active_path: self.active_path.contains(&node.entry.id),
+        });
+        if collapsed {
+            return;
+        }
+
+        let children = order_siblings(&children, self.containing_active);
+        let multiple_children = children.len() > 1;
+        let child_depth = if multiple_children || (just_branched && depth > 0) {
+            depth + 1
+        } else {
+            depth
+        };
+        let connector_displayed = show_connector && !is_virtual_root_child;
+        let display_depth = if self.multiple_roots {
+            depth.saturating_sub(1)
+        } else {
+            depth
+        };
+        let connector_position = display_depth.saturating_sub(1);
+        let child_gutters = if connector_displayed {
+            let mut child_gutters = gutters;
+            child_gutters.push(TreeGutter {
+                position: connector_position,
+                show: !is_last,
+            });
+            child_gutters
+        } else {
+            gutters
+        };
+        let last = children.len().saturating_sub(1);
+        for (index, child) in children.into_iter().enumerate() {
+            self.push_visible(
+                child,
+                child_depth,
+                multiple_children,
+                multiple_children,
+                index == last,
+                child_gutters.clone(),
+                false,
+            );
         }
     }
-    for root in roots {
-        if !containing_active.contains(&root.entry.id) {
-            ordered.push(root.clone());
+}
+
+fn visible_nodes(nodes: &[SessionTreeNode], show_tools: bool) -> Vec<&SessionTreeNode> {
+    fn collect<'a>(
+        nodes: &'a [SessionTreeNode],
+        show_tools: bool,
+        visible: &mut Vec<&'a SessionTreeNode>,
+    ) {
+        for node in nodes {
+            if is_hidden(node, show_tools) {
+                collect(&node.children, show_tools, visible);
+            } else {
+                visible.push(node);
+            }
+        }
+    }
+
+    let mut visible = Vec::new();
+    collect(nodes, show_tools, &mut visible);
+    visible
+}
+
+fn is_hidden(node: &SessionTreeNode, show_tools: bool) -> bool {
+    node.entry.kind == "usage"
+        || node.entry.kind == "context"
+        || matches!(node.entry.message, Some(ChatItem::Thinking(_)))
+        || node
+            .entry
+            .message
+            .as_ref()
+            .is_some_and(ChatItem::is_tool_round_boundary)
+        || matches!(
+            node.entry.kind.as_str(),
+            "model_change" | "thinking_level_change" | "session_info"
+        )
+        || (!show_tools && matches!(node.entry.message, Some(ChatItem::ToolCall { .. })))
+}
+
+fn order_siblings<'a>(
+    nodes: &[&'a SessionTreeNode],
+    containing_active: &HashSet<String>,
+) -> Vec<&'a SessionTreeNode> {
+    let mut ordered = Vec::with_capacity(nodes.len());
+    for &node in nodes {
+        if containing_active.contains(&node.entry.id) {
+            ordered.push(node);
+        }
+    }
+    for &node in nodes {
+        if !containing_active.contains(&node.entry.id) {
+            ordered.push(node);
         }
     }
     ordered
@@ -599,6 +610,38 @@ mod tests {
         assert_eq!(view.entries.len(), 3);
         view.toggle_tools(&session);
         assert_eq!(view.entries.len(), 2);
+    }
+
+    #[test]
+    fn hidden_branch_promotes_children_in_active_then_session_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        user(&mut session, "root");
+        let root = session.effective_leaf_id().unwrap();
+        assistant(&mut session, "earlier sibling");
+        session.branch_at(&root).unwrap();
+        session.append_context("hidden parent").unwrap();
+        let hidden_parent = session.effective_leaf_id().unwrap();
+        assistant(&mut session, "inactive child");
+        session.branch_at(&hidden_parent).unwrap();
+        assistant(&mut session, "active child");
+
+        let view = TreeView::open(&session).unwrap();
+        let rendered = view
+            .entries
+            .iter()
+            .map(|entry| (entry.preview.as_str(), entry.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                ("root", 0),
+                ("active child", 1),
+                ("earlier sibling", 1),
+                ("inactive child", 1),
+            ]
+        );
+        assert_eq!(view.selected_id(), session.effective_leaf_id().as_deref());
     }
 
     #[test]

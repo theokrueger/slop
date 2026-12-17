@@ -31,8 +31,12 @@ impl Command for Models {
             });
             app.chat_scroll.scroll_to_bottom();
         } else {
+            app.show_hidden_models = !choices.iter().any(|model| {
+                !visibility.unavailable_providers.contains(&model.provider)
+                    && !visibility.model_hidden(&model.provider, &model.id)
+            });
             app.model_visibility = visibility;
-            app.show_hidden_models = providers::visible_models(&app.provider_data_dir).is_empty();
+            app.model_picker_open = true;
             app.model_choices = choices;
             app.editor.set_text("/models ");
             app.menu = None;

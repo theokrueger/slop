@@ -28,6 +28,9 @@ pub fn edit(command: &str, content: &str) -> Result<String> {
     }
 
     let edited = fs::read_to_string(&path).context("failed to read edited prompt")?;
+    if edited == content {
+        return Ok(edited);
+    }
     Ok(clean_edited_text(&edited).to_owned())
 }
 
@@ -55,5 +58,6 @@ mod tests {
         let edited = edit("sh -c 'printf \"edited\\n\" > \"$1\"' _", "original").unwrap();
         assert_eq!(edited, "edited");
         assert!(edit("sh -c 'exit 1'", "original").is_err());
+        assert_eq!(edit("true", "original\n").unwrap(), "original\n");
     }
 }

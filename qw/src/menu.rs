@@ -4,6 +4,7 @@
 //! starting at a word boundary opens a file picker, paths are searched with
 //! `fd`, and the selected path is inserted after the `@`.
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -456,6 +457,29 @@ struct FileEntry {
     is_dir: bool,
 }
 
+struct RankedFileEntry {
+    entry: FileEntry,
+    score: i32,
+}
+
+impl RankedFileEntry {
+    fn new(entry: FileEntry, lower_query: &str) -> Option<Self> {
+        let score = score_entry(&entry.path, lower_query, entry.is_dir);
+        (score > 0).then_some(Self { entry, score })
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        let left = &self.entry.path;
+        let right = &other.entry.path;
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| depth(left).cmp(&depth(right)))
+            .then_with(|| left.len().cmp(&right.len()))
+            .then_with(|| left.cmp(right))
+    }
+}
+
 struct SearchScope {
     base: PathBuf,
     query: String,
@@ -464,26 +488,10 @@ struct SearchScope {
 
 fn file_items(root: &Path, context: &FileContext) -> Vec<MenuItem> {
     let scope = resolve_scope(root, &context.query);
-    let entries = search(&scope.base, &scope.query);
-    let mut scored = entries
+    search(&scope.base, &scope.query)
         .into_iter()
-        .map(|entry| {
-            let score = score_entry(&entry.path, &scope.query, entry.is_dir);
-            (entry, score)
-        })
-        .filter(|(_, score)| *score > 0)
-        .collect::<Vec<_>>();
-    scored.sort_by(|(left, left_score), (right, right_score)| {
-        right_score
-            .cmp(left_score)
-            .then_with(|| depth(&left.path).cmp(&depth(&right.path)))
-            .then_with(|| left.path.len().cmp(&right.path.len()))
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    scored.truncate(MAX_SUGGESTIONS);
-    scored
-        .into_iter()
-        .map(|(entry, _)| file_item(&scope, &entry, context))
+        .take(MAX_SUGGESTIONS)
+        .map(|ranked| file_item(&scope, &ranked.entry, context))
         .collect()
 }
 
@@ -585,27 +593,27 @@ fn depth(path: &str) -> usize {
     path.split('/').filter(|part| !part.is_empty()).count()
 }
 
-fn score_entry(path: &str, query: &str, is_dir: bool) -> i32 {
-    let name = path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or(path);
-    let lower_name = name.to_lowercase();
-    let lower_query = query.to_lowercase();
-    let lower_path = path.to_lowercase();
+fn score_entry(path: &str, lower_query: &str, is_dir: bool) -> i32 {
     let mut score = if lower_query.is_empty() {
         1
-    } else if lower_name == lower_query {
-        100
-    } else if lower_name.starts_with(&lower_query) {
-        80
-    } else if lower_name.contains(&lower_query) {
-        50
-    } else if lower_path.contains(&lower_query) {
-        30
     } else {
-        0
+        let lower_name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .to_lowercase();
+        if lower_name == lower_query {
+            100
+        } else if lower_name.starts_with(lower_query) {
+            80
+        } else if lower_name.contains(lower_query) {
+            50
+        } else if path.to_lowercase().contains(lower_query) {
+            30
+        } else {
+            0
+        }
     };
     if is_dir && score > 0 {
         score += 10;
@@ -613,15 +621,24 @@ fn score_entry(path: &str, query: &str, is_dir: bool) -> i32 {
     score
 }
 
-fn search(base: &Path, query: &str) -> Vec<FileEntry> {
+fn search(base: &Path, query: &str) -> Vec<RankedFileEntry> {
     if !base.is_dir() {
         return Vec::new();
     }
-    search_with_fd(base, query).unwrap_or_else(|| walk(base))
+    let lower_query = query.to_lowercase();
+    let Some(entries) = search_with_fd(base, query) else {
+        return walk(base, &lower_query);
+    };
+    let mut ranked = entries
+        .into_iter()
+        .filter_map(|entry| RankedFileEntry::new(entry, &lower_query))
+        .collect::<Vec<_>>();
+    ranked.sort_by(RankedFileEntry::compare);
+    ranked
 }
 
-fn search_with_fd(base: &Path, query: &str) -> Option<Vec<FileEntry>> {
-    let mut command = Command::new("fd");
+fn fd_command(program: &str, base: &Path, query: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .arg("--base-directory")
         .arg(base)
@@ -646,9 +663,19 @@ fn search_with_fd(base: &Path, query: &str) -> Option<Vec<FileEntry>> {
         command.arg("--").arg(fd_query(query));
     }
 
-    let output = command.output().ok()?;
+    command
+}
+
+fn search_with_fd(base: &Path, query: &str) -> Option<Vec<FileEntry>> {
+    let output = match fd_command("fd", base, query).output() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fd_command("fdfind", base, query).output()
+        }
+        output => output,
+    }
+    .ok()?;
     if !output.status.success() {
-        return Some(Vec::new());
+        return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Some(
@@ -707,15 +734,12 @@ fn escape_regex(value: &str) -> String {
     escaped
 }
 
-fn walk(base: &Path) -> Vec<FileEntry> {
-    fn visit(base: &Path, directory: &Path, entries: &mut Vec<FileEntry>) {
+fn walk(base: &Path, lower_query: &str) -> Vec<RankedFileEntry> {
+    fn visit(base: &Path, directory: &Path, lower_query: &str, entries: &mut Vec<RankedFileEntry>) {
         let Ok(read) = std::fs::read_dir(directory) else {
             return;
         };
         for entry in read.flatten() {
-            if entries.len() >= MAX_RESULTS {
-                return;
-            }
             let name = entry.file_name();
             if name == ".git" {
                 continue;
@@ -726,18 +750,30 @@ fn walk(base: &Path) -> Vec<FileEntry> {
             };
             let display = relative.to_string_lossy().replace('\\', "/");
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            entries.push(FileEntry {
+            let file = FileEntry {
                 path: display,
                 is_dir,
-            });
+            };
+            if let Some(ranked) = RankedFileEntry::new(file, lower_query) {
+                // Keep only the best matches, regardless of traversal order.
+                let index = entries
+                    .binary_search_by(|entry| entry.compare(&ranked))
+                    .unwrap_or_else(|index| index);
+                if index < MAX_RESULTS {
+                    if entries.len() == MAX_RESULTS {
+                        entries.pop();
+                    }
+                    entries.insert(index, ranked);
+                }
+            }
             if is_dir {
-                visit(base, &path, entries);
+                visit(base, &path, lower_query, entries);
             }
         }
     }
 
     let mut entries = Vec::new();
-    visit(base, base, &mut entries);
+    visit(base, base, lower_query, &mut entries);
     entries
 }
 
@@ -805,6 +841,59 @@ mod tests {
             &item.action,
             MenuAction::InsertFile { value, .. } if value == "@\"my dir/a.rs\""
         ));
+    }
+
+    #[test]
+    fn fallback_finds_a_match_beyond_the_entry_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        // Every ancestor must be visited before the file, independent of read_dir order.
+        let prefix = "d/".repeat(MAX_RESULTS);
+        let nested = directory.path().join(&prefix);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Needle.rs"), "").unwrap();
+
+        let results = walk(directory.path(), "needle");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.path, format!("{prefix}Needle.rs"));
+    }
+
+    #[test]
+    fn fallback_keeps_the_best_matches_when_the_limit_is_full() {
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = "xy/".repeat(MAX_RESULTS);
+        let nested = directory.path().join(&prefix);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("x"), "").unwrap();
+
+        // The exact file match is visited after the directory matches fill the limit.
+        let results = walk(directory.path(), "x");
+        assert_eq!(results.len(), MAX_RESULTS);
+        assert_eq!(results[0].entry.path, format!("{prefix}x"));
+        assert_eq!(results[1].entry.path, "xy");
+        assert_eq!(
+            results.last().unwrap().entry.path,
+            "xy/".repeat(MAX_RESULTS - 1).trim_end_matches('/')
+        );
+    }
+
+    #[test]
+    fn fallback_excludes_git_entries_at_every_depth() {
+        let directory = tempfile::tempdir().unwrap();
+        for path in [".git", "nested/.git", "worktree"] {
+            std::fs::create_dir_all(directory.path().join(path)).unwrap();
+        }
+        for path in [
+            ".git/config",
+            "nested/.git/config",
+            "worktree/.git",
+            ".gitkeep",
+        ] {
+            std::fs::write(directory.path().join(path), "").unwrap();
+        }
+
+        let results = walk(directory.path(), ".git");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.path, ".gitkeep");
     }
 
     #[test]

@@ -52,16 +52,20 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         .max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
     let status_height = 1;
-    let menu = if modal { None } else { app.menu().cloned() };
-    let menu_height = menu.as_ref().map_or(0, |menu| {
-        (menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16
+    let menu = if modal { None } else { app.menu() };
+    // Status and prompt always get a row. Reserve a chat row when there is
+    // room for it alongside a menu header and at least one result.
+    let extra = area.height - 2;
+    let menu_budget = if extra > 2 { extra - 1 } else { extra };
+    let menu_height = menu.map_or(0, |menu| {
+        ((menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16).min(menu_budget)
     });
-    let queued = app.queued_messages();
-    let queue_height = (queued.len() as u16).min(MAX_QUEUE_LINES);
-    let reserved_height = status_height + 1 + menu_height + queue_height;
-    let max_prompt_height = area.height.saturating_sub(reserved_height).max(1);
-    let prompt_height =
-        (wrapped.lines.len() as u16).clamp(1, max_prompt_height.min(MAX_PROMPT_HEIGHT));
+    let chat_and_queue = extra.saturating_sub(menu_height + 1);
+    let queue_height = app
+        .queued_message_count()
+        .min(MAX_QUEUE_LINES.min(chat_and_queue) as usize) as u16;
+    let max_prompt_height = (1 + chat_and_queue - queue_height).min(MAX_PROMPT_HEIGHT);
+    let prompt_height = wrapped.lines.len().clamp(1, max_prompt_height as usize) as u16;
 
     let mut constraints = vec![Constraint::Min(0)];
     if menu_height > 0 {
@@ -91,6 +95,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     let prompt_area = areas[areas.len() - 1];
 
     if modal {
+        app.chat_area = Rect::ZERO;
+    }
+    if modal && !chat_area.is_empty() {
         if let Some(view) = &mut app.tree_view {
             draw_tree(frame, chat_area, view, theme);
         } else if let Some(view) = &app.provider_view {
@@ -102,19 +109,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         } else if let Some(view) = &app.branch_view {
             draw_branches(frame, chat_area, view, theme);
         }
-    } else {
+    } else if !modal {
         draw_chat(frame, chat_area, app, theme);
     }
-    if let (Some(menu_area), Some(menu)) = (menu_area, menu.as_ref()) {
+    if let (Some(menu_area), Some(menu)) = (menu_area, app.menu()) {
         draw_menu(frame, menu_area, menu, theme);
     }
     if let Some(queue_area) = queue_area {
-        draw_queued(frame, queue_area, &queued, theme);
+        draw_queued(frame, queue_area, &app.queued_messages(), theme);
     }
     draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
-    if !modal {
-        // Keep the query overlay on the chat row, above any queued-message lines.
-        draw_query_indicator(frame, queue_area.unwrap_or(status_area), app, theme);
+    if !modal && !chat_area.is_empty() {
+        draw_query_indicator(frame, chat_area, app, theme);
     }
     draw_prompt(
         frame,
@@ -493,11 +499,13 @@ fn draw_mcp(frame: &mut Frame<'_>, area: Rect, view: &mut McpView, theme: &Theme
         draw_mcp_login(frame, area, view, theme);
         return;
     }
-    let selected_name = view
-        .selected()
-        .map(|status| status.name.clone())
-        .unwrap_or_default();
-    if view.detail {
+    if let Some(selection) = view.tool_selection {
+        draw_mcp_tools(frame, area, view, theme, selection);
+    } else if view.detail {
+        let selected_name = view
+            .selected()
+            .map(|status| status.name.clone())
+            .unwrap_or_default();
         draw_mcp_detail(frame, area, view, theme, &selected_name);
     } else {
         draw_mcp_list(frame, area, view, theme);
@@ -525,7 +533,7 @@ fn draw_mcp_list(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Them
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("enter details | a add | l login | L logout | e enable | x exposure | r reconnect | R reload | esc close")
+        Paragraph::new("enter details | a add | l login | L logout | e enable | x server exposure | r reconnect | R reload | esc close")
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
@@ -810,6 +818,97 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
     }
 }
 
+fn draw_mcp_tools(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &McpView,
+    theme: &Theme,
+    selected: usize,
+) {
+    let Some(status) = view.selected() else {
+        return;
+    };
+    let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "mcp / {} / tools ({})",
+            status.name,
+            status.tools.len()
+        ))
+        .style(accent.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new("x cycle direct/search/hidden | esc back | ↑/↓ PgUp/PgDn Home/End wheel")
+            .style(muted),
+        Rect {
+            y: area.y + area.height - 1,
+            height: 1,
+            ..area
+        },
+    );
+
+    let body_height = area.height.saturating_sub(3) as usize;
+    if body_height > 0 {
+        if status.tools.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no MCP tools reported").style(muted),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else {
+            let start = selected
+                .saturating_sub(body_height - 1)
+                .min(status.tools.len().saturating_sub(body_height));
+            for (offset, tool) in status
+                .tools
+                .iter()
+                .skip(start)
+                .take(body_height)
+                .enumerate()
+            {
+                let is_selected = start + offset == selected;
+                let background = if is_selected {
+                    theme.menu_selection
+                } else {
+                    theme.bg
+                };
+                let style = Style::default().fg(theme.fg).bg(background);
+                let marker = if is_selected { "> " } else { "  " };
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "{marker}{:<6}  {}",
+                        tool.exposure.as_str(),
+                        tool.name
+                    ))
+                    .style(style),
+                    Rect {
+                        y: area.y + 1 + offset as u16,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+    if area.height >= 3
+        && let Some(message) = &view.message
+    {
+        frame.render_widget(
+            Paragraph::new(message.as_str()).style(muted),
+            Rect {
+                y: area.y + area.height - 2,
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
 fn draw_mcp_detail(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -831,7 +930,7 @@ fn draw_mcp_detail(
     );
     frame.render_widget(
         Paragraph::new(
-            "up/down scroll | enter back | a add | l login | L logout | e enable | x exposure | r reconnect | esc back",
+            "t tools | x server exposure | esc back | up/down scroll | enter back | a add | l login | L logout | e enable | r reconnect",
         )
         .style(muted),
         Rect {
@@ -863,7 +962,7 @@ fn draw_mcp_detail(
     lines.push(label("transport", status.transport.clone()));
     lines.push(label("source", status.source_path.display().to_string()));
     lines.push(label(
-        "exposure",
+        "server exposure",
         format!(
             "{} (effective for tools not overridden)",
             status.exposure.as_str()
@@ -905,15 +1004,10 @@ fn draw_mcp_detail(
         accent,
     )));
     for tool in &status.tools {
-        let marker = if tool.exposure.is_reachable() {
-            ""
-        } else {
-            " (hidden)"
-        };
         let description = tool.description.lines().next().unwrap_or_default().trim();
         lines.push(Line::from(vec![
             Span::styled(format!("  {}", tool.exposed_name), normal),
-            Span::styled(format!("  {}{marker}", tool.exposure.as_str()), muted),
+            Span::styled(format!("  {}", tool.exposure.as_str()), muted),
             Span::styled(
                 if description.is_empty() {
                     String::new()
@@ -1187,6 +1281,12 @@ impl CachedChatLine {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ItemLayoutStart {
+    line_index: usize,
+    previous_was_model: Option<bool>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ChatLayout {
     revision: u64,
@@ -1194,6 +1294,7 @@ pub(crate) struct ChatLayout {
     item_count: usize,
     last_update_item_count: usize,
     last_was_model: Option<bool>,
+    item_starts: Vec<ItemLayoutStart>,
     width: u16,
     show_thinking: bool,
     show_tool_content: bool,
@@ -1206,13 +1307,26 @@ pub(crate) struct ChatLayout {
 
 impl ChatLayout {
     fn needs_rebuild(&self, app: &App, width: u16, theme: &Theme) -> bool {
-        self.epoch != app.chat.epoch()
-            || app.chat.len() < self.item_count
-            || self.width != width
+        self.width != width
             || self.show_thinking != app.show_thinking
             || self.show_tool_content != app.show_tool_content
             || self.tool_expansion_revision != app.tool_expansion_revision()
             || self.theme.as_ref() != Some(theme)
+    }
+
+    fn truncate_from(&mut self, index: usize) {
+        let Some(start) = self.item_starts.get(index).copied() else {
+            return;
+        };
+        self.item_starts.truncate(index);
+        self.lines.truncate(start.line_index);
+        let prompts = self
+            .user_prompts
+            .partition_point(|range| range.owner < index);
+        self.user_prompts.truncate(prompts);
+        self.item_count = index;
+        self.total_height = self.lines.last().map_or(0, CachedChatLine::end);
+        self.last_was_model = start.previous_was_model;
     }
 
     fn new(app: &App, width: u16, theme: &Theme) -> Self {
@@ -1229,50 +1343,44 @@ impl ChatLayout {
 }
 
 pub(crate) fn tool_index_at_row(app: &App, row: usize) -> Option<usize> {
-    let owner = app
-        .chat_layout
-        .lines
-        .iter()
-        .find(|line| row >= line.start && row < line.end())?
-        .owner?;
+    let lines = &app.chat_layout.lines;
+    let index = lines.partition_point(|line| line.end() <= row);
+    let owner = lines.get(index)?.owner?;
     matches!(app.chat.get(owner), Some(ChatItem::ToolCall { .. })).then_some(owner)
 }
 
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     app.chat_area = area;
     if area.is_empty() {
-        app.chat_visible_start = 0;
-        app.user_prompt_rows.clear();
-        app.chat_scroll.update_metrics(0, 0);
+        // A temporary resize or open menu can hide the chat. Preserve the
+        // scroll position and cached layout until it can be shown again.
         return;
     }
 
-    let rebuild = app.chat_layout.needs_rebuild(app, area.width, theme);
-    let update = rebuild || app.chat_layout.revision != app.chat.revision();
+    let dirty = app.chat.take_dirty_from();
+    let rebuild = app.chat_layout.needs_rebuild(app, area.width, theme)
+        || (dirty.is_none() && app.chat_layout.epoch != app.chat.epoch())
+        || (dirty.is_none() && app.chat_layout.item_count > app.chat.len());
+    let update = rebuild || dirty.is_some() || app.chat_layout.revision != app.chat.revision();
     if rebuild {
         app.chat_layout = ChatLayout::new(app, area.width, theme);
+    } else if let Some(dirty) = dirty {
+        app.chat_layout.truncate_from(dirty);
     }
     if update {
         let start = app.chat_layout.item_count;
-        let default_expanded = app.show_tool_content;
-        let expanded = (0..app.chat.len())
+        let expanded = (start..app.chat.len())
             .map(|index| app.tool_content_expanded(index))
             .collect::<Vec<_>>();
         extend_chat_layout(
             &mut app.chat_layout,
             &app.chat,
             app.show_thinking,
-            move |index| expanded.get(index).copied().unwrap_or(default_expanded),
+            move |index| expanded[index - start],
             area.width,
             theme,
             start,
         );
-        app.user_prompt_rows = app
-            .chat_layout
-            .user_prompts
-            .iter()
-            .map(|range| range.start)
-            .collect();
     }
 
     app.chat_scroll
@@ -1382,11 +1490,13 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, ellipsis_fg: Color) -> 
 
     let mut remaining = max_width - 3;
     let mut spans = Vec::new();
-    'lines: for span in line.spans {
+    for span in line.spans {
         let mut text = String::new();
+        let mut truncated = false;
         for grapheme in span.content.graphemes(true) {
             let width = grapheme.width();
             if width > remaining {
+                truncated = true;
                 break;
             }
             text.push_str(grapheme);
@@ -1395,8 +1505,8 @@ fn ellipsize_line(line: Line<'static>, max_width: usize, ellipsis_fg: Color) -> 
         if !text.is_empty() {
             spans.push(Span::styled(text, span.style));
         }
-        if remaining == 0 {
-            break 'lines;
+        if truncated || remaining == 0 {
+            break;
         }
     }
     spans.push(Span::styled("...", ellipsis_fg));
@@ -1415,8 +1525,12 @@ fn extend_chat_layout(
     let mut lines = Vec::new();
     let mut previous_was_model = layout.last_was_model;
     for (item_index, item) in chat.iter().enumerate().skip(start_index) {
+        layout.item_starts.push(ItemLayoutStart {
+            line_index: layout.lines.len() + lines.len(),
+            previous_was_model,
+        });
         let show_tool_content = tool_content_expanded(item_index);
-        if matches!(item, ChatItem::Context(_)) {
+        if matches!(item, ChatItem::Context(_)) || item.is_tool_round_boundary() {
             continue;
         }
         if !show_thinking && matches!(item, ChatItem::Thinking(_)) {
@@ -1517,6 +1631,7 @@ fn extend_chat_layout(
         });
     }
 
+    layout.epoch = chat.epoch();
     layout.revision = chat.revision();
     layout.item_count = chat.len();
     layout.last_update_item_count = chat.len() - start_index;
@@ -1572,20 +1687,19 @@ fn apply_chat_selection(
     (!selected.is_empty()).then_some(selected)
 }
 
-fn draw_query_indicator(frame: &mut Frame<'_>, status_area: Rect, app: &App, theme: &Theme) {
-    if app.chat_scroll.offset() == 0 || app.user_prompt_rows.is_empty() || status_area.y == 0 {
+fn draw_query_indicator(frame: &mut Frame<'_>, chat_area: Rect, app: &App, theme: &Theme) {
+    let prompts = &app.chat_layout.user_prompts;
+    if app.chat_scroll.offset() == 0 || prompts.is_empty() {
         return;
     }
-    let total = app.user_prompt_rows.len();
-    let previous = app
-        .user_prompt_rows
-        .partition_point(|row| *row <= app.chat_visible_start);
-    let current = previous.max(1).min(total);
+    let total = prompts.len();
+    let previous = prompts.partition_point(|range| range.start <= app.chat_visible_start);
+    let current = previous.max(1);
     let text = format!(" query {current}/{total} ");
-    let width = text.width().min(status_area.width as usize) as u16;
+    let width = text.width().min(chat_area.width as usize) as u16;
     let area = Rect {
-        x: status_area.x + status_area.width.saturating_sub(width) / 2,
-        y: status_area.y - 1,
+        x: chat_area.x + chat_area.width.saturating_sub(width) / 2,
+        y: chat_area.bottom() - 1,
         width,
         height: 1,
     };
@@ -1714,12 +1828,7 @@ fn draw_status(
 }
 
 /// Pending mid-run messages, shown dim above the status bar.
-fn draw_queued(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    queued: &[(&'static str, String)],
-    theme: &Theme,
-) {
+fn draw_queued(frame: &mut Frame<'_>, area: Rect, queued: &[(&'static str, &str)], theme: &Theme) {
     let style = Style::default().fg(theme.fg_light).bg(theme.bg);
     let shown = area.height as usize;
     for (index, (label, text)) in queued.iter().take(shown).enumerate() {
@@ -1746,13 +1855,16 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     }
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
-    frame.render_widget(
-        Paragraph::new(menu.header()).style(Style::default().fg(theme.fg).bg(theme.status_bg)),
-        Rect { height: 1, ..area },
-    );
+    let header_height = u16::from(area.height > 1);
+    if header_height > 0 {
+        frame.render_widget(
+            Paragraph::new(menu.header()).style(Style::default().fg(theme.fg).bg(theme.status_bg)),
+            Rect { height: 1, ..area },
+        );
+    }
     let name_width = menu.primary_width(area.width);
     let selected = menu.selected_index();
-    let visible = area.height.saturating_sub(1) as usize;
+    let visible = (area.height - header_height) as usize;
     let start = selected
         .saturating_sub(visible.saturating_sub(1))
         .min(menu.items.len().saturating_sub(visible));
@@ -1769,12 +1881,12 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
             Span::styled(marker, style),
             Span::styled(menu.primary_cell(&item.label, name_width), name_style),
             Span::styled("  ", style),
-            Span::styled(item.description.clone(), style),
+            Span::styled(item.description.as_str(), style),
         ];
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(style),
             Rect {
-                y: area.y + 1 + (index - start) as u16,
+                y: area.y + header_height + (index - start) as u16,
                 height: 1,
                 ..area
             },
@@ -2186,8 +2298,42 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         assert_eq!(app.chat_layout.last_update_item_count, 2);
-        assert_eq!(app.user_prompt_rows.len(), 2);
+        assert_eq!(app.chat_layout.user_prompts.len(), 2);
         assert_eq!(app.chat.len(), 4);
+    }
+
+    #[test]
+    fn editing_and_removing_streamed_items_reuses_the_cached_history_prefix() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat((0..50).map(|_| ChatItem::User("earlier".into())).collect());
+        app.extend_chat([
+            ChatItem::Thinking("hidden".into()),
+            ChatItem::Assistant("preview".into()),
+            ChatItem::User("later".into()),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        app.chat
+            .replace_at(51, ChatItem::Assistant("updated".into()));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(app.chat_layout.last_update_item_count, 2);
+        assert!((0..10).any(|y| row(&terminal, y).contains("updated")));
+        assert_eq!(app.chat_layout.user_prompts.len(), 51);
+
+        app.chat.remove(51);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(app.chat_layout.last_update_item_count, 1);
+        assert_eq!(app.chat_layout.user_prompts.len(), 51);
+        assert_eq!(app.chat_layout.total_height, 51);
+        assert!(!(0..10).any(|y| row(&terminal, y).contains("updated")));
     }
 
     #[test]
@@ -2274,7 +2420,7 @@ mod tests {
             .unwrap();
         assert!(!row(&terminal, 7).contains("query"));
 
-        let second_query = app.user_prompt_rows[1];
+        let second_query = app.chat_layout.user_prompts[1].start;
         app.chat_scroll.scroll_to(second_query);
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
@@ -2734,6 +2880,37 @@ mod tests {
         assert_eq!(line.spans[0].style.add_modifier, Modifier::BOLD);
         assert_eq!(line.spans[1].content, "...");
         assert_eq!(line.spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn clicking_below_chat_does_not_toggle_a_tool_on_the_bottom_row() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "tool".into(),
+            is_error: false,
+            name: "bash".into(),
+            arguments: "arguments".into(),
+            result: "result".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert!(!app.tool_content_expanded(0));
     }
 
     #[test]
@@ -3305,6 +3482,22 @@ third"
             .unwrap();
         assert!(screen_rows(&terminal).contains("tools (0)"));
 
+        for code in [KeyCode::Char('t'), KeyCode::End, KeyCode::Char('x')] {
+            app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim(), "mcp / docs / tools (0)");
+        let picker_screen = screen_rows(&terminal);
+        assert!(picker_screen.contains("no MCP tools reported"));
+        assert!(picker_screen.contains("esc back"));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim(), "mcp / docs");
+
         app.mcp_view.as_mut().unwrap().detail = false;
         app.mcp_view.as_mut().unwrap().login = Some(crate::app::McpLogin {
             server: "docs".into(),
@@ -3508,6 +3701,57 @@ third"
     }
 
     #[test]
+    fn ellipsis_does_not_skip_wide_text_to_fit_a_later_span() {
+        let line = Line::from(vec![Span::raw("a界"), Span::raw("tail")]);
+        let shortened = ellipsize_line(line, 5, Color::Gray);
+        assert_eq!(shortened.to_string(), "a...");
+    }
+
+    #[test]
+    fn short_terminal_keeps_menu_selection_status_and_prompt_visible() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("aside"));
+        assert!(row(&terminal, 1).contains("TPS"));
+        assert!(row(&terminal, 2).starts_with("> /"));
+    }
+
+    #[test]
+    fn hiding_the_chat_does_not_reset_its_scroll_position() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::User("prompt".into()),
+            ChatItem::Assistant("line\n\n".repeat(20)),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        app.chat_scroll.scroll_to(2);
+        terminal.backend_mut().resize(40, 2);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        terminal.backend_mut().resize(40, 8);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(app.chat_scroll.top(), 2);
+        assert_eq!(app.chat_layout.user_prompts.len(), 1);
+    }
+
+    #[test]
     fn command_menu_shows_up_to_ten_items() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -3557,7 +3801,7 @@ third"
 
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.completion_root = directory.path().to_owned();
+        app.install_session(crate::session::SessionManager::in_memory(directory.path()));
         app.handle_event(Event::Paste("@src/ma".into()));
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();

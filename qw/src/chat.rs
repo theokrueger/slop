@@ -193,6 +193,11 @@ impl ChatItem {
         }
     }
 
+    /// A textless assistant turn separates tool batches on history replay.
+    pub(crate) fn is_tool_round_boundary(&self) -> bool {
+        matches!(self, Self::Assistant(text) if text.is_empty())
+    }
+
     pub fn images(&self) -> &[ImageBlock] {
         match self {
             Self::UserWithImages { images, .. } | Self::ToolCall { images, .. } => images,
@@ -207,6 +212,7 @@ pub struct ChatLog {
     items: Vec<ChatItem>,
     revision: u64,
     epoch: u64,
+    dirty_from: Option<usize>,
 }
 
 impl ChatLog {
@@ -215,6 +221,7 @@ impl ChatLog {
             items,
             revision: 1,
             epoch: 1,
+            dirty_from: Some(0),
         }
     }
 
@@ -228,8 +235,7 @@ impl ChatLog {
 
     pub fn replace(&mut self, items: Vec<ChatItem>) {
         self.items = items;
-        self.epoch = self.epoch.wrapping_add(1);
-        self.bump();
+        self.invalidate_from(0);
     }
 
     pub fn push(&mut self, item: ChatItem) {
@@ -238,23 +244,31 @@ impl ChatLog {
     }
 
     pub fn replace_at(&mut self, index: usize, item: ChatItem) -> bool {
-        if let Some(existing) = self.items.get_mut(index) {
-            *existing = item;
-            self.epoch = self.epoch.wrapping_add(1);
-            self.bump();
-            true
-        } else {
-            false
-        }
+        self.update_at(index, |existing| *existing = item)
+    }
+
+    pub(crate) fn update_at(&mut self, index: usize, update: impl FnOnce(&mut ChatItem)) -> bool {
+        let Some(item) = self.items.get_mut(index) else {
+            return false;
+        };
+        update(item);
+        self.invalidate_from(index);
+        true
     }
 
     pub fn remove(&mut self, index: usize) -> Option<ChatItem> {
-        let item = (index < self.items.len()).then(|| self.items.remove(index));
-        if item.is_some() {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.bump();
+        if index >= self.items.len() {
+            return None;
         }
-        item
+        let item = self.items.remove(index);
+        self.invalidate_from(index);
+        Some(item)
+    }
+
+    /// Lowest modified item index since the renderer last updated its cache.
+    /// Pure appends already appear after the cached prefix.
+    pub(crate) fn take_dirty_from(&mut self) -> Option<usize> {
+        self.dirty_from.take()
     }
 
     pub fn extend(&mut self, items: impl IntoIterator<Item = ChatItem>) {
@@ -263,6 +277,12 @@ impl ChatLog {
         if self.items.len() != old_len {
             self.bump();
         }
+    }
+
+    fn invalidate_from(&mut self, index: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(index, |old| old.min(index)));
+        self.epoch = self.epoch.wrapping_add(1);
+        self.bump();
     }
 
     fn bump(&mut self) {

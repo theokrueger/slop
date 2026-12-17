@@ -444,6 +444,8 @@ pub(crate) struct McpView {
     pub(crate) selected: usize,
     pub(crate) detail: bool,
     pub(crate) scroll: usize,
+    /// The selected row when the tools picker is open.
+    pub(crate) tool_selection: Option<usize>,
     pub(crate) message: Option<String>,
     pub(crate) login: Option<McpLogin>,
     pub(crate) add: Option<McpAddForm>,
@@ -456,6 +458,7 @@ impl McpView {
             selected: 0,
             detail: false,
             scroll: 0,
+            tool_selection: None,
             message: None,
             login: None,
             add: None,
@@ -466,6 +469,7 @@ impl McpView {
 
     pub(crate) fn reload(&mut self, data_dir: &Path, cwd: &Path) {
         let selected_name = self.selected().map(|status| status.name.clone());
+        let selected_tool_name = self.selected_tool().map(|tool| tool.name.clone());
         self.snapshot = mcp::snapshot(data_dir, cwd);
         self.snapshot.servers.sort_by(|left, right| {
             left.state
@@ -481,15 +485,44 @@ impl McpView {
                 .position(|status| status.name == name)
         {
             self.selected = index;
+            if let Some(selection) = self.tool_selection {
+                let tools = self.tools();
+                self.tool_selection = Some(
+                    selected_tool_name
+                        .and_then(|name| tools.iter().position(|tool| tool.name == name))
+                        .unwrap_or_else(|| selection.min(tools.len().saturating_sub(1))),
+                );
+            }
             return;
         }
         self.selected = self
             .selected
             .min(self.snapshot.servers.len().saturating_sub(1));
+        self.tool_selection = None;
     }
 
-    pub(crate) fn selected(&self) -> Option<&crate::mcp::ServerStatus> {
+    pub(crate) fn selected(&self) -> Option<&mcp::ServerStatus> {
         self.snapshot.servers.get(self.selected)
+    }
+
+    fn tools(&self) -> &[mcp::ToolStatus] {
+        self.selected().map_or(&[], |status| &status.tools)
+    }
+
+    fn selected_tool(&self) -> Option<&mcp::ToolStatus> {
+        self.tools().get(self.tool_selection?)
+    }
+
+    fn move_tool_selection(&mut self, forward: bool, step: usize) {
+        if let Some(selection) = self.tool_selection {
+            self.tool_selection = Some(if forward {
+                selection
+                    .saturating_add(step)
+                    .min(self.tools().len().saturating_sub(1))
+            } else {
+                selection.saturating_sub(step)
+            });
+        }
     }
 
     fn select(&mut self, forward: bool) {
@@ -533,7 +566,6 @@ pub struct App {
     pub(crate) chat_layout: crate::ui::ChatLayout,
     pub(crate) chat_area: Rect,
     pub(crate) chat_visible_start: usize,
-    pub(crate) user_prompt_rows: Vec<usize>,
     pub(crate) chat_selection: Option<ChatSelection>,
     pub(crate) selected_text: Option<String>,
     harness: Box<dyn Harness>,
@@ -541,11 +573,11 @@ pub struct App {
     pub(crate) menu: Option<Menu>,
     pub(crate) menu_key: Option<(String, usize)>,
     command_menu: bool,
+    pub(crate) model_picker_open: bool,
     command_menu_draft: Option<(String, usize)>,
     placeholder_fill: Option<PlaceholderFill>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<String>,
-    pub(crate) completion_root: PathBuf,
     pub(crate) provider_view: Option<ProviderView>,
     pub(crate) mcp_view: Option<McpView>,
     mcp_refresh: Option<Receiver<Result<String, String>>>,
@@ -564,8 +596,6 @@ pub struct App {
     focused: bool,
     cursor_blink: bool,
     spinner_frame: usize,
-    stream_text: String,
-    stream_thinking: String,
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
     cache_baseline: Option<CacheBaseline>,
@@ -604,7 +634,6 @@ impl App {
             chat_layout: crate::ui::ChatLayout::default(),
             chat_area: Rect::ZERO,
             chat_visible_start: 0,
-            user_prompt_rows: Vec::new(),
             chat_selection: None,
             selected_text: None,
             harness,
@@ -612,11 +641,11 @@ impl App {
             menu: None,
             menu_key: None,
             command_menu: false,
+            model_picker_open: false,
             command_menu_draft: None,
             placeholder_fill: None,
             prompt_history_index: None,
             prompt_history_draft: None,
-            completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             provider_view: None,
             mcp_view: None,
             mcp_refresh: None,
@@ -637,8 +666,6 @@ impl App {
             focused: true,
             cursor_blink: true,
             spinner_frame: 0,
-            stream_text: String::new(),
-            stream_thinking: String::new(),
             stream_text_index: None,
             stream_thinking_index: None,
             cache_baseline: None,
@@ -761,9 +788,18 @@ impl App {
             }
         }
         if let Some(items) = self.harness.poll_response() {
-            self.finish_streaming();
-            self.steer_queue.clear();
-            self.follow_up_queue.clear();
+            if items
+                .iter()
+                .any(|item| matches!(item, ChatItem::Error { .. }))
+            {
+                self.commit_partial_stream(&items);
+                self.abort_live_tools();
+                self.restore_queued_drafts();
+            } else {
+                self.finish_streaming();
+                self.steer_queue.clear();
+                self.follow_up_queue.clear();
+            }
             let assistant_replied = items
                 .iter()
                 .any(|item| matches!(item, ChatItem::Assistant(text) if !text.trim().is_empty()));
@@ -789,39 +825,36 @@ impl App {
     }
 
     fn append_stream_delta(&mut self, delta: &str) {
-        self.stream_text.push_str(delta);
-        let item = ChatItem::Assistant(self.stream_text.clone());
-        if let Some(index) = self
-            .stream_text_index
-            .filter(|index| *index < self.chat.len())
+        if let Some(index) = self.stream_text_index
+            && let Some(ChatItem::Assistant(_)) = self.chat.get(index)
         {
-            self.chat.replace_at(index, item);
+            self.chat.update_at(index, |item| {
+                if let ChatItem::Assistant(text) = item {
+                    text.push_str(delta);
+                }
+            });
         } else {
             self.stream_text_index = Some(self.chat.len());
-            self.chat.push(item);
+            self.chat.push(ChatItem::Assistant(delta.to_owned()));
         }
         self.clear_selection();
-        if self.chat_scroll.offset() == 0 {
-            self.chat_scroll.scroll_to_bottom();
-        }
     }
 
     fn append_stream_thinking(&mut self, delta: &str) {
-        self.stream_thinking.push_str(delta);
-        let item = ChatItem::Thinking(crate::chat::Thinking::new(self.stream_thinking.clone()));
-        if let Some(index) = self
-            .stream_thinking_index
-            .filter(|index| *index < self.chat.len())
+        if let Some(index) = self.stream_thinking_index
+            && let Some(ChatItem::Thinking(_)) = self.chat.get(index)
         {
-            self.chat.replace_at(index, item);
+            self.chat.update_at(index, |item| {
+                if let ChatItem::Thinking(thinking) = item {
+                    thinking.text.push_str(delta);
+                }
+            });
         } else {
             self.stream_thinking_index = Some(self.chat.len());
-            self.chat.push(item);
+            self.chat
+                .push(ChatItem::Thinking(crate::chat::Thinking::new(delta)));
         }
         self.clear_selection();
-        if self.chat_scroll.offset() == 0 {
-            self.chat_scroll.scroll_to_bottom();
-        }
     }
 
     /// Mark every still-running tool failed and persist its partial output.
@@ -904,90 +937,38 @@ impl App {
     }
 
     fn tick_live_tool(&mut self) {
-        if self.live_tools.is_empty() {
-            return;
-        }
-        let running = self
-            .live_tools
-            .iter()
-            .map(|(id, started)| (id.clone(), started.elapsed()))
-            .collect::<Vec<_>>();
-        for (id, elapsed) in running {
-            let Some(index) = self.chat.iter().position(
-                |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == &id),
+        for (id, started) in &self.live_tools {
+            let Some(index) = self.chat.iter().rposition(
+                |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id),
             ) else {
                 continue;
             };
-            let Some(ChatItem::ToolCall {
-                id,
-                name,
-                arguments,
-                result,
-                images,
-                is_error,
-                mut timing,
-            }) = self.chat.get(index).cloned()
-            else {
-                continue;
-            };
-            if timing.current == elapsed {
-                continue;
-            }
-            timing.current = elapsed;
-            self.chat.replace_at(
-                index,
-                ChatItem::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    result,
-                    images,
-                    is_error,
-                    timing,
-                },
-            );
+            let elapsed = started.elapsed();
+            self.chat.update_at(index, |item| {
+                if let ChatItem::ToolCall { timing, .. } = item {
+                    timing.current = elapsed;
+                }
+            });
         }
     }
 
     fn update_live_tool(&mut self, live_id: &str, delta: &str) {
-        let Some(index) = self.chat.iter().position(
+        let Some(index) = self.chat.iter().rposition(
             |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == live_id),
         ) else {
             return;
         };
-        let Some(ChatItem::ToolCall {
-            id,
-            name,
-            arguments,
-            mut result,
-            images,
-            is_error,
-            mut timing,
-        }) = self.chat.get(index).cloned()
-        else {
-            return;
-        };
-        if let Some(started) = self.live_tools.get(live_id) {
-            timing.current = started.elapsed();
-        }
-        result.push_str(delta);
-        trim_live_tool_output(&mut result);
-        self.chat.replace_at(
-            index,
-            ChatItem::ToolCall {
-                id,
-                name,
-                arguments,
-                result,
-                images,
-                is_error,
-                timing,
-            },
-        );
+        let elapsed = self.live_tools.get(live_id).map(Instant::elapsed);
+        self.chat.update_at(index, |item| {
+            if let ChatItem::ToolCall { result, timing, .. } = item {
+                if let Some(elapsed) = elapsed {
+                    timing.current = elapsed;
+                }
+                result.push_str(delta);
+                trim_live_tool_output(result);
+            }
+        });
         self.clear_selection();
-        if self.chat_scroll.offset() == 0 {
-            self.chat_scroll.scroll_to_bottom();
-        }
     }
 
     fn complete_live_tool(&mut self, item: ChatItem) {
@@ -1018,17 +999,47 @@ impl App {
     }
 
     fn finish_streaming(&mut self) {
-        let mut previews = [
-            self.stream_text_index.take(),
+        self.take_streaming();
+    }
+
+    fn take_streaming(&mut self) -> [Option<ChatItem>; 2] {
+        let mut indexes = [
             self.stream_thinking_index.take(),
+            self.stream_text_index.take(),
         ];
-        previews.sort_by_key(|index| std::cmp::Reverse(*index));
-        for index in previews.into_iter().flatten() {
-            self.chat.remove(index);
+        let mut removal_order = [0, 1];
+        removal_order.sort_by_key(|&slot| std::cmp::Reverse(indexes[slot]));
+        let mut items = [None, None];
+        for slot in removal_order {
+            items[slot] = indexes[slot]
+                .take()
+                .and_then(|index| self.chat.remove(index));
         }
-        self.stream_text.clear();
-        self.stream_thinking.clear();
         self.clear_selection();
+        items
+    }
+
+    fn commit_partial_stream(&mut self, completed: &[ChatItem]) {
+        for item in self.take_streaming().into_iter().flatten() {
+            let missing = match &item {
+                ChatItem::Thinking(thinking) => {
+                    !thinking.text.trim().is_empty()
+                        && !completed
+                            .iter()
+                            .any(|item| matches!(item, ChatItem::Thinking(_)))
+                }
+                ChatItem::Assistant(text) => {
+                    !text.trim().is_empty()
+                        && !completed
+                            .iter()
+                            .any(|item| matches!(item, ChatItem::Assistant(_)))
+                }
+                _ => false,
+            };
+            if missing {
+                self.push_chat(item);
+            }
+        }
     }
 
     pub fn poll_compaction(&mut self) {
@@ -1409,6 +1420,42 @@ impl App {
         }
     }
 
+    fn handle_mcp_tools_key(&mut self, key: KeyEvent) {
+        let Some(view) = &mut self.mcp_view else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => view.tool_selection = None,
+            KeyCode::Up => view.move_tool_selection(false, 1),
+            KeyCode::Down => view.move_tool_selection(true, 1),
+            KeyCode::PageUp => view.move_tool_selection(false, 5),
+            KeyCode::PageDown => view.move_tool_selection(true, 5),
+            KeyCode::Home => view.tool_selection = Some(0),
+            KeyCode::End => view.tool_selection = Some(view.tools().len().saturating_sub(1)),
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let Some((status, tool)) = view.selected().zip(view.selected_tool()) else {
+                    return;
+                };
+                let data_dir = &self.provider_data_dir;
+                let cwd = self.session.cwd();
+                let message =
+                    match mcp::cycle_tool_exposure(data_dir, cwd, &status.name, &tool.name) {
+                        Ok(exposure) => {
+                            format!("Tool {} exposure: {}", tool.name, exposure.as_str())
+                        }
+                        Err(error) => format!("Could not change tool exposure: {error:#}"),
+                    };
+                view.reload(data_dir, cwd);
+                view.message = Some(message);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_mcp_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.mcp_signin.is_some() {
@@ -1433,6 +1480,18 @@ impl App {
             self.handle_mcp_login_key(key);
             return;
         }
+        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.mcp_view = None;
+            return;
+        }
+        if self
+            .mcp_view
+            .as_ref()
+            .is_some_and(|view| view.tool_selection.is_some())
+        {
+            self.handle_mcp_tools_key(key);
+            return;
+        }
         let data_dir = self.provider_data_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let detail = self.mcp_view.as_ref().is_some_and(|view| view.detail);
@@ -1448,8 +1507,13 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mcp_view = None;
+            KeyCode::Char('t') if detail && key.modifiers.is_empty() => {
+                if let Some(view) = self.mcp_view.as_mut()
+                    && view.selected().is_some()
+                {
+                    view.tool_selection = Some(0);
+                    view.message = None;
+                }
                 return;
             }
             KeyCode::Up => {
@@ -1560,8 +1624,10 @@ impl App {
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 message = Some(match mcp::cycle_exposure(&data_dir, &cwd, &status.name) {
-                    Ok(exposure) => format!("{} exposure: {}", status.name, exposure.as_str()),
-                    Err(error) => format!("Could not change exposure: {error:#}"),
+                    Ok(exposure) => {
+                        format!("{} server exposure: {}", status.name, exposure.as_str())
+                    }
+                    Err(error) => format!("Could not change server exposure: {error:#}"),
                 });
             }
             KeyCode::Char('l') => {
@@ -1789,10 +1855,12 @@ impl App {
         let items = session.chat_items_with_context();
         let model = session.model();
         let thinking = session.thinking_level();
+        if self.session.cwd() != session.cwd() {
+            self.status.directory = project_label(session.cwd());
+            self.menu_key = None;
+        }
         self.session = session;
         self.session_view = None;
-        self.stream_text.clear();
-        self.stream_thinking.clear();
         self.stream_text_index = None;
         self.stream_thinking_index = None;
         self.chat = ChatLog::from_items(items);
@@ -1872,6 +1940,16 @@ impl App {
     }
 
     pub fn open_session_picker(&mut self, all: bool) {
+        if !self.session.is_persisted() {
+            self.push_chat(ChatItem::System {
+                name: "session".into(),
+                params: "resume".into(),
+                body: "Saved sessions are unavailable in --no-session mode.".into(),
+                timing: Timing::new(0, 0),
+            });
+            self.follow_bottom();
+            return;
+        }
         let cwd = self.session.cwd().to_owned();
         let custom = self.session.custom_session_dir().map(Path::to_owned);
         self.session_view = Some(SessionView::open(
@@ -1945,17 +2023,56 @@ impl App {
         self.follow_bottom();
     }
 
+    pub(crate) fn queued_message_count(&self) -> usize {
+        self.steer_queue.len() + self.follow_up_queue.len()
+    }
+
     /// Queued messages in display order, with their queue labels.
-    pub(crate) fn queued_messages(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn queued_messages(&self) -> Vec<(&'static str, &str)> {
         self.steer_queue
             .iter()
-            .map(|text| ("Steering", text.clone()))
+            .map(|text| ("Steering", text.as_str()))
             .chain(
                 self.follow_up_queue
                     .iter()
-                    .map(|text| ("Follow-up", text.clone())),
+                    .map(|text| ("Follow-up", text.as_str())),
             )
             .collect()
+    }
+
+    fn restore_queued_drafts(&mut self) {
+        if self.queued_message_count() == 0 {
+            return;
+        }
+        let mut draft = String::new();
+        for text in self
+            .steer_queue
+            .drain(..)
+            .chain(self.follow_up_queue.drain(..))
+        {
+            if !draft.is_empty() {
+                draft.push('\n');
+            }
+            draft.push_str(&text);
+        }
+        if self.command_menu || self.model_picker_open || self.command_menu_draft.is_some() {
+            let cursor = if let Some((previous, cursor)) = self.command_menu_draft.take() {
+                let offset = draft.len() + 1;
+                draft.push('\n');
+                draft.push_str(&previous);
+                offset + cursor
+            } else {
+                draft.len()
+            };
+            self.command_menu_draft = Some((draft, cursor));
+        } else {
+            if !self.editor.is_empty() {
+                draft.push('\n');
+                draft.push_str(self.editor.text());
+            }
+            self.editor.set_text(&draft);
+            self.reset_prompt_history();
+        }
     }
 
     /// Move the editor contents into one of the mid-run queues.
@@ -1964,9 +2081,6 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        self.reset_prompt_history();
-        self.clear_selection();
-        self.editor.clear();
         let queued = match kind {
             QueueKind::Steer => self.harness.steer(&text),
             QueueKind::FollowUp => self.harness.follow_up(&text),
@@ -1975,12 +2089,15 @@ impl App {
             self.push_chat(ChatItem::System {
                 name: "queue".into(),
                 params: String::new(),
-                body: "Could not queue the message.".into(),
+                body: "Could not queue the message. The draft is still in the prompt.".into(),
                 timing: Timing::new(0, 0),
             });
             self.chat_scroll.scroll_to_bottom();
             return;
         }
+        self.reset_prompt_history();
+        self.clear_selection();
+        self.editor.clear();
         match kind {
             QueueKind::Steer => self.steer_queue.push_back(text),
             QueueKind::FollowUp => self.follow_up_queue.push_back(text),
@@ -2371,6 +2488,10 @@ impl App {
             queue.remove(index);
         }
 
+        if self.command_menu || self.model_picker_open {
+            self.close_menu();
+            self.restore_command_draft();
+        }
         let existing = self.editor.text().to_owned();
         let cursor = text.len();
         let combined = if existing.is_empty() {
@@ -2670,9 +2791,7 @@ impl App {
         } else {
             model.name.clone()
         };
-        if let Some(context) = model.context_window {
-            self.status.context_limit = context;
-        }
+        self.status.context_limit = model.context_window.unwrap_or_default();
         let levels = thinking_levels(&model);
         if !levels
             .iter()
@@ -2742,6 +2861,17 @@ impl App {
             return;
         };
 
+        if let Err(error) = Config::set_default_model_at(&self.config_path, &provider, &id) {
+            self.push_chat(ChatItem::Error {
+                source: "models".into(),
+                body: format!("Could not save default model: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+            self.follow_bottom();
+            self.clear_selection();
+            return;
+        }
+
         let model = self
             .model_choices
             .iter()
@@ -2763,45 +2893,30 @@ impl App {
                 apis: std::collections::BTreeMap::new(),
                 input: Vec::new(),
             });
-        self.default_model = Some((provider.clone(), id.clone()));
+        self.default_model = Some((provider, id.clone()));
         self.select_model(model);
-        self.editor.clear();
-        self.model_choices.clear();
         self.close_menu();
-
-        let (item, scroll) = match Config::set_default_model_at(&self.config_path, &provider, &id) {
-            Ok(()) => (
-                ChatItem::System {
-                    name: "models".into(),
-                    params: id.clone(),
-                    body: format!("Default model set to {name} ({provider_name}/{id})."),
-                    timing: Timing::new(0, 0),
-                },
-                true,
-            ),
-            Err(error) => (
-                ChatItem::Error {
-                    source: "models".into(),
-                    body: format!("Could not save default model: {error:#}"),
-                    timing: Timing::new(0, 0),
-                },
-                true,
-            ),
-        };
-        self.push_chat(item);
-        if scroll {
-            self.follow_bottom();
-            self.clear_selection();
-        }
+        self.push_chat(ChatItem::System {
+            name: "models".into(),
+            params: id.clone(),
+            body: format!("Default model set to {name} ({provider_name}/{id})."),
+            timing: Timing::new(0, 0),
+        });
+        self.follow_bottom();
+        self.clear_selection();
     }
 
     pub(crate) fn sync_menu(&mut self) {
-        let key = (self.editor.text().to_owned(), self.editor.cursor());
-        if self.menu_key.as_ref() == Some(&key) {
-            return;
-        }
         let text = self.editor.text();
         let cursor = self.editor.cursor();
+        if self
+            .menu_key
+            .as_ref()
+            .is_some_and(|(previous, offset)| previous == text && *offset == cursor)
+        {
+            return;
+        }
+        let key = (text.to_owned(), cursor);
         if let Some(fill) = &self.placeholder_fill {
             if placeholder_matches(text, cursor, fill.command) {
                 self.menu = Some(Menu::placeholder_argument(
@@ -2816,10 +2931,10 @@ impl App {
         }
         self.menu = if self.command_menu {
             Menu::commands(text)
-        } else if let Some(query) = models_query(text, cursor) {
+        } else if self.model_picker_open {
             Menu::models_with_visibility(
                 &self.model_choices,
-                query,
+                models_query(text, cursor).unwrap_or(&text[..cursor]),
                 self.default_model_reference(),
                 &self.model_visibility,
                 self.show_hidden_models,
@@ -2829,23 +2944,22 @@ impl App {
             // command is followed by a space, show its argument tree.
             Menu::slash(text, cursor)
         } else {
-            Menu::build(text, cursor, &self.completion_root)
+            Menu::build(text, cursor, self.session.cwd())
         };
         self.menu_key = Some(key);
     }
 
     fn close_menu(&mut self) {
         self.placeholder_fill = None;
-        let restore_draft = self.command_menu_draft.is_some()
-            && !self.command_menu
-            && self
-                .menu
-                .as_ref()
-                .is_some_and(|menu| menu.kind == MenuKind::Models);
+        let closing_model_picker = std::mem::take(&mut self.model_picker_open);
+        if closing_model_picker {
+            self.model_choices.clear();
+            self.editor.clear();
+        }
         self.menu = None;
         self.command_menu = false;
         self.menu_key = Some((self.editor.text().to_owned(), self.editor.cursor()));
-        if restore_draft {
+        if closing_model_picker {
             self.restore_command_draft();
         }
     }
@@ -2859,6 +2973,9 @@ impl App {
     }
 
     fn toggle_command_menu(&mut self) {
+        if self.model_picker_open {
+            self.close_menu();
+        }
         if self.command_menu {
             self.close_menu();
             self.restore_command_draft();
@@ -2956,7 +3073,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc {
-            if self.menu.is_some() || self.command_menu {
+            if self.menu.is_some() || self.command_menu || self.model_picker_open {
                 let was_command_menu = self.command_menu;
                 self.close_menu();
                 if was_command_menu {
@@ -2968,7 +3085,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.menu.is_some() || self.command_menu {
+            if self.menu.is_some() || self.command_menu || self.model_picker_open {
                 let was_command_menu = self.command_menu;
                 self.close_menu();
                 if was_command_menu {
@@ -2978,7 +3095,11 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.cancel();
+            if self.model_picker_open {
+                self.close_menu();
+            } else {
+                self.cancel();
+            }
             return;
         }
         if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::ALT) {
@@ -2987,14 +3108,14 @@ impl App {
         }
         if key.code == KeyCode::Char('h')
             && key.modifiers.contains(KeyModifiers::CONTROL)
-            && models_query(self.editor.text(), self.editor.cursor()).is_some()
+            && self.model_picker_open
         {
             self.toggle_selected_model_visibility();
             return;
         }
         if key.code == KeyCode::Char('h')
             && key.modifiers.contains(KeyModifiers::ALT)
-            && models_query(self.editor.text(), self.editor.cursor()).is_some()
+            && self.model_picker_open
         {
             self.show_hidden_models = !self.show_hidden_models;
             self.rebuild_menu_preserving_selection();
@@ -3078,7 +3199,7 @@ impl App {
                 self.reset_prompt_history();
                 self.editor.newline();
             }
-            KeyCode::Enter if self.menu.is_some() => {
+            KeyCode::Enter if self.menu.is_some() || self.model_picker_open => {
                 self.accept_menu();
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -3308,7 +3429,9 @@ impl App {
         };
         for _ in 0..MOUSE_SCROLL_LINES {
             if let Some(view) = &mut self.mcp_view {
-                if view.detail {
+                if view.tool_selection.is_some() {
+                    view.move_tool_selection(forward, 1);
+                } else if view.detail {
                     if forward {
                         view.scroll = view.scroll.saturating_add(1);
                     } else {
@@ -3339,15 +3462,13 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll_chat_down(MOUSE_SCROLL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selected_text = None;
-                self.tool_click_candidate = self
-                    .position_from_mouse(mouse.column, mouse.row)
-                    .and_then(|position| crate::ui::tool_index_at_row(self, position.row));
-                self.chat_selection = if self.chat_contains(mouse.column, mouse.row) {
-                    self.position_from_mouse(mouse.column, mouse.row)
-                        .map(ChatSelection::new)
-                } else {
-                    None
-                };
+                let position = self
+                    .chat_contains(mouse.column, mouse.row)
+                    .then(|| self.position_from_mouse(mouse.column, mouse.row))
+                    .flatten();
+                self.tool_click_candidate =
+                    position.and_then(|position| crate::ui::tool_index_at_row(self, position.row));
+                self.chat_selection = position.map(ChatSelection::new);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(position) = self.position_from_mouse(mouse.column, mouse.row)
@@ -3366,7 +3487,9 @@ impl App {
                     .is_none_or(ChatSelection::is_empty);
                 if empty_click {
                     self.chat_selection = None;
-                    if let Some(index) = self.tool_click_candidate.take() {
+                    if let Some(index) = self.tool_click_candidate.take()
+                        && self.chat_contains(mouse.column, mouse.row)
+                    {
                         self.toggle_tool_expansion(index);
                     }
                 } else {
@@ -3581,7 +3704,11 @@ impl App {
             KeyCode::Enter => {
                 if let Some(info) = view.selected().cloned() {
                     if info.archived {
-                        let archive_cwd = PathBuf::from(&info.cwd);
+                        let archive_cwd = if info.cwd == cwd.to_string_lossy() {
+                            cwd.clone()
+                        } else {
+                            PathBuf::from(&info.cwd)
+                        };
                         let restore_custom = if archive_cwd == cwd {
                             custom.as_deref()
                         } else {
@@ -3593,8 +3720,13 @@ impl App {
                             restore_custom,
                             &data_dir,
                         )
-                        .and_then(|path| SessionManager::open(&path, restore_custom))
-                        {
+                        .and_then(|path| {
+                            SessionManager::open_with_fallback_cwd(
+                                &path,
+                                restore_custom,
+                                &archive_cwd,
+                            )
+                        }) {
                             Ok(session) => {
                                 self.install_session(session);
                                 return;
@@ -3604,7 +3736,11 @@ impl App {
                             }
                         }
                     } else {
-                        match SessionManager::open(&info.path, custom.as_deref()) {
+                        match SessionManager::open_with_fallback_cwd(
+                            &info.path,
+                            custom.as_deref(),
+                            &cwd,
+                        ) {
                             Ok(session) => {
                                 self.install_session(session);
                                 return;
@@ -3887,21 +4023,12 @@ impl App {
         if !self.editor.is_empty() {
             self.editor.clear();
         } else if self.harness.is_running() {
-            let text = self.stream_text.clone();
-            let thinking = self.stream_thinking.clone();
             self.harness.cancel();
-            self.finish_streaming();
+            self.commit_partial_stream(&[]);
             self.tps.start_message();
-            self.steer_queue.clear();
-            self.follow_up_queue.clear();
+            self.restore_queued_drafts();
             self.pause_goal_after_interrupt();
             self.abort_live_tools();
-            if !thinking.trim().is_empty() {
-                self.push_chat(ChatItem::Thinking(crate::chat::Thinking::new(thinking)));
-            }
-            if !text.trim().is_empty() {
-                self.push_chat(ChatItem::Assistant(text));
-            }
             self.push_chat(ChatItem::Error {
                 source: "aborted".into(),
                 body: "Request aborted.".into(),
@@ -4155,13 +4282,23 @@ impl App {
         append_space: bool,
         cursor_back: usize,
     ) {
+        let text = self.editor.text();
+        let mut end = self.editor.cursor();
+        // Directory completion leaves the cursor inside the quotes. Consume
+        // the closing quote when completing the next path component.
+        if text[start..].starts_with("@\"") && text[end..].starts_with('"') {
+            end += 1;
+        }
         let mut insertion = value.to_owned();
         if append_space {
+            if text[end..].starts_with(' ') {
+                end += 1;
+            }
             insertion.push(' ');
         }
         let cursor = start + insertion.len().saturating_sub(cursor_back);
         self.reset_prompt_history();
-        self.editor.replace_before_cursor(start, &insertion);
+        self.editor.replace_range(start..end, &insertion);
         self.editor.set_cursor(cursor);
         self.menu = None;
         self.menu_key = None;
@@ -4199,8 +4336,6 @@ impl App {
                 input: Vec::new(),
             });
         self.select_model(model);
-        self.editor.clear();
-        self.model_choices.clear();
         self.close_menu();
     }
 
@@ -4292,7 +4427,6 @@ impl App {
         self.goal_pending_continuation = None;
         self.goal_last_turn_used_tools = false;
         self.status.state = SessionState::Working;
-        let history = self.chat.to_vec();
         let model = self.current_model.clone();
         let session_id = self.session.id().to_owned();
         let session_file = self.session.file().map(Path::to_owned);
@@ -4305,7 +4439,7 @@ impl App {
             .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, model.as_ref()));
         let responses = self.harness.submit_with_context(HarnessContext {
             prompt,
-            history: &history,
+            history: &self.chat,
             model: model.as_ref(),
             session_id: &session_id,
             session_file: session_file.as_deref(),
@@ -4527,6 +4661,21 @@ fn command_invocation(name: &str, input: &str) -> String {
         format!("/{name}")
     } else {
         format!("/{name} {args}")
+    }
+}
+
+pub fn project_label(directory: &Path) -> String {
+    let mut names = directory
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        });
+    match (names.next(), names.next()) {
+        (Some(last), Some(parent)) => format!("{parent}/{last}"),
+        (Some(last), None) => last.into_owned(),
+        _ => directory.display().to_string(),
     }
 }
 
@@ -5017,9 +5166,9 @@ mod tests {
         assert_eq!(
             app.queued_messages(),
             vec![
-                ("Steering", "steer one".to_owned()),
-                ("Steering", "steer two".to_owned()),
-                ("Follow-up", "later".to_owned()),
+                ("Steering", "steer one"),
+                ("Steering", "steer two"),
+                ("Follow-up", "later"),
             ]
         );
         let log = log.lock().unwrap();
@@ -5598,7 +5747,7 @@ mod tests {
         std::fs::write(directory.path().join("src/main.rs"), "").unwrap();
 
         let mut app = App::new("qw".into());
-        app.completion_root = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
         app.handle_event(Event::Paste("look at @src/ma".into()));
         app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.editor.text(), "look at @src/main.rs ");
@@ -6498,11 +6647,12 @@ mod tests {
     #[test]
     fn ctrl_c_closes_session_picker_even_while_renaming() {
         let directory = tempfile::tempdir().unwrap();
-        let mut saved = SessionManager::in_memory(directory.path());
-        saved
-            .append_message(ChatItem::User("saved prompt".into()))
-            .unwrap();
         let mut app = App::new("qw".into());
+        app.install_session(SessionManager::new(
+            directory.path(),
+            Some(directory.path()),
+            true,
+        ));
         app.open_session_picker(false);
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.session_view.is_none());
@@ -6513,7 +6663,6 @@ mod tests {
         app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.session_view.is_none());
         assert!(!app.should_quit());
-        drop(saved);
     }
 
     #[test]
@@ -6582,6 +6731,94 @@ mod tests {
         assert_eq!(saved.model.reference(), Some(("opencode-go", "alpha")));
         assert!(app.editor.is_empty());
         assert!(app.menu().is_none());
+    }
+
+    #[test]
+    fn failing_to_save_default_does_not_change_model_or_close_picker() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.config_path = data.path().to_owned(); // a directory cannot be read as TOML
+        run_command(&mut app, "models");
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.default_model_reference().is_none());
+        assert!(app.current_model().is_none());
+        assert!(app.model_picker_open);
+        assert!(app.menu().is_some());
+    }
+
+    #[test]
+    fn switching_to_a_model_without_context_metadata_clears_the_old_limit() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.set_configured_model("opencode-go", "alpha");
+        assert_eq!(app.status.context_limit, 128_000);
+        let mut model = app.current_model().unwrap().clone();
+        model.id = "beta".into();
+        model.context_window = None;
+        app.apply_model(model);
+        assert_eq!(app.status.context_limit, 0);
+    }
+
+    #[test]
+    fn recovering_queued_text_closes_the_model_picker_and_restores_the_draft() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            QueueKind::Steer,
+            "queued".to_owned(),
+        )]));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                pending,
+                ..QueueHarness::default()
+            }),
+        );
+        app.steer_queue.push_back("queued".into());
+        app.provider_data_dir = data.path().to_owned();
+        app.editor.set_text("draft");
+        run_command(&mut app, "models");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::ALT));
+
+        assert!(!app.model_picker_open);
+        assert_eq!(app.editor.text(), "queued\ndraft");
+        assert_eq!(app.queued_message_count(), 0);
+    }
+
+    #[test]
+    fn dismissing_the_model_picker_without_matches_restores_the_draft() {
+        let data = tempfile::tempdir().unwrap();
+        app_provider_catalog(data.path(), "alpha", Some(128_000));
+        for cancel in [
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = App::new("qw".into());
+            app.provider_data_dir = data.path().to_owned();
+            app.editor.set_text("draft prompt");
+            run_command(&mut app, "models");
+            app.handle_event(Event::Paste("no match".into()));
+            assert!(app.menu().is_none());
+            app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.editor.text(), "/models no match");
+            app.handle_event(cancel);
+            assert_eq!(app.editor.text(), "draft prompt");
+            assert!(app.tree_view.is_none());
+        }
+    }
+
+    #[test]
+    fn no_session_mode_cannot_open_the_saved_session_picker() {
+        let mut app = App::new("qw".into());
+        app.open_session_picker(false);
+        assert!(app.session_view.is_none());
+        assert!(
+            matches!(app.chat.last(), Some(ChatItem::System { body, .. }) if body.contains("--no-session"))
+        );
     }
 
     #[test]
@@ -6961,15 +7198,15 @@ mod tests {
         let view = app.mcp_view.as_ref().unwrap();
         assert_eq!(view.snapshot.servers.len(), 1);
         assert_eq!(view.snapshot.servers[0].name, "demo");
-        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Codemode);
+        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Direct);
 
         app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE));
         let view = app.mcp_view.as_ref().unwrap();
-        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Deferred);
-        assert!(view.message.as_deref().unwrap().contains("deferred"));
+        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Search);
+        assert!(view.message.as_deref().unwrap().contains("search"));
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(saved["mcpServers"]["demo"]["exposure"], "deferred");
+        assert_eq!(saved["mcpServers"]["demo"]["exposure"], "search");
 
         app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE));
         let view = app.mcp_view.as_ref().unwrap();
@@ -6987,6 +7224,101 @@ mod tests {
         assert!(app.mcp_view.is_none());
         app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(app.mcp_view.is_none());
+    }
+
+    #[test]
+    fn mcp_tools_picker_cycles_only_the_selected_tool() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let script = path.join("tools.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fixture", "version": "1"},
+        }
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}
+                            for name in ["find-doc", "read-doc", "render-doc"]]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#,
+        )
+        .unwrap();
+        let config = serde_json::json!({
+            "mcpServers": {
+                "picker-fixture": {
+                    "command": "python3",
+                    "args": [script],
+                    "toolExposure": {"find-*": "hidden"}
+                }
+            }
+        });
+        std::fs::write(path.join("mcp.json"), config.to_string()).unwrap();
+        mcp::connect_all(path, path);
+        // Disconnect before opening /mcp so the picker uses the discovered tool cache.
+        mcp::set_enabled(path, path, "picker-fixture", false).unwrap();
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = path.to_owned();
+        app.install_session(SessionManager::in_memory(path));
+        run_command(&mut app, "mcp");
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE));
+        for (code, expected) in [
+            (KeyCode::End, "render-doc"),
+            (KeyCode::Up, "read-doc"),
+            (KeyCode::Home, "find-doc"),
+            (KeyCode::PageDown, "render-doc"),
+            (KeyCode::PageUp, "find-doc"),
+            (KeyCode::Down, "read-doc"),
+        ] {
+            app.handle_event(key(code, KeyModifiers::NONE));
+            let tool = app.mcp_view.as_ref().unwrap().selected_tool().unwrap();
+            assert_eq!(tool.name, expected);
+        }
+        for (kind, expected) in [
+            (MouseEventKind::ScrollUp, "find-doc"),
+            (MouseEventKind::ScrollDown, "read-doc"),
+        ] {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let tool = app.mcp_view.as_ref().unwrap().selected_tool().unwrap();
+            assert_eq!(tool.name, expected);
+        }
+
+        for exposure in [
+            mcp::Exposure::Search,
+            mcp::Exposure::Hidden,
+            mcp::Exposure::Direct,
+        ] {
+            app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE));
+            let tool = app.mcp_view.as_ref().unwrap().selected_tool().unwrap();
+            assert_eq!(tool.name, "read-doc");
+            assert_eq!(tool.exposure, exposure);
+
+            let snapshot = mcp::snapshot(path, path);
+            let status = &snapshot.servers[0];
+            assert_eq!(status.exposure, mcp::Exposure::Direct);
+            assert_eq!(status.tools[0].exposure, mcp::Exposure::Hidden);
+            assert_eq!(status.tools[1].exposure, exposure);
+            assert_eq!(status.tools[2].exposure, mcp::Exposure::Direct);
+        }
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        let view = app.mcp_view.as_ref().unwrap();
+        assert!(view.detail);
+        assert!(view.tool_selection.is_none());
     }
 
     #[test]
@@ -7417,13 +7749,29 @@ mod tests {
     }
 
     #[test]
+    fn switching_projects_refreshes_file_completion_for_the_same_draft() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("query-old"), "").unwrap();
+        std::fs::write(second.path().join("query-new"), "").unwrap();
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(first.path()));
+        app.handle_event(Event::Paste("@query".into()));
+        assert_eq!(app.menu().unwrap().items[0].label, "query-old");
+        app.install_session(SessionManager::in_memory(second.path()));
+        app.sync_menu();
+        assert_eq!(app.menu().unwrap().items[0].label, "query-new");
+        assert_eq!(app.status.directory, project_label(second.path()));
+    }
+
+    #[test]
     fn at_mentions_open_a_file_menu_and_insert_the_path() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(directory.path().join("src")).unwrap();
         std::fs::write(directory.path().join("src/main.rs"), "").unwrap();
 
         let mut app = App::new("qw".into());
-        app.completion_root = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
         app.handle_event(Event::Paste("look at @src/ma".into()));
         app.sync_menu();
         let menu = app.menu().unwrap();
@@ -7833,6 +8181,54 @@ mod tests {
     }
 
     #[test]
+    fn provider_failure_preserves_partial_response_and_restores_queued_draft() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: [
+                    StreamUpdate::Thinking("thought".into()),
+                    StreamUpdate::Text("prefix".into()),
+                ]
+                .into(),
+                done: Some(vec![ChatItem::Error {
+                    source: "provider".into(),
+                    body: "Connection lost".into(),
+                    timing: Timing::new(0, 0),
+                }]),
+                running: true,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(std::path::Path::new(".")));
+        app.push_chat(ChatItem::User("prompt".into()));
+        app.steer_queue.push_back("keep this".into());
+        app.editor.set_text("existing draft");
+        app.poll_harness();
+
+        let persisted = app.session.chat_items();
+        assert!(
+            matches!(&persisted[1], ChatItem::Thinking(thinking) if thinking.text == "thought")
+        );
+        assert!(matches!(&persisted[2], ChatItem::Assistant(text) if text == "prefix"));
+        assert!(app.last_request_failed_or_aborted());
+        assert_eq!(app.editor.text(), "keep this\nexisting draft");
+    }
+
+    #[test]
+    fn rejected_queue_submission_leaves_editor_unchanged() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                running: true,
+                ..StreamHarness::default()
+            }),
+        );
+        app.editor.set_text("keep the exact draft  ");
+        app.queue_prompt(QueueKind::Steer);
+        assert_eq!(app.editor.text(), "keep the exact draft  ");
+        assert_eq!(app.queued_message_count(), 0);
+    }
+
+    #[test]
     fn streaming_previews_do_not_overwrite_or_remove_interleaved_items() {
         let mut app = App::new("qw".into());
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
@@ -7910,12 +8306,39 @@ mod tests {
     }
 
     #[test]
+    fn file_completion_advances_past_an_existing_separator() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("main.rs"), "").unwrap();
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.editor.set_text("use @ma please");
+        app.editor.set_cursor("use @ma".len());
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "use @main.rs please");
+        assert_eq!(app.editor.cursor(), "use @main.rs ".len());
+    }
+
+    #[test]
+    fn completing_a_file_inside_a_quoted_directory_keeps_one_closing_quote() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("my dir")).unwrap();
+        std::fs::write(directory.path().join("my dir/file.txt"), "").unwrap();
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.handle_event(Event::Paste("look at @my".into()));
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "look at @\"my dir/\"");
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "look at @\"my dir/file.txt\" ");
+    }
+
+    #[test]
     fn selecting_a_directory_immediately_continues_file_completion() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(directory.path().join("src/nested")).unwrap();
         std::fs::write(directory.path().join("src/nested/main.rs"), "").unwrap();
         let mut app = App::new("qw".into());
-        app.completion_root = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
         app.handle_event(Event::Paste("@sr".into()));
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
 

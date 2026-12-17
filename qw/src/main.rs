@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use qw::app::App;
+use qw::app::{App, project_label};
 use qw::config::{Config, InitConfigStatus};
 use qw::harness::LiveHarness;
 use qw::session::SessionManager;
@@ -58,18 +58,27 @@ fn main() -> Result<()> {
 
     let config = Config::load()?;
     let theme = Theme::from(&config);
-    let cwd = working_directory()?;
-    let custom_session_dir = cli.session_dir.as_deref();
+    let invocation = std::env::current_dir()?;
+    let cwd = working_directory(&invocation)?;
+    let session_dir = cli.session_dir.as_ref().map(|dir| invocation.join(dir));
+    let custom_session_dir = session_dir.as_deref();
     let session = if cli.no_session {
         SessionManager::in_memory(&cwd)
     } else if let Some(target) = cli.session.as_deref() {
-        SessionManager::resolve(&cwd, custom_session_dir, target)?
+        resolve_session(&invocation, &cwd, custom_session_dir, target)?
     } else if cli.continue_session {
         SessionManager::continue_recent(&cwd, custom_session_dir)?
     } else {
         SessionManager::new(&cwd, custom_session_dir, true)
     };
-    let mut app = App::with_harness(project_directory(), Box::new(LiveHarness::default()));
+    if cwd != invocation {
+        std::env::set_current_dir(&cwd)
+            .with_context(|| format!("failed to switch to workspace {}", cwd.display()))?;
+    }
+    let mut app = App::with_harness(
+        project_label(session.cwd()),
+        Box::new(LiveHarness::default()),
+    );
     app.install_session(session);
     if app.current_model().is_none()
         && let Some((provider, id)) = config.model.reference()
@@ -90,51 +99,65 @@ fn main() -> Result<()> {
     result
 }
 
-fn working_directory() -> Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
+fn resolve_session(
+    invocation: &Path,
+    cwd: &Path,
+    custom_dir: Option<&Path>,
+    target: &str,
+) -> Result<SessionManager> {
+    let path = Path::new(target);
+    let absolute = invocation.join(path);
+    if absolute.is_file() || path.is_absolute() || path.components().count() > 1 {
+        SessionManager::open_with_fallback_cwd(&absolute, custom_dir, cwd)
+    } else {
+        SessionManager::resolve(cwd, custom_dir, target)
+    }
+}
+
+fn working_directory(cwd: &Path) -> Result<PathBuf> {
     let home = directories::BaseDirs::new()
         .map(|directories| directories.home_dir().to_owned())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    let target = working_directory_for(&cwd, home.as_deref());
-    if target != cwd {
-        std::env::set_current_dir(target).with_context(|| {
-            format!(
-                "failed to switch working directory from {} to {}",
-                cwd.display(),
-                target.display()
-            )
-        })?;
-    }
-    Ok(target.to_owned())
-}
-
-fn working_directory_for<'a>(cwd: &'a Path, home: Option<&Path>) -> &'a Path {
-    if let Some(home) = home
-        && cwd == home
-        && home != Path::new("/")
-    {
-        Path::new("/tmp")
+    if home.as_deref() == Some(cwd) && cwd != Path::new("/") {
+        private_workspace(&qw::providers::default_data_dir())
     } else {
-        cwd
+        Ok(cwd.to_owned())
     }
 }
 
-fn project_directory() -> String {
-    std::env::current_dir()
-        .map(|directory| project_directory_from(&directory))
-        .unwrap_or_else(|_| "unknown".into())
-}
-
-fn project_directory_from(directory: &Path) -> String {
-    if directory == Path::new("/") {
-        return "/".into();
+fn private_workspace(data_dir: &Path) -> Result<PathBuf> {
+    let path = data_dir.join("workspace");
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data directory {}", data_dir.display()))?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    let components = directory.components().collect::<Vec<_>>();
-    components[components.len().saturating_sub(2)..]
-        .iter()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    if let Err(error) = builder.create(&path)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error)
+            .with_context(|| format!("failed to create workspace {}", path.display()));
+    }
+    let metadata = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("failed to inspect workspace {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "workspace is not a directory: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "workspace must be private: {}",
+            path.display()
+        );
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -143,21 +166,64 @@ mod tests {
 
     #[test]
     fn project_label_uses_the_last_two_directory_components() {
-        assert_eq!(
-            project_directory_from(Path::new("/home/me/code/slop/qw")),
-            "slop/qw"
-        );
+        assert_eq!(project_label(Path::new("/home/me/code/slop/qw")), "slop/qw");
+        assert_eq!(project_label(Path::new("/tmp")), "tmp");
+        assert_eq!(project_label(Path::new("/")), "/");
     }
 
     #[test]
-    fn moves_home_working_directory_to_tmp() {
-        let home = Path::new("/home/me");
-        assert_eq!(working_directory_for(home, Some(home)), Path::new("/tmp"));
-        let project = Path::new("/home/me/code");
-        assert_eq!(working_directory_for(project, Some(home)), project);
-        let root = Path::new("/");
-        assert_eq!(working_directory_for(root, Some(root)), root);
-        assert_eq!(working_directory_for(home, None), home);
+    fn creates_a_reusable_private_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let workspace = private_workspace(&data).unwrap();
+        assert_eq!(workspace, data.join("workspace"));
+        assert_eq!(private_workspace(&data).unwrap(), workspace);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(
+                workspace.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            std::fs::remove_dir(&workspace).unwrap();
+            symlink(directory.path(), &workspace).unwrap();
+            assert!(private_workspace(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn resolves_explicit_session_paths_relative_to_invocation_directory() {
+        let invocation = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = invocation.path().join("sessions");
+        let mut saved = SessionManager::new(invocation.path(), Some(&store), true);
+        saved
+            .append_message(qw::chat::ChatItem::User("draft".into()))
+            .unwrap();
+        let file = saved.file().unwrap();
+        let relative = file.strip_prefix(invocation.path()).unwrap();
+        let session = resolve_session(
+            invocation.path(),
+            workspace.path(),
+            None,
+            relative.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(session.file(), Some(file));
+    }
+
+    #[test]
+    fn explicit_session_without_a_stored_cwd_uses_the_workspace() {
+        let invocation = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            invocation.path().join("legacy.jsonl"),
+            r#"{"type":"session","version":1,"id":"legacy","timestamp":1,"cwd":""}"#,
+        )
+        .unwrap();
+        let session =
+            resolve_session(invocation.path(), workspace.path(), None, "legacy.jsonl").unwrap();
+        assert_eq!(session.cwd(), workspace.path());
     }
 
     #[test]

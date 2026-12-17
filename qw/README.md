@@ -42,17 +42,20 @@ disable an active or configured default model. Ctrl+U clears modal text input.
 server details and tool list, `a` opens the add-server form, `l` signs in to an
 OAuth server (showing the authorization URL and accepting a pasted redirect
 URL), `L` signs out, `e` enables or disables the server, `x` cycles its
-exposure (`codemode`, `deferred`, `direct`, `hidden`), `r` reconnects it, `R`
-reloads configuration and reconnects all enabled servers, and Esc or Ctrl+G
-closes the screen (Esc in details returns to the list; Esc while adding or
-signing in cancels that screen). The add form asks for a name, stdio or HTTP
-transport, user or project scope, the transport fields (`command`, `args`,
+default visibility (`direct`, `search`, `hidden`), `r` reconnects it, and `R`
+reloads configuration and reconnects all enabled servers. In server details,
+press `t` to open the tool picker, move with Up/Down, and press `x` to cycle
+only the selected tool's visibility. Esc goes back one screen; Ctrl+G closes
+`/mcp` (Esc while adding or signing in cancels that screen). The add form asks
+for a name, stdio or HTTP transport, user or project scope, the transport
+fields (`command`, `args`,
 `env`, `cwd` for stdio; `url`, `headers` for HTTP), and an optional
 description; `args` use shell-style quoting, and `env`/`headers` are comma
 separated `NAME=VALUE` pairs with optional quotes. Enter validates and adds the
 server to `mcp.json` (with `exposure: "direct"`), reloads the list, and starts
 connecting; errors stay in the form so fields can be fixed. Enabled-state,
-exposure, and added-server writes preserve unrelated content in the file.
+visibility, per-tool overrides, and added-server writes preserve unrelated
+content in the file.
 Enabled servers connect in the background at startup (running the standard
 `initialize` and `tools/list` discovery), when the screen opens, after a server
 is added, and before model requests; failures and servers needing sign-in are
@@ -116,6 +119,8 @@ Queued prompts are shown dim above the status bar, labeled `Steering:` or
 `Follow-up:`, and are appended to the chat only when the agent takes them.
 Alt+Up pulls the most recently queued message back into the prompt, prepended
 above whatever is already typed; press it repeatedly to recover the rest.
+If a run fails or is cancelled, queued messages that were not delivered return
+to the prompt as a draft.
 
 - **Enter**: submit the prompt; while the agent is running, add it to the
   steering queue, which is injected as a batch after the next assistant turn or
@@ -315,13 +320,25 @@ supported by qw), and `authServerMetadataUrl`.
 
 Each server tool is named `mcp__<server>__<tool>`, with characters other than
 letters, digits, and `_` replaced by `_`. Names are limited to 64 characters and
-colliding or overlong names get a deterministic hash suffix. `exposure` and
-`toolExposure` use pi's values (`codemode` default, `deferred`, `direct`,
-`hidden`) and `toolExposure` keys may be exact names or patterns with `*`.
-Because qw has no codemode or tool_search tool, every exposure except `hidden`
-is declared directly to the model, and `toolExposure` still hides individual
-tools. Tool results become text (images are shown as placeholders, binary
-resources are saved under `~/.local/share/qw/tool-output/`); text over 20 KB
+colliding names within a server and overlong names get a deterministic hash
+suffix. If names still collide across servers, neither tool is advertised.
+Set the server's `exposure` or override individual tools in `toolExposure` using their original
+server names. Exact names take precedence over `*` patterns.
+
+- `direct` (default): include the tool in the initial model request.
+- `search`: omit the tool initially. When connected servers offer searchable
+  tools, the model gets `tool_search` and can search by tool name, server name,
+  or description. Matches are added to the next request and stay available for
+  the rest of that run. Discovery does not execute the tools, and a new run
+  starts with no search results revealed.
+- `hidden`: omit the tool from declarations and search, and reject direct calls.
+
+Existing `codemode` settings are read as `direct`, while `deferred` and
+`codemode-deferred` are read as `search`. Newly enabled tools become available
+on the next run. Hiding a tool or disabling its server also stops it from being
+returned by search, declared in later requests, or invoked in an active run.
+Tool results
+become text (images are shown as placeholders, binary resources are saved under `~/.local/share/qw/tool-output/`); text over 20 KB
 keeps its start and end around a truncation marker and the full text is saved
 under the tool-output directory. MCP connections stay open across turns and a
 failed connection is retried on a later turn or with `/mcp`.
@@ -390,8 +407,9 @@ model changes, thinking levels, and session names are restored on resume. Branch
 points reuse the stored tree, so branching never rewrites earlier
 entries.
 
-If qw is started from the home directory, it switches its working directory to
-`/tmp` before resolving sessions or running tools.
+If qw is started from the home directory, it uses a private workspace under its
+data directory (`~/.local/share/qw/workspace` by default). Relative `--session`
+file paths and `--session-dir` still resolve from the directory you launched qw in.
 
 Startup flags:
 
@@ -399,7 +417,7 @@ Startup flags:
 - `--resume`, `-r`: open the session picker
 - `--session <path|id>`: open a session by file or full/partial id
 - `--session-dir <dir>`: override the session storage directory
-- `--no-session`: run without persisting
+- `--no-session`: run without persisting; `/resume` is unavailable
 
 ## Providers
 

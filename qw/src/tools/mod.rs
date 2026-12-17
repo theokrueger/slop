@@ -1,11 +1,14 @@
 //! Built-in model tools.
 
 mod bash;
+mod search;
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::mcp::{self, Exposure};
 use crate::providers::{ToolCall, ToolSpec};
 
 /// One model tool.
@@ -61,11 +64,130 @@ pub fn specs() -> Vec<ToolSpec> {
         .collect()
 }
 
-/// Built-in tools plus the tools of connected, enabled MCP servers.
+/// Built-in tools plus direct declarations from connected, enabled MCP servers.
+/// Run-scoped discovery is handled separately by `RunTools`.
 pub fn specs_for(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
     let mut specifications = specs();
     specifications.extend(crate::mcp::tool_specs(data_dir, cwd));
     specifications
+}
+
+/// The tool declarations for one model run. Search results add declarations to
+/// subsequent requests in the run without changing config or later runs.
+pub(crate) struct RunTools {
+    catalog: mcp::ToolCatalog,
+    revealed: HashSet<String>,
+    /// Model-facing names bind to an exact catalog entry and mode for each request.
+    declared: HashMap<String, (usize, Exposure)>,
+    search_declared: bool,
+}
+
+impl RunTools {
+    pub(crate) fn new(data_dir: &Path, cwd: &Path) -> Self {
+        Self::from_catalog(mcp::tool_catalog(data_dir, cwd))
+    }
+
+    fn from_catalog(catalog: mcp::ToolCatalog) -> Self {
+        Self {
+            catalog,
+            revealed: HashSet::new(),
+            declared: HashMap::new(),
+            search_declared: false,
+        }
+    }
+
+    pub(crate) fn specifications(&mut self, environment: &ToolEnvironment<'_>) -> Vec<ToolSpec> {
+        self.declared.clear();
+        self.search_declared = false;
+        let mut specs = specs();
+        if self.catalog.tools.is_empty() {
+            return specs;
+        }
+        let visibility = mcp::ToolVisibility::load(environment.data_dir, environment.cwd);
+        let mut revealed = Vec::new();
+        for (index, tool) in self.catalog.tools.iter().enumerate() {
+            let Some(exposure) = visibility.exposure(tool) else {
+                continue;
+            };
+            if tool.exposure == Exposure::Search && exposure == Exposure::Search {
+                self.search_declared = true;
+            }
+            let declarations = if tool.exposure == Exposure::Direct && exposure == Exposure::Direct
+            {
+                &mut specs
+            } else if exposure != Exposure::Hidden && self.revealed.contains(&tool.spec.name) {
+                &mut revealed
+            } else {
+                continue;
+            };
+            self.declared
+                .insert(tool.spec.name.clone(), (index, exposure));
+            declarations.push(tool.spec.clone());
+        }
+        if self.search_declared {
+            specs.push(search::spec());
+        }
+        specs.extend(revealed);
+        specs
+    }
+
+    fn activate_search_results(
+        &mut self,
+        arguments: &str,
+        environment: &ToolEnvironment<'_>,
+    ) -> ToolResult {
+        if !self.search_declared {
+            return error_result("Unknown tool: tool_search".to_owned());
+        }
+        let visibility = mcp::ToolVisibility::load(environment.data_dir, environment.cwd);
+        let searchable = self.catalog.tools.iter().filter_map(|tool| {
+            (tool.exposure == Exposure::Search
+                && visibility.exposure(tool) == Some(Exposure::Search))
+            .then_some(&tool.spec)
+        });
+        match search::find(arguments, searchable) {
+            Ok(matches) => {
+                self.revealed
+                    .extend(matches.iter().map(|tool| tool.name.clone()));
+                search::result(&matches)
+            }
+            Err(error) => error_result(error),
+        }
+    }
+
+    fn execute_mcp(
+        &self,
+        call: &ToolCall,
+        environment: &ToolEnvironment<'_>,
+        cancelled: &AtomicBool,
+    ) -> ToolResult {
+        if let Some(&(index, exposure)) = self.declared.get(&call.name) {
+            return mcp::execute_declared_tool(
+                &self.catalog.tools[index],
+                exposure,
+                &call.arguments,
+                environment,
+                Some(cancelled),
+            );
+        }
+        let hint = if self.search_declared {
+            " Use tool_search to discover available tools."
+        } else {
+            ""
+        };
+        error_result(format!(
+            "MCP tool {} was not declared for this request.{hint}",
+            call.name
+        ))
+    }
+}
+
+fn error_result(output: String) -> ToolResult {
+    ToolResult {
+        output,
+        images: Vec::new(),
+        is_error: true,
+    }
 }
 
 pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
@@ -75,6 +197,7 @@ pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult
 /// Execute a batch of calls in call order, grouping consecutive parallel-safe
 /// calls (up to the next unsafe call) so each parallel group runs concurrently.
 pub(crate) fn execute_batch(
+    tools: &mut RunTools,
     calls: &[ToolCall],
     environment: &ToolEnvironment<'_>,
     cancelled: &AtomicBool,
@@ -94,7 +217,18 @@ pub(crate) fn execute_batch(
         }
         if end == start {
             on_start(start);
-            let (result, elapsed) = run_one(calls, start, environment, cancelled, on_output);
+            let call = &calls[start];
+            let started = Instant::now();
+            let (result, elapsed) = if call.name == search::NAME {
+                // Results modify the revealed set, not this request's declarations.
+                let result = tools.activate_search_results(&call.arguments, environment);
+                (result, started.elapsed())
+            } else if call.name.starts_with("mcp__") {
+                let result = tools.execute_mcp(call, environment, cancelled);
+                (result, started.elapsed())
+            } else {
+                run_one(calls, start, environment, cancelled, on_output)
+            };
             on_complete(start, &result, elapsed);
             results.push((result, elapsed));
             start += 1;
@@ -214,11 +348,7 @@ fn execute_inner(
         None if call.name.starts_with("mcp__") => {
             crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
         }
-        None => ToolResult {
-            images: Vec::new(),
-            output: format!("Unknown tool: {}", call.name),
-            is_error: true,
-        },
+        None => error_result(format!("Unknown tool: {}", call.name)),
     }
 }
 
@@ -262,6 +392,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let started = Instant::now();
         let results = execute_batch(
+            &mut RunTools::from_catalog(crate::mcp::ToolCatalog::default()),
             calls,
             &environment,
             &cancelled,
@@ -338,6 +469,7 @@ mod tests {
         let start_order = std::sync::Arc::clone(&order);
         let complete_order = std::sync::Arc::clone(&order);
         execute_batch(
+            &mut RunTools::from_catalog(crate::mcp::ToolCatalog::default()),
             &calls,
             &environment,
             &cancelled,

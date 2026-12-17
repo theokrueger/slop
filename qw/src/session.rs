@@ -5,6 +5,7 @@
 //! lazily once it contains a user or assistant message, so opening and closing
 //! qw without chatting leaves no empty session behind.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -404,6 +405,17 @@ impl SessionManager {
     }
 
     pub fn open(path: &Path, custom_dir: Option<&Path>) -> Result<Self> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::open_with_fallback_cwd(path, custom_dir, &cwd)
+    }
+
+    /// Open a transcript using the caller's native cwd when the stored cwd is
+    /// absent or shares the same persisted representation.
+    pub fn open_with_fallback_cwd(
+        path: &Path,
+        custom_dir: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<Self> {
         let path = path.to_owned();
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read session {}", path.display()))?;
@@ -446,8 +458,8 @@ impl SessionManager {
             );
             entries.push(entry);
         }
-        let cwd = if header.cwd.is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        let cwd = if header.cwd.is_empty() || header.cwd == cwd.to_string_lossy() {
+            cwd.to_owned()
         } else {
             PathBuf::from(&header.cwd)
         };
@@ -470,7 +482,7 @@ impl SessionManager {
 
     pub fn continue_recent(cwd: &Path, custom_dir: Option<&Path>) -> Result<Self> {
         match most_recent(cwd, custom_dir)? {
-            Some(session) => Self::open(&session.path, custom_dir),
+            Some(session) => Self::open_with_fallback_cwd(&session.path, custom_dir, cwd),
             None => Ok(Self::new(cwd, custom_dir, true)),
         }
     }
@@ -478,7 +490,7 @@ impl SessionManager {
     pub fn resolve(cwd: &Path, custom_dir: Option<&Path>, target: &str) -> Result<Self> {
         let path = PathBuf::from(target);
         if path.is_file() {
-            return Self::open(&path, custom_dir);
+            return Self::open_with_fallback_cwd(&path, custom_dir, cwd);
         }
         let sessions = list(cwd, custom_dir, true)?;
         if let Some(session) = sessions
@@ -490,7 +502,7 @@ impl SessionManager {
                     .find(|session| session.id.starts_with(target))
             })
         {
-            return Self::open(&session.path, custom_dir);
+            return Self::open_with_fallback_cwd(&session.path, custom_dir, cwd);
         }
         anyhow::bail!("session not found: {target}")
     }
@@ -554,6 +566,7 @@ impl SessionManager {
             .into_iter()
             .filter_map(|entry| entry.message)
             .filter(|item| display || is_compaction_message(item))
+            .filter(|item| include_context || !item.is_tool_round_boundary())
             .collect()
     }
 
@@ -1015,8 +1028,10 @@ impl SessionManager {
                     images,
                     ..
                 } => {
+                    let argument_fence = markdown_fence(&arguments);
+                    let result_fence = markdown_fence(&result);
                     output.push_str(&format!(
-                        "## Tool: {name}\n\nArguments:\n\n```text\n{arguments}\n```\n\nResult:\n\n```text\n{result}\n```\n\n"
+                        "## Tool: {name}\n\nArguments:\n\n{argument_fence}text\n{arguments}\n{argument_fence}\n\nResult:\n\n{result_fence}text\n{result}\n{result_fence}\n\n"
                     ));
                     for (index, image) in images.iter().enumerate() {
                         output.push_str(&format!(
@@ -1201,11 +1216,9 @@ impl SessionManager {
     }
 
     fn append(&mut self, entry: SessionEntry) -> Result<()> {
-        let previous_leaf = self.leaf_id.clone();
-        let entry_id = entry.id.clone();
-        self.entries.push(entry.clone());
-        self.leaf_id = Some(entry_id.clone());
-        if let Err(error) = self.persist(entry) {
+        let previous_leaf = self.leaf_id.replace(entry.id.clone());
+        self.entries.push(entry);
+        if let Err(error) = self.persist() {
             self.entries.pop();
             self.leaf_id = previous_leaf;
             return Err(error);
@@ -1213,7 +1226,7 @@ impl SessionManager {
         Ok(())
     }
 
-    fn persist(&mut self, entry: SessionEntry) -> Result<()> {
+    fn persist(&mut self) -> Result<()> {
         if !self.persist {
             return Ok(());
         }
@@ -1222,33 +1235,40 @@ impl SessionManager {
             if !self.has_conversation() {
                 return Ok(());
             }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            let parent = path
+                .parent()
+                .context("session path has no parent directory")?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)
+                .with_context(|| format!("failed to stage session in {}", parent.display()))?;
+            {
+                let mut writer = std::io::BufWriter::new(&mut temporary);
+                write_jsonl_record(&mut writer, &self.header)?;
+                for entry in &self.entries {
+                    write_jsonl_record(&mut writer, entry)?;
+                }
+                writer.flush()?;
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            temporary.as_file().sync_all()?;
+            temporary
+                .persist_noclobber(path)
+                .map_err(|error| error.error)
                 .with_context(|| format!("failed to create session {}", path.display()))?;
-            let header =
-                serde_json::to_string(&self.header).context("failed to serialize header")?;
-            writeln!(file, "{header}")?;
-            for existing in &self.entries {
-                let line =
-                    serde_json::to_string(existing).context("failed to serialize session entry")?;
-                writeln!(file, "{line}")?;
-            }
-            file.sync_all()?;
             self.flushed = true;
             return Ok(());
         }
+        let entry = self
+            .entries
+            .last()
+            .context("session has no entry to save")?;
+        let mut record = Vec::new();
+        write_jsonl_record(&mut record, entry)?;
         let mut file = OpenOptions::new()
             .append(true)
             .open(path)
             .with_context(|| format!("failed to open session {}", path.display()))?;
-        let line = serde_json::to_string(&entry).context("failed to serialize session entry")?;
-        writeln!(file, "{line}")?;
+        file.write_all(&record)?;
         file.sync_all()?;
         Ok(())
     }
@@ -1276,10 +1296,19 @@ impl SessionManager {
     }
 
     fn branch(&self) -> Vec<&SessionEntry> {
+        let Some(leaf_id) = self.leaf_id.as_deref() else {
+            return Vec::new();
+        };
+        let mut by_id = HashMap::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            // Match the first entry if a malformed session contains duplicate IDs.
+            by_id.entry(entry.id.as_str()).or_insert(entry);
+        }
         let mut branch = Vec::new();
-        let mut current = self.leaf_id.as_deref();
+        let mut current = Some(leaf_id);
         while let Some(id) = current {
-            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+            // Removing each visited entry also stops traversal at a cycle.
+            let Some(entry) = by_id.remove(id) else {
                 break;
             };
             branch.push(entry);
@@ -1290,18 +1319,37 @@ impl SessionManager {
     }
 }
 
+fn write_jsonl_record(writer: &mut impl Write, record: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *writer, record).context("failed to serialize session record")?;
+    writer
+        .write_all(b"\n")
+        .context("failed to write session record")
+}
+
+fn markdown_fence(text: &str) -> String {
+    let longest_run = text
+        .as_bytes()
+        .split(|&byte| byte != b'`')
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    "`".repeat((longest_run + 1).max(3))
+}
+
 pub fn default_sessions_root() -> PathBuf {
     providers::default_data_dir().join("sessions")
 }
 
-fn encoded_cwd(cwd: &Path) -> String {
-    cwd.to_string_lossy()
+fn project_directory_name(cwd: &Path) -> String {
+    let encoded_cwd = cwd
+        .to_string_lossy()
         .trim_start_matches(['/', '\\'])
-        .replace(['/', '\\', ':'], "-")
+        .replace(['/', '\\', ':'], "-");
+    format!("--{encoded_cwd}--")
 }
 
 pub fn default_session_dir(cwd: &Path) -> PathBuf {
-    default_sessions_root().join(format!("--{}--", encoded_cwd(cwd)))
+    default_sessions_root().join(project_directory_name(cwd))
 }
 
 /// Move a session into the compressed archive instead of deleting it. The
@@ -1309,23 +1357,21 @@ pub fn default_session_dir(cwd: &Path) -> PathBuf {
 pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
     let directory = data_dir
         .join("archive")
-        .join(format!("--{}--", encoded_cwd(Path::new(&info.cwd))));
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("failed to create archive {}", directory.display()))?;
+        .join(project_directory_name(Path::new(&info.cwd)));
+    create_session_directory(&directory)?;
     let name = info
         .name
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(&info.first_message);
-    let filename = format!(
-        "{}_{}_{}_{}_{}.jsonl.gz",
+    let stem = format!(
+        "{}_{}_{}_{}_{}",
         info.created,
         info.modified,
         info.id,
         info.message_count,
         slugify(name)
     );
-    let target = unique_archive_path(&directory, &filename);
     let mut input = fs::File::open(&info.path)
         .with_context(|| format!("failed to read session {}", info.path.display()))?;
     let temporary = tempfile::NamedTempFile::new_in(&directory)
@@ -1338,14 +1384,7 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
             .finish()
             .context("failed to finish session archive")?;
     }
-    temporary
-        .as_file()
-        .sync_all()
-        .context("failed to sync session archive")?;
-    temporary
-        .persist(&target)
-        .map_err(|error| error.error)
-        .with_context(|| format!("failed to create archive {}", target.display()))?;
+    let target = publish_session_file(temporary, &directory, &stem, ".jsonl.gz")?;
     fs::remove_file(&info.path)
         .with_context(|| format!("failed to remove archived session {}", info.path.display()))?;
     Ok(target)
@@ -1371,22 +1410,81 @@ fn slugify(name: &str) -> String {
     }
 }
 
-fn unique_archive_path(directory: &Path, name: &str) -> PathBuf {
-    let path = directory.join(name);
-    if !path.exists() {
-        return path;
-    }
-    for index in 1.. {
-        let candidate = directory.join(format!("{name}.{index}"));
-        if !candidate.exists() {
-            return candidate;
+fn publish_session_file(
+    mut temporary: tempfile::NamedTempFile,
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        Path::new(stem).file_name().is_some_and(|name| name == stem),
+        "invalid session filename: {stem}"
+    );
+    temporary.as_file().sync_all().with_context(|| {
+        format!(
+            "failed to sync staged session {}",
+            temporary.path().display()
+        )
+    })?;
+    for index in 0.. {
+        let filename = if index == 0 {
+            format!("{stem}{extension}")
+        } else {
+            format!("{stem}.{index}{extension}")
+        };
+        let target = directory.join(filename);
+        match temporary.persist_noclobber(&target) {
+            Ok(_) => {
+                sync_session_directory(directory)?;
+                return Ok(target);
+            }
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => {
+                return Err(error.error)
+                    .with_context(|| format!("failed to publish session {}", target.display()));
+            }
         }
     }
-    path
+    unreachable!()
+}
+
+fn create_session_directory(directory: &Path) -> Result<()> {
+    // Sync each new directory's entry as well as the eventual file's entry.
+    let missing: Vec<&Path> = directory
+        .ancestors()
+        .take_while(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
+        .collect();
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    for path in missing.into_iter().rev() {
+        if let Some(parent) = path.parent() {
+            sync_session_directory(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_session_directory(directory: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let directory = if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        };
+        fs::File::open(directory)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("failed to sync directory {}", directory.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
 }
 
 /// List compressed archives, reading only their headers for authoritative
-/// metadata and falling back to filename metadata for old or damaged archives.
+/// metadata. Archives without a stored cwd appear only in the global list.
 pub fn list_archived(
     cwd: &Path,
     custom_dir: Option<&Path>,
@@ -1394,7 +1492,10 @@ pub fn list_archived(
     data_dir: &Path,
 ) -> Result<Vec<SessionInfo>> {
     let root = data_dir.join("archive");
-    let directories = if all && custom_dir.is_none() {
+    // Archives are stored by project, not by their former live storage directory.
+    let all_projects = all && custom_dir.is_none();
+    let stored_cwd = cwd.to_string_lossy();
+    let directories = if all_projects {
         fs::read_dir(&root)
             .map(|entries| {
                 entries
@@ -1405,7 +1506,7 @@ pub fn list_archived(
             })
             .unwrap_or_default()
     } else {
-        vec![root.join(format!("--{}--", encoded_cwd(cwd)))]
+        vec![root.join(project_directory_name(cwd))]
     };
 
     let mut archives = Vec::new();
@@ -1413,19 +1514,20 @@ pub fn list_archived(
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
-        let display_cwd = if all && custom_dir.is_none() {
+        // Without a stored cwd, an archive cannot be assigned to a specific
+        // project: different projects can share the same encoded directory.
+        let fallback_cwd = all_projects.then(|| {
             directory
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(|name| format!("/{}", name.trim_matches('-').replace('-', "/")))
                 .unwrap_or_else(|| cwd.to_string_lossy().into_owned())
-        } else {
-            cwd.to_string_lossy().into_owned()
-        };
+        });
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Some(mut info) = archive_info(&path, &display_cwd) {
-                info.archived = true;
+            if let Some(info) = archive_info(&path, fallback_cwd.as_deref())
+                && (all_projects || info.cwd == stored_cwd)
+            {
                 archives.push(info);
             }
         }
@@ -1434,9 +1536,15 @@ pub fn list_archived(
     Ok(archives)
 }
 
-fn archive_info(path: &Path, cwd: &str) -> Option<SessionInfo> {
+fn archive_info(path: &Path, fallback_cwd: Option<&str>) -> Option<SessionInfo> {
     let name = path.file_name()?.to_str()?;
     let stem = name.strip_suffix(".jsonl.gz")?;
+    let stem = stem
+        .rsplit_once('.')
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(stem, |(stem, _)| stem);
     let parts = stem.splitn(5, '_').collect::<Vec<_>>();
     let (created, modified, id, message_count, label) = match parts.as_slice() {
         [created, modified, id, count, label] => (
@@ -1471,7 +1579,7 @@ fn archive_info(path: &Path, cwd: &str) -> Option<SessionInfo> {
         .as_ref()
         .map(|header| header.cwd.as_str())
         .filter(|header_cwd| !header_cwd.is_empty())
-        .unwrap_or(cwd);
+        .or(fallback_cwd)?;
     Some(SessionInfo {
         path: path.to_owned(),
         id,
@@ -1519,39 +1627,30 @@ pub fn restore_archive(
     custom_dir: Option<&Path>,
     _data_dir: &Path,
 ) -> Result<PathBuf> {
-    let info = archive_info(path, &cwd.to_string_lossy())
-        .context("archive filename does not contain session metadata")?;
     let directory = custom_dir
         .map(Path::to_owned)
         .unwrap_or_else(|| default_session_dir(cwd));
-    fs::create_dir_all(&directory)?;
-    let text = read_archive(path)?;
-    let (target, mut file) =
-        create_live_file(&directory, &format!("{}_{}.jsonl", info.created, info.id))?;
-    file.write_all(text.as_bytes())
-        .with_context(|| format!("failed to restore session {}", target.display()))?;
-    fs::remove_file(path)?;
-    Ok(target)
-}
-
-fn create_live_file(directory: &Path, name: &str) -> Result<(PathBuf, fs::File)> {
-    for index in 0.. {
-        let filename = if index == 0 {
-            name.to_owned()
-        } else {
-            format!("{name}.{index}")
-        };
-        let path = directory.join(filename);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to restore session {}", path.display()));
-            }
-        }
+    let input = fs::File::open(path)
+        .with_context(|| format!("failed to open archive {}", path.display()))?;
+    create_session_directory(&directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory).with_context(|| {
+        format!(
+            "failed to stage restored session in {}",
+            directory.display()
+        )
+    })?;
+    {
+        let mut decoder = flate2::read::MultiGzDecoder::new(input);
+        std::io::copy(&mut decoder, &mut temporary)
+            .with_context(|| format!("failed to decompress archive {}", path.display()))?;
     }
-    unreachable!()
+    let restored = SessionManager::open(temporary.path(), custom_dir)
+        .with_context(|| format!("invalid transcript in archive {}", path.display()))?;
+    let stem = format!("{}_{}", restored.header.timestamp, restored.id());
+    let target = publish_session_file(temporary, &directory, &stem, ".jsonl")?;
+    fs::remove_file(path)
+        .with_context(|| format!("failed to remove restored archive {}", path.display()))?;
+    Ok(target)
 }
 
 /// Read an archived session back into memory (used by tests and recovery).
@@ -1563,11 +1662,20 @@ pub fn read_archive(path: &Path) -> Result<String> {
 }
 
 pub fn list(cwd: &Path, custom_dir: Option<&Path>, all: bool) -> Result<Vec<SessionInfo>> {
+    list_in(cwd, custom_dir, all, &default_sessions_root())
+}
+
+fn list_in(
+    cwd: &Path,
+    custom_dir: Option<&Path>,
+    all: bool,
+    sessions_root: &Path,
+) -> Result<Vec<SessionInfo>> {
     let root = custom_dir
         .map(Path::to_owned)
-        .unwrap_or_else(|| default_session_dir(cwd));
+        .unwrap_or_else(|| sessions_root.join(project_directory_name(cwd)));
     let directories = if all && custom_dir.is_none() {
-        fs::read_dir(default_sessions_root())
+        fs::read_dir(sessions_root)
             .map(|entries| {
                 entries
                     .flatten()
@@ -1580,6 +1688,7 @@ pub fn list(cwd: &Path, custom_dir: Option<&Path>, all: bool) -> Result<Vec<Sess
         vec![root]
     };
 
+    let stored_cwd = cwd.to_string_lossy();
     let mut sessions = Vec::new();
     for directory in directories {
         let Ok(entries) = fs::read_dir(&directory) else {
@@ -1594,7 +1703,7 @@ pub fn list(cwd: &Path, custom_dir: Option<&Path>, all: bool) -> Result<Vec<Sess
                 continue;
             }
             if let Some(info) = read_info(&path) {
-                if custom_dir.is_some() && !all && Path::new(&info.cwd) != cwd {
+                if !all && info.cwd != stored_cwd {
                     continue;
                 }
                 sessions.push(info);
@@ -1615,7 +1724,13 @@ fn read_info(path: &Path) -> Option<SessionInfo> {
     let message_count = manager
         .entries
         .iter()
-        .filter(|entry| entry.kind == "message")
+        .filter(|entry| {
+            entry.kind == "message"
+                && !entry
+                    .message
+                    .as_ref()
+                    .is_some_and(ChatItem::is_tool_round_boundary)
+        })
         .count();
     let first_message = manager
         .entries
@@ -1666,29 +1781,29 @@ fn short_id() -> String {
 }
 
 fn estimated_message_tokens(item: &ChatItem) -> u64 {
-    let text = match item {
+    let chars = |text: &str| text.chars().count();
+    let text_chars = match item {
         ChatItem::User(text)
         | ChatItem::UserWithImages { text, .. }
         | ChatItem::Context(text)
-        | ChatItem::Assistant(text) => text.clone(),
-        ChatItem::Thinking(thinking) => thinking.text.clone(),
+        | ChatItem::Assistant(text) => chars(text),
+        ChatItem::Thinking(thinking) => chars(&thinking.text),
         ChatItem::System {
             name, params, body, ..
-        } => format!("{name} {params} {body}"),
-        ChatItem::Error { source, body, .. } => format!("{source} {body}"),
+        } => chars(name) + 1 + chars(params) + 1 + chars(body),
+        ChatItem::Error { source, body, .. } => chars(source) + 1 + chars(body),
         ChatItem::ToolCall {
-            id: _,
             name,
             arguments,
             result,
             ..
-        } => format!("{name} {arguments} {result}"),
+        } => chars(name) + 1 + chars(arguments) + 1 + chars(result),
     };
     let image_chars = item
         .images()
         .len()
         .saturating_mul(crate::images::ESTIMATED_IMAGE_CHARS);
-    ((text.chars().count() + image_chars) as u64).div_ceil(4)
+    ((text_chars + image_chars) as u64).div_ceil(4)
 }
 
 fn estimated_context_tokens(items: &[ChatItem]) -> u64 {
@@ -1779,6 +1894,26 @@ mod tests {
     }
 
     #[test]
+    fn first_save_never_overwrites_an_existing_file_and_can_be_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::new(directory.path(), Some(directory.path()), true);
+        let path = session.file().unwrap().to_owned();
+        fs::write(&path, "existing file").unwrap();
+
+        assert!(session.append_message(message("first attempt")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing file");
+        assert!(session.chat_items().is_empty());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        fs::remove_file(&path).unwrap();
+        session.append_message(message("retry")).unwrap();
+        assert_eq!(
+            SessionManager::open(&path, None).unwrap().chat_items(),
+            [message("retry")]
+        );
+    }
+
+    #[test]
     fn open_reports_malformed_entry_path_and_line() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("malformed.jsonl");
@@ -1865,6 +2000,62 @@ mod tests {
     }
 
     #[test]
+    fn markdown_tool_blocks_use_fences_longer_than_their_contents() {
+        let mut manager = SessionManager::in_memory(Path::new("."));
+        let arguments = "list fences:\n```";
+        let result = "```md\n# example\n   ````\n```";
+        manager
+            .append_message(ChatItem::ToolCall {
+                id: "call".into(),
+                name: "example".into(),
+                arguments: arguments.into(),
+                result: result.into(),
+                images: Vec::new(),
+                is_error: false,
+                timing: crate::chat::Timing::new(0, 0),
+            })
+            .unwrap();
+
+        assert!(manager.markdown().contains(&format!(
+            "Arguments:\n\n````text\n{arguments}\n````\n\nResult:\n\n`````text\n{result}\n`````\n\n"
+        )));
+    }
+
+    #[test]
+    fn branch_stops_at_a_repeated_parent() {
+        let mut manager = SessionManager::in_memory(Path::new("."));
+        for (id, parent) in [("first", "second"), ("second", "first"), ("leaf", "second")] {
+            manager
+                .append(SessionEntry::message(
+                    id.into(),
+                    Some(parent.into()),
+                    message(id),
+                ))
+                .unwrap();
+        }
+
+        assert_eq!(
+            manager
+                .branch()
+                .into_iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "leaf"]
+        );
+    }
+
+    #[test]
+    fn estimated_message_tokens_count_characters_and_field_separators() {
+        let item = ChatItem::System {
+            name: "é".into(),
+            params: "文".into(),
+            body: "🦀".into(),
+            timing: crate::chat::Timing::new(0, 0),
+        };
+        assert_eq!(estimated_message_tokens(&item), 2);
+    }
+
+    #[test]
     fn archiving_compresses_instead_of_deleting() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -1891,10 +2082,163 @@ mod tests {
         assert_eq!(listed[0].message_count, 1);
         assert!(listed[0].archived);
 
-        let restored = restore_archive(&archived, &cwd, Some(&sessions), &data).unwrap();
-        assert!(restored.exists());
+        let restored_sessions = directory.path().join("restored").join("sessions");
+        let restored = restore_archive(&archived, &cwd, Some(&restored_sessions), &data).unwrap();
+        assert_eq!(fs::read_to_string(restored).unwrap(), original);
         assert!(!archived.exists());
+        assert_eq!(
+            list(&cwd, Some(&restored_sessions), false).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn archive_and_restore_collisions_keep_both_sessions_listable() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager.set_name("same name").unwrap();
+        manager.append_message(message("first copy")).unwrap();
+        let path = manager.file().unwrap();
+        let original = fs::read_to_string(path).unwrap();
+        let different = original.replace("first copy", "second copy");
+        let first = archive(&read_info(path).unwrap(), &data).unwrap();
+        fs::write(path, &different).unwrap();
+        let second = archive(&read_info(path).unwrap(), &data).unwrap();
+
+        let first_name = first.file_name().unwrap().to_str().unwrap();
+        let archive_stem = first_name.strip_suffix(".jsonl.gz").unwrap();
+        assert_eq!(
+            second,
+            first.with_file_name(format!("{archive_stem}.1.jsonl.gz"))
+        );
+        assert_eq!(read_archive(&first).unwrap(), original);
+        assert_eq!(read_archive(&second).unwrap(), different);
+        let archived = list_archived(&cwd, None, false, &data).unwrap();
+        assert_eq!(archived.len(), 2);
+        assert!(
+            archived
+                .iter()
+                .all(|info| info.name.as_deref() == Some("same name"))
+        );
+
+        let restored_first = restore_archive(&first, &cwd, Some(&sessions), &data).unwrap();
+        let restored_second = restore_archive(&second, &cwd, Some(&sessions), &data).unwrap();
+        assert_eq!(restored_first, path);
+        let live_stem = path.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(
+            restored_second,
+            path.with_file_name(format!("{live_stem}.1.jsonl"))
+        );
+        assert_eq!(fs::read_to_string(restored_first).unwrap(), original);
+        assert_eq!(fs::read_to_string(restored_second).unwrap(), different);
+        assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 2);
+        assert!(!first.exists());
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn restore_rejects_invalid_transcripts_and_truncated_gzip_without_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager.append_message(message("keep me")).unwrap();
+        let path = manager.file().unwrap();
+        let info = read_info(path).unwrap();
+        let original = fs::read_to_string(path).unwrap();
+        fs::write(path, format!("{original}{{not json}}\n")).unwrap();
+        let malformed = archive(&info, &data).unwrap();
+        fs::write(path, original).unwrap();
+        let truncated = archive(&info, &data).unwrap();
+        let mut gzip = fs::read(&truncated).unwrap();
+        gzip.pop().unwrap();
+        fs::write(&truncated, gzip).unwrap();
+
+        for (path, expected_error) in [
+            (malformed, "invalid transcript in archive"),
+            (truncated, "failed to decompress archive"),
+        ] {
+            let original = fs::read(&path).unwrap();
+            let error = restore_archive(&path, &cwd, Some(&sessions), &data)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected_error), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read_dir(&sessions).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continue_preserves_a_project_path_with_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"project-\xff"));
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session.append_message(message("keep me")).unwrap();
         assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 1);
+        let resumed = SessionManager::continue_recent(&cwd, Some(&sessions)).unwrap();
+        assert_eq!(resumed.id(), session.id());
+        assert_eq!(resumed.cwd(), cwd);
+    }
+
+    #[test]
+    fn project_listings_use_stored_cwd_when_directories_collide() {
+        let directory = tempfile::tempdir().unwrap();
+        let hyphen = directory.path().join("work/a-b");
+        let nested = directory.path().join("work/a/b");
+        let sessions_root = directory.path().join("sessions");
+        let sessions = sessions_root.join(project_directory_name(&hyphen));
+        let data = directory.path().join("data");
+        assert_eq!(
+            sessions,
+            sessions_root.join(project_directory_name(&nested))
+        );
+        for cwd in [&hyphen, &nested] {
+            let mut manager = SessionManager::new(cwd, Some(&sessions), true);
+            manager.append_message(message("keep me")).unwrap();
+        }
+
+        assert_eq!(
+            list_in(&hyphen, None, true, &sessions_root).unwrap().len(),
+            2
+        );
+        assert_eq!(list(&hyphen, Some(&sessions), true).unwrap().len(), 2);
+        for cwd in [&hyphen, &nested] {
+            for custom in [None, Some(sessions.as_path())] {
+                let listed = list_in(cwd, custom, false, &sessions_root).unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(Path::new(&listed[0].cwd), cwd);
+            }
+        }
+        let archive_dir = data.join("archive").join(project_directory_name(&hyphen));
+        for info in list(&hyphen, Some(&sessions), true).unwrap() {
+            let path = archive(&info, &data).unwrap();
+            assert_eq!(path.parent(), Some(archive_dir.as_path()));
+        }
+        fs::write(archive_dir.join("1_unreadable.jsonl.gz"), "not gzip").unwrap();
+
+        for cwd in [&hyphen, &nested] {
+            for (custom, all) in [
+                (None, false),
+                (Some(sessions.as_path()), false),
+                (Some(sessions.as_path()), true),
+            ] {
+                let listed = list_archived(cwd, custom, all, &data).unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(Path::new(&listed[0].cwd), cwd);
+            }
+        }
+        let all = list_archived(&hyphen, None, true, &data).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|info| info.id == "unreadable"));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 use crate::theme::Rgb;
 
@@ -256,22 +257,7 @@ impl Config {
         } else {
             InitConfigStatus::Created
         };
-        let parent = path
-            .parent()
-            .context("configuration path must have a parent directory")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-            format!("failed to create temporary config in {}", parent.display())
-        })?;
-        temporary
-            .write_all(DEFAULT_CONFIG_TOML.as_bytes())
-            .and_then(|()| temporary.as_file().sync_all())
-            .with_context(|| format!("failed to write temporary config for {}", path.display()))?;
-        temporary
-            .persist(path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("failed to replace config {}", path.display()))?;
+        Self::replace_config(path, DEFAULT_CONFIG_TOML)?;
         Ok(status)
     }
 
@@ -288,19 +274,66 @@ impl Config {
         provider: &str,
         id: &str,
     ) -> anyhow::Result<()> {
-        let mut config = if path.exists() {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read config {}", path.display()))?;
-            Self::from_toml(&text)
-                .with_context(|| format!("failed to load config {}", path.display()))?
-        } else {
-            Self::default()
+        let (path, text) = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                // Rename the resolved target, not the link itself. If the link
+                // is dangling or cyclic, fail rather than replacing it.
+                let path = if metadata.is_symlink() {
+                    path.canonicalize().with_context(|| {
+                        format!("failed to resolve config symlink {}", path.display())
+                    })?
+                } else {
+                    path.to_owned()
+                };
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read config {}", path.display()))?;
+                Self::from_toml(&text)
+                    .with_context(|| format!("failed to load config {}", path.display()))?;
+                (path, text)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                (path.to_owned(), DEFAULT_CONFIG_TOML.to_owned())
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to inspect config {}", path.display()));
+            }
         };
-        config.model = ModelConfig {
-            provider: provider.to_owned(),
-            id: id.to_owned(),
-        };
-        let text = toml::to_string_pretty(&config).context("failed to serialize config")?;
+
+        let mut document: DocumentMut = text
+            .parse()
+            .with_context(|| format!("failed to parse config {} for editing", path.display()))?;
+        let model = document
+            .entry("model")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .context("model config must be a table")?;
+        for (key, setting) in [("provider", provider), ("id", id)] {
+            let mut value = Value::from(setting);
+            if let Some(existing) = model.get_mut(key).and_then(Item::as_value_mut) {
+                *value.decor_mut() = existing.decor().clone();
+                *existing = value;
+            } else {
+                model.insert(key, Item::Value(value));
+            }
+        }
+
+        let mut updated = document.to_string();
+        if !text.ends_with('\n') && updated.ends_with('\n') {
+            updated.pop();
+        }
+        // toml_edit emits LF. Keep CRLF when the source uses it consistently.
+        if text.contains("\r\n")
+            && !text
+                .split_terminator("\r\n")
+                .any(|line| line.contains('\n'))
+        {
+            updated = updated.replace('\n', "\r\n");
+        }
+        Self::replace_config(&path, &updated)
+    }
+
+    fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
         let parent = path
             .parent()
             .context("configuration path must have a parent directory")?;
@@ -353,7 +386,7 @@ impl Config {
                 }
                 Ok(InitConfigStatus::Created)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 Ok(InitConfigStatus::AlreadyExists)
             }
             Err(error) => Err(error)
@@ -472,17 +505,132 @@ mod tests {
     fn default_model_is_persisted_without_losing_other_settings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("qw.toml");
-        std::fs::write(
-            &path,
-            "[general]\neditor = \"custom\"\n[theme]\naccent = \"#010203\"\n",
-        )
-        .unwrap();
+        let original = concat!(
+            "# preferences\n[general]\n  editor  = 'custom' # my editor\n\n",
+            "[ model ] # default model\n  'provider'  = 'old-provider' # preferred provider\n",
+            "  id='old-model' # preferred model\n\n",
+            "[theme]\naccent = '#010203'\n\n# end",
+        );
+        std::fs::write(&path, original).unwrap();
 
         Config::set_default_model_at(&path, "opencode-go", "kimi-k3").unwrap();
-        let config = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved,
+            original
+                .replace("'old-provider'", "\"opencode-go\"")
+                .replace("'old-model'", "\"kimi-k3\"")
+        );
+        let config = Config::from_toml(&saved).unwrap();
         assert_eq!(config.general.editor, "custom");
         assert_eq!(config.theme.accent, Rgb::new(1, 2, 3));
         assert_eq!(config.model.reference(), Some(("opencode-go", "kimi-k3")));
+    }
+
+    #[test]
+    fn saving_default_model_adds_a_missing_model_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+        let original = "# preferences\r\n[general]\r\neditor='custom' # my editor\r\n";
+        std::fs::write(&path, original).unwrap();
+
+        Config::set_default_model_at(&path, "provider", "model").unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved,
+            format!("{original}\r\n[model]\r\nprovider = \"provider\"\r\nid = \"model\"\r\n")
+        );
+        let config = Config::from_toml(&saved).unwrap();
+        assert_eq!(config.model.reference(), Some(("provider", "model")));
+    }
+
+    #[test]
+    fn saving_default_model_handles_inline_and_dotted_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+
+        for original in ["model={ id='old' } # inline", "model.id='old' # dotted"] {
+            std::fs::write(&path, original).unwrap();
+            Config::set_default_model_at(&path, "provider", "a\"b\\c").unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let config = Config::from_toml(&saved).unwrap();
+            assert_eq!(config.model.reference(), Some(("provider", "a\"b\\c")));
+            let comment = original.split_once('#').unwrap().1;
+            assert!(saved.contains(&format!("#{comment}")));
+            assert!(!saved.ends_with('\n'));
+        }
+    }
+
+    #[test]
+    fn saving_default_model_creates_a_missing_config_from_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("qw.toml");
+
+        Config::set_default_model_at(&path, "provider", "model").unwrap();
+        let config = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                model: ModelConfig {
+                    provider: "provider".to_owned(),
+                    id: "model".to_owned(),
+                },
+                ..Config::default()
+            }
+        );
+    }
+
+    #[test]
+    fn saving_default_model_does_not_replace_invalid_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+        let original = "[general]\neditor = ''\n";
+        std::fs::write(&path, original).unwrap();
+
+        assert!(Config::set_default_model_at(&path, "provider", "model").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_default_model_through_a_symlink_atomically_replaces_target() {
+        use std::io::Read;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+        let relative_target = Path::new("other/config.toml");
+        let target = directory.path().join(relative_target);
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        let original = "# preferences\n[model]\nprovider = 'old'\nid = 'old'\n";
+        std::fs::write(&target, original).unwrap();
+        symlink(relative_target, &path).unwrap();
+        let mut open_target = std::fs::File::open(&target).unwrap();
+
+        Config::set_default_model_at(&path, "provider", "model").unwrap();
+
+        assert_eq!(std::fs::read_link(&path).unwrap(), relative_target);
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.starts_with("# preferences\n"));
+        let config = Config::from_toml(&saved).unwrap();
+        assert_eq!(config.model.reference(), Some(("provider", "model")));
+        let mut old_text = String::new();
+        open_target.read_to_string(&mut old_text).unwrap();
+        assert_eq!(old_text, original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_default_model_does_not_replace_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qw.toml");
+        let missing = Path::new("missing.toml");
+        symlink(missing, &path).unwrap();
+
+        assert!(Config::set_default_model_at(&path, "provider", "model").is_err());
+        assert_eq!(std::fs::read_link(&path).unwrap(), missing);
     }
 
     #[test]

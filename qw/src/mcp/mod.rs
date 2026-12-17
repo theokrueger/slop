@@ -6,11 +6,12 @@ pub mod config;
 mod naming;
 pub mod oauth;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
@@ -19,13 +20,15 @@ use self::client::{Client, RemoteTool};
 pub use self::config::{AddScope, Exposure, NewServer, NewTransport, find_server};
 use self::config::{
     OAuthConfig, ServerConfig, TransportConfig, load_config, set_server_enabled,
-    set_server_exposure,
+    set_server_exposure, set_server_tool_exposure,
 };
 pub use self::oauth::{OAuthChallenge, OAuthRequiredError};
 use crate::providers::ToolSpec;
 use crate::tools::{ToolEnvironment, ToolResult};
 
 const MCP_OUTPUT_MAX_BYTES: usize = 20 * 1024;
+const CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +117,11 @@ enum SlotState {
     Connecting,
     Connected(Arc<ConnectedServer>),
     NeedsAuth(OAuthChallenge),
-    Failed(String),
+    Failed {
+        error: String,
+        retry_at: Instant,
+        retry_delay: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -242,18 +249,34 @@ fn connect_slot_inner(
     refresh: bool,
 ) -> std::result::Result<Arc<ServerSlot>, String> {
     let key = server_key(server, cwd);
-    let (slot, connector) = {
+    let (slot, retry_delay) = {
         let mut manager = lock(manager());
-        match manager.slots.get(&key) {
-            Some(slot) => (Arc::clone(slot), false),
-            None => {
-                let slot = Arc::new(ServerSlot::new());
-                manager.slots.insert(key.clone(), Arc::clone(&slot));
-                (slot, true)
+        match manager.slots.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let retry_delay = match &*lock(&entry.get().state) {
+                    SlotState::Failed {
+                        retry_at,
+                        retry_delay,
+                        ..
+                    } if Instant::now() >= *retry_at => {
+                        Some((*retry_delay * 2).min(CONNECT_RETRY_MAX_DELAY))
+                    }
+                    _ => None,
+                };
+                if retry_delay.is_some() {
+                    // Only a later caller starts a retry; waiters on the old slot
+                    // still see the result of the attempt they joined.
+                    entry.insert(Arc::new(ServerSlot::new()));
+                }
+                (Arc::clone(entry.get()), retry_delay)
             }
+            Entry::Vacant(entry) => (
+                Arc::clone(entry.insert(Arc::new(ServerSlot::new()))),
+                Some(CONNECT_RETRY_INITIAL_DELAY),
+            ),
         }
     };
-    if connector {
+    if let Some(retry_delay) = retry_delay {
         let result = establish(server, cwd, data_dir, refresh);
         let mut state = lock(&slot.state);
         match result {
@@ -262,7 +285,11 @@ fn connect_slot_inner(
                 *state = if let Some(required) = error.downcast_ref::<OAuthRequiredError>() {
                     SlotState::NeedsAuth(required.challenge.clone())
                 } else {
-                    SlotState::Failed(format!("{error:#}"))
+                    SlotState::Failed {
+                        error: format!("{error:#}"),
+                        retry_at: Instant::now() + retry_delay,
+                        retry_delay,
+                    }
                 };
             }
         }
@@ -273,7 +300,7 @@ fn connect_slot_inner(
         match &*state {
             SlotState::Connected(_) => return Ok(Arc::clone(&slot)),
             SlotState::NeedsAuth(_) => return Err("MCP server requires sign-in".into()),
-            SlotState::Failed(error) => return Err(error.clone()),
+            SlotState::Failed { error, .. } => return Err(error.clone()),
             SlotState::Connecting => {
                 state = slot
                     .ready
@@ -299,14 +326,14 @@ fn establish(
     let instructions = client.instructions().map(str::to_owned);
     let server_info = client.server_info().map(str::to_owned);
     let tools = if client.has_tools_capability() {
-        let cache_hit = !refresh
-            && cached.as_ref().is_some_and(|entry| {
-                entry.protocol_version == protocol_version
-                    && entry.stateless == stateless
-                    && entry.capabilities == capabilities
-            });
-        if cache_hit {
-            cached.map(|entry| entry.tools).unwrap_or_default()
+        if let Some(mut entry) = cached.filter(|entry| {
+            !refresh
+                && entry.protocol_version == protocol_version
+                && entry.stateless == stateless
+                && entry.capabilities == capabilities
+        }) {
+            client.restore_tool_headers(&mut entry.tools);
+            entry.tools
         } else {
             client.list_tools(None)?
         }
@@ -462,6 +489,19 @@ pub fn cycle_exposure(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result
     Ok(exposure)
 }
 
+/// Persist the next visibility as an exact override for the server's raw tool name.
+pub fn cycle_tool_exposure(
+    data_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+) -> anyhow::Result<Exposure> {
+    let server = find_server(data_dir, cwd, server_name)?;
+    let exposure = server.effective_exposure(tool_name).next();
+    set_server_tool_exposure(data_dir, cwd, server_name, tool_name, exposure)?;
+    Ok(exposure)
+}
+
 /// Remove stored OAuth credentials for a server.
 pub fn logout(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<bool> {
     let server = find_server(data_dir, cwd, name)?;
@@ -494,7 +534,7 @@ pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
                 SlotState::NeedsAuth(challenge) => {
                     state = StatusState::NeedsAuth(challenge.clone())
                 }
-                SlotState::Failed(error) => state = StatusState::Failed(error.clone()),
+                SlotState::Failed { error, .. } => state = StatusState::Failed(error.clone()),
                 SlotState::Connected(connected) => {
                     state = StatusState::Connected;
                     live_tools = Some(connected.meta.tools.clone());
@@ -588,8 +628,53 @@ fn capability_names(capabilities: &Value) -> Vec<String> {
     names
 }
 
-/// Tool declarations for every enabled, reachable MCP tool.
+/// Direct declarations from enabled MCP servers.
 pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
+    tool_catalog(data_dir, cwd)
+        .tools
+        .into_iter()
+        .filter(|tool| tool.exposure == Exposure::Direct)
+        .map(|tool| tool.spec)
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct ToolCatalog {
+    pub(crate) tools: Vec<CatalogTool>,
+}
+
+pub(crate) struct CatalogTool {
+    pub(crate) spec: ToolSpec,
+    pub(crate) exposure: Exposure,
+    server: String,
+    server_key: Arc<str>,
+    raw_name: String,
+}
+
+/// A current config snapshot for filtering an existing run's catalog. A
+/// changed server definition does not inherit the old declaration's identity.
+pub(crate) struct ToolVisibility(HashMap<String, (String, ServerConfig)>);
+
+impl ToolVisibility {
+    pub(crate) fn load(data_dir: &Path, cwd: &Path) -> Self {
+        Self(
+            load_config(data_dir, cwd)
+                .servers
+                .into_iter()
+                .filter(|server| server.enabled)
+                .map(|server| (server.name.clone(), (server_key(&server, cwd), server)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn exposure(&self, tool: &CatalogTool) -> Option<Exposure> {
+        let (key, server) = self.0.get(&tool.server)?;
+        (key.as_str() == tool.server_key.as_ref())
+            .then(|| server.effective_exposure(&tool.raw_name))
+    }
+}
+
+pub(crate) fn tool_catalog(data_dir: &Path, cwd: &Path) -> ToolCatalog {
     let loaded = load_config(data_dir, cwd);
     let enabled = loaded
         .servers
@@ -610,7 +695,9 @@ pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
             })
             .collect::<Vec<_>>()
     });
-    let mut specs = Vec::new();
+    let mut catalog = ToolCatalog::default();
+    let mut names = HashSet::new();
+    let mut ambiguous = HashSet::new();
     for (server, result) in enabled.into_iter().zip(slots) {
         let Ok(slot) = result else {
             continue;
@@ -618,8 +705,16 @@ pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
         let Some(connected) = connected(&slot) else {
             continue;
         };
+        let key: Arc<str> = server_key(server, cwd).into();
         for tool in &connected.meta.tools {
-            if !server.effective_exposure(&tool.name).is_reachable() {
+            // Server and raw tool names can themselves contain "__". Check
+            // collisions across all servers, including tools hidden by config.
+            if !names.insert(tool.exposed_name.clone()) {
+                ambiguous.insert(tool.exposed_name.clone());
+                continue;
+            }
+            let exposure = server.effective_exposure(&tool.name);
+            if exposure == Exposure::Hidden {
                 continue;
             }
             let description = if tool.description.trim().is_empty() {
@@ -627,14 +722,23 @@ pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
             } else {
                 tool.description.clone()
             };
-            specs.push(ToolSpec {
-                name: tool.exposed_name.clone(),
-                description,
-                parameters: normalize_input_schema(&tool.input_schema),
+            catalog.tools.push(CatalogTool {
+                spec: ToolSpec {
+                    name: tool.exposed_name.clone(),
+                    description,
+                    parameters: normalize_input_schema(&tool.input_schema),
+                },
+                exposure,
+                server: server.name.clone(),
+                server_key: Arc::clone(&key),
+                raw_name: tool.name.clone(),
             });
         }
     }
-    specs
+    catalog
+        .tools
+        .retain(|tool| !ambiguous.contains(&tool.spec.name));
+    catalog
 }
 
 fn normalize_input_schema(schema: &Value) -> Value {
@@ -646,13 +750,32 @@ fn normalize_input_schema(schema: &Value) -> Value {
     Value::Object(object)
 }
 
-/// Execute one `mcp__<server>__<tool>` call.
+/// Execute a direct MCP call outside a model run.
 pub fn execute_tool(
     exposed_name: &str,
     arguments: &str,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
 ) -> ToolResult {
+    let catalog = tool_catalog(environment.data_dir, environment.cwd);
+    let Some(tool) = catalog
+        .tools
+        .iter()
+        .find(|tool| tool.exposure == Exposure::Direct && tool.spec.name == exposed_name)
+    else {
+        return unavailable_tool(exposed_name);
+    };
+    execute_declared_tool(tool, Exposure::Direct, arguments, environment, cancelled)
+}
+
+pub(crate) fn execute_declared_tool(
+    tool: &CatalogTool,
+    declared_exposure: Exposure,
+    arguments: &str,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> ToolResult {
+    let exposed_name = &tool.spec.name;
     let arguments = if arguments.trim().is_empty() {
         Value::Object(Default::default())
     } else {
@@ -667,52 +790,18 @@ pub fn execute_tool(
             }
         }
     };
-    let loaded = load_config(environment.data_dir, environment.cwd);
-    let mut target: Option<(ServerConfig, Arc<ServerSlot>, RemoteTool)> = None;
-
-    for server in loaded.servers.iter().filter(|server| server.enabled) {
-        let key = server_key(server, environment.cwd);
-        let Some(slot) = lookup_slot(&key) else {
-            continue;
-        };
-        let Some(connected) = connected(&slot) else {
-            continue;
-        };
-        if let Some(tool) = connected
-            .meta
-            .tools
-            .iter()
-            .find(|tool| tool.exposed_name == exposed_name)
-        {
-            target = Some((server.clone(), slot, tool.clone()));
-            break;
-        }
+    let Ok(server) = find_server(environment.data_dir, environment.cwd, &tool.server) else {
+        return unavailable_tool(exposed_name);
+    };
+    if !server.enabled
+        || declared_exposure == Exposure::Hidden
+        || server.effective_exposure(&tool.raw_name) != declared_exposure
+        || server_key(&server, environment.cwd).as_str() != tool.server_key.as_ref()
+    {
+        return unavailable_tool(exposed_name);
     }
-    if target.is_none() {
-        for server in loaded.servers.iter().filter(|server| server.enabled) {
-            let Ok(slot) = connect_slot(server, environment.cwd, environment.data_dir) else {
-                continue;
-            };
-            let Some(connected) = connected(&slot) else {
-                continue;
-            };
-            if let Some(tool) = connected
-                .meta
-                .tools
-                .iter()
-                .find(|tool| tool.exposed_name == exposed_name)
-            {
-                target = Some((server.clone(), slot, tool.clone()));
-                break;
-            }
-        }
-    }
-    let Some((server, slot, tool)) = target else {
-        return ToolResult {
-            images: Vec::new(),
-            output: format!("Unknown MCP tool: {exposed_name}"),
-            is_error: true,
-        };
+    let Ok(slot) = connect_slot(&server, environment.cwd, environment.data_dir) else {
+        return unavailable_tool(exposed_name);
     };
     let Some(connected) = connected(&slot) else {
         return ToolResult {
@@ -721,9 +810,17 @@ pub fn execute_tool(
             is_error: true,
         };
     };
+    if !connected
+        .meta
+        .tools
+        .iter()
+        .any(|entry| entry.name == tool.raw_name && entry.exposed_name == tool.spec.name)
+    {
+        return unavailable_tool(exposed_name);
+    }
     let result = {
         let mut client = lock(&connected.client);
-        client.call_tool(&tool.name, arguments, cancelled)
+        client.call_tool(&tool.raw_name, arguments, cancelled)
     };
     match result {
         Ok(result) => format_call_result(&result, environment.data_dir),
@@ -749,6 +846,14 @@ pub fn execute_tool(
                 }
             }
         }
+    }
+}
+
+fn unavailable_tool(name: &str) -> ToolResult {
+    ToolResult {
+        images: Vec::new(),
+        output: format!("MCP tool is not available: {name}"),
+        is_error: true,
     }
 }
 
@@ -1182,6 +1287,224 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn search_reveals_only_matching_tools_for_subsequent_requests_in_the_run() {
+        use crate::{providers::ToolCall, tools::RunTools};
+
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let script = write_server_script(directory.path());
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            json!({"mcpServers": {"fake": {
+                "command": "python3",
+                "args": [script.to_string_lossy()],
+                "toolExposure": { "sum": "search", "echo-text": "hidden" }
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let mut tools = RunTools::new(&data_dir, &cwd);
+        let names = |tools: &mut RunTools| {
+            tools
+                .specifications(&environment)
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&mut tools), ["bash", "tool_search"]);
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: String::new(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+        let sum = call("mcp__fake__sum", json!({"a": 2, "b": 3}));
+        let search = call("tool_search", json!({"query": "sum echo"}));
+        let batch = |tools: &mut RunTools, calls: &[ToolCall]| {
+            crate::tools::execute_batch(
+                tools,
+                calls,
+                &environment,
+                &AtomicBool::new(false),
+                &|_| {},
+                &|_, _| {},
+                &mut |_, _, _| {},
+            )
+        };
+        let results = batch(&mut tools, &[search.clone(), sum.clone()]);
+        assert!(!results[0].0.is_error);
+        let search_result: Value = serde_json::from_str(&results[0].0.output).unwrap();
+        assert_eq!(search_result["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(search_result["tools"][0]["name"], "mcp__fake__sum");
+        assert!(
+            results[1].0.is_error,
+            "the tool was not declared for this batch"
+        );
+        assert_eq!(names(&mut tools), ["bash", "tool_search", "mcp__fake__sum"]);
+        assert_eq!(
+            tools.specifications(&environment)[2].parameters["properties"]["a"]["type"],
+            "number"
+        );
+        let results = batch(&mut tools, &[search.clone(), sum.clone()]);
+        assert_eq!(results[1].0.output, "5");
+        assert_eq!(
+            tools.specifications(&environment).len(),
+            3,
+            "repeated searches do not duplicate declarations"
+        );
+        assert_eq!(
+            names(&mut RunTools::new(&data_dir, &cwd)),
+            ["bash", "tool_search"]
+        );
+
+        // Hiding a previously revealed tool takes effect at execution too.
+        assert_eq!(
+            cycle_tool_exposure(&data_dir, &cwd, "fake", "sum").unwrap(),
+            Exposure::Hidden
+        );
+        let results = batch(&mut tools, &[search, sum]);
+        assert!(!results[0].0.is_error);
+        let search_result: Value = serde_json::from_str(&results[0].0.output).unwrap();
+        assert_eq!(search_result["tools"], json!([]));
+        assert!(results[1].0.is_error);
+        assert_eq!(names(&mut tools), ["bash"]);
+        assert_eq!(names(&mut RunTools::new(&data_dir, &cwd)), ["bash"]);
+    }
+
+    #[test]
+    fn overlapping_provider_names_cannot_change_which_server_executes_a_declared_tool() {
+        use crate::{providers::ToolCall, tools::RunTools};
+
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path();
+        let cwd = directory.path();
+        let source = std::fs::read_to_string(write_server_script(directory.path())).unwrap();
+        let a = directory.path().join("a.py");
+        let a_b = directory.path().join("a_b.py");
+        std::fs::write(
+            &a,
+            source
+                .replace("echo-text", "b__read")
+                .replace(r#"args.get("text", "")"#, r#""from wrong server""#),
+        )
+        .unwrap();
+        std::fs::write(&a_b, source.replace("echo-text", "read")).unwrap();
+        std::fs::write(config::user_config_path(data_dir), json!({"mcpServers": {
+            "a": {"command": "python3", "args": [a], "toolExposure": {"b__read": "search", "sum": "hidden"}},
+            "a__b": {"command": "python3", "args": [a_b], "toolExposure": {"sum": "hidden"}}
+        }}).to_string()).unwrap();
+        let environment = ToolEnvironment {
+            cwd,
+            data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let name = "mcp__a__b__read";
+        let mut overlapping = RunTools::new(data_dir, cwd);
+        let specs = overlapping.specifications(&environment);
+        assert_eq!(
+            specs.len(),
+            1,
+            "ambiguous tools must not be discoverable or declared"
+        );
+        assert_eq!(specs[0].name, "bash");
+
+        set_enabled(data_dir, cwd, "a", false).unwrap();
+        let mut tools = RunTools::new(data_dir, cwd);
+        assert!(
+            tools
+                .specifications(&environment)
+                .iter()
+                .any(|spec| spec.name == name)
+        );
+        set_enabled(data_dir, cwd, "a", true).unwrap();
+        connect_all(data_dir, cwd);
+        let call = ToolCall {
+            id: "read".into(),
+            name: name.into(),
+            arguments: r#"{"text":"from declared server"}"#.into(),
+        };
+        let results = crate::tools::execute_batch(
+            &mut tools,
+            &[call],
+            &environment,
+            &AtomicBool::new(false),
+            &|_| {},
+            &|_, _| {},
+            &mut |_, _, _| {},
+        );
+        assert_eq!(results[0].0.output, "from declared server");
+    }
+
+    #[test]
+    fn warm_connection_recovers_after_startup_failure() {
+        let directory = tempdir().unwrap();
+        let cwd = directory.path();
+        let data_dir = cwd.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = json!({
+            "mcpServers": {
+                "late-start": {
+                    "command": "python3",
+                    "args": ["fake_mcp.py"],
+                    "exposure": "direct"
+                }
+            }
+        });
+        std::fs::write(config::user_config_path(&data_dir), config.to_string()).unwrap();
+
+        // The script isn't present when the first warm connection starts.
+        connect_all(&data_dir, cwd);
+        assert!(matches!(
+            snapshot(&data_dir, cwd).servers[0].state,
+            StatusState::Failed(_)
+        ));
+        let server = find_server(&data_dir, cwd, "late-start").unwrap();
+        let key = server_key(&server, cwd);
+        let slot = lookup_slot(&key).unwrap();
+        let set_retry_at = |deadline| {
+            let SlotState::Failed { retry_at, .. } = &mut *lock(&slot.state) else {
+                panic!("expected failed slot");
+            };
+            *retry_at = deadline;
+        };
+
+        write_server_script(cwd);
+        // Control the deadline so the early and eligible attempts don't depend on sleeps.
+        set_retry_at(Instant::now() + CONNECT_RETRY_MAX_DELAY);
+        connect_all(&data_dir, cwd);
+        assert!(matches!(
+            snapshot(&data_dir, cwd).servers[0].state,
+            StatusState::Failed(_)
+        ));
+        set_retry_at(Instant::now());
+        connect_all(&data_dir, cwd);
+        assert_eq!(
+            snapshot(&data_dir, cwd).servers[0].state,
+            StatusState::Connected
+        );
+        assert!(
+            tool_specs(&data_dir, cwd)
+                .iter()
+                .any(|spec| spec.name == "mcp__late_start__echo_text")
+        );
+        forget_key(&key);
+    }
+
+    #[test]
     fn http_server_supports_json_and_sse_responses() {
         let directory = tempdir().unwrap();
         let data_dir = directory.path().join("data");
@@ -1418,7 +1741,13 @@ class Handler(BaseHTTPRequestHandler):
         if method == "tools/call":
             assert self.headers.get("Mcp-Method") == "tools/call"
             assert self.headers.get("Mcp-Name") == "lookup"
-            assert self.headers.get("Mcp-Param-X-Query") == "needle", self.headers.get("Mcp-Param-X-Query")
+            if self.headers.get("Mcp-Param-X-Query") != "needle":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {"code": -32020, "message": "missing or wrong lookup header"},
+                })
+                return
             if "inputResponses" not in params:
                 ok({
                     "resultType": "input_required",
@@ -1530,6 +1859,19 @@ server.serve_forever()
                 .any(|spec| spec.name == "mcp__stateless__lookup")
         );
         assert_eq!(std::fs::read_to_string(&count_file).unwrap().len(), 1);
+        let result = execute_tool(
+            "mcp__stateless__lookup",
+            r#"{"q": "needle"}"#,
+            &environment,
+            None,
+        );
+        assert_eq!(result.output, "found needle");
+        assert!(!result.is_error);
+        assert_eq!(
+            std::fs::read_to_string(&count_file).unwrap().len(),
+            1,
+            "the first lookup after a cache hit must send the header without re-listing tools"
+        );
         assert!(
             std::fs::read_dir(data_dir.join("cache").join("mcp"))
                 .unwrap()
@@ -1627,7 +1969,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "unsupported_grant_type"}, 400)
             return
         if self.path == "/mcp":
-            if self.headers.get("Authorization") != "Bearer access-2":
+            msg = json.loads(raw or b"{}")
+            method = msg.get("method")
+            authorization = self.headers.get("Authorization")
+            if authorization is None and method == "initialize":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {"code": -32601, "message": "try server/discover"},
+                })
+                return
+            if authorization != "Bearer access-2":
                 body = b"unauthorized"
                 self.send_response(401)
                 self.send_header(
@@ -1638,8 +1990,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            msg = json.loads(raw or b"{}")
-            method = msg.get("method")
             if method == "initialize":
                 self.send_json({
                     "jsonrpc": "2.0",
@@ -1719,7 +2069,7 @@ server.serve_forever()
         )
         .unwrap();
 
-        // The first connection hits 401 and records that sign-in is needed.
+        // Discovery hits 401 after initialize is rejected and records that sign-in is needed.
         assert!(tool_specs(&data_dir, &cwd).is_empty());
         let before = snapshot(&data_dir, &cwd);
         assert!(before.servers[0].oauth);

@@ -613,23 +613,30 @@ pub fn complete_streaming_with_options(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
     options: RequestOptions<'_>,
+    on_event: impl FnMut(StreamEvent),
+) -> Result<Completion> {
+    let (api, response) =
+        prepare_request(data_dir, model, session_id, messages, tools, options, true)?;
+    let reader = response.into_reader();
+    match api.as_str() {
+        "messages" => stream_messages(reader, on_event),
+        "responses" => stream_responses(reader, on_event),
+        "generate-content" => stream_generate_content(reader, on_event),
+        "chat-completions" => stream_chat_completions(reader, on_event),
+        _ => unreachable!("known API family"),
+    }
+}
+
+fn stream_chat_completions(
+    reader: impl std::io::Read,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
-    let (api, _) = select_api(model)?;
-    let (_api, response) =
-        prepare_request(data_dir, model, session_id, messages, tools, options, true)?;
-    match api {
-        "messages" => return stream_messages(response.into_reader(), on_event),
-        "responses" => return stream_responses(response.into_reader(), on_event),
-        "generate-content" => {
-            return stream_generate_content(response.into_reader(), on_event);
-        }
-        _ => {}
-    }
-    let mut reader = BufReader::new(response.into_reader());
+    let mut reader = BufReader::new(reader);
     let mut line = String::new();
     let mut raw = String::new();
     let mut saw_data = false;
+    let mut saw_terminal = false;
+    let mut hit_length_limit = false;
     let mut text = String::new();
     let mut thinking = String::new();
     let mut thinking_signature = None;
@@ -651,15 +658,24 @@ pub fn complete_streaming_with_options(
         };
         saw_data = true;
         if data == "[DONE]" {
+            saw_terminal = true;
             break;
         }
         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
             continue;
         };
+        check_stream_error(&chunk)?;
         if chunk["usage"].is_object() {
             usage = parse_usage("chat-completions", &chunk);
         }
-        let delta = &chunk["choices"][0]["delta"];
+        let choice = &chunk["choices"][0];
+        // Some compatible endpoints close after finish_reason without sending [DONE].
+        // Keep reading after finish_reason for usage chunks and any streamed error.
+        if let Some(reason) = chat_finish_reason(choice)? {
+            saw_terminal = true;
+            hit_length_limit |= reason == "length";
+        }
+        let delta = &choice["delta"];
         let piece = extract_text(&delta["content"]);
         if !piece.is_empty() {
             text.push_str(&piece);
@@ -716,10 +732,15 @@ pub fn complete_streaming_with_options(
         }
     }
     if !saw_data && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+        check_stream_error(&value)?;
         let mut text = parse_response_value("chat-completions", &value)?;
         let thinking = parse_thinking("chat-completions", &value);
         let thinking_signature = parse_thinking_signature("chat-completions", &value, &thinking);
         let tool_calls = parse_tool_calls("chat-completions", &value);
+        anyhow::ensure!(
+            chat_finish_reason(&value["choices"][0])? != Some("length") || tool_calls.is_empty(),
+            "provider stream stopped with finish_reason: length during tool calls"
+        );
         if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
             text = thinking.clone();
         }
@@ -738,6 +759,14 @@ pub fn complete_streaming_with_options(
             tool_calls,
         });
     }
+    anyhow::ensure!(
+        saw_terminal,
+        "provider stream ended without [DONE] or finish_reason"
+    );
+    anyhow::ensure!(
+        !hit_length_limit || tools.is_empty(),
+        "provider stream stopped with finish_reason: length during tool calls"
+    );
     let tool_calls = tools
         .into_iter()
         .filter(|tool| !tool.name.is_empty())
@@ -765,6 +794,14 @@ pub fn complete_streaming_with_options(
         usage,
         tool_calls,
     })
+}
+
+fn chat_finish_reason(choice: &serde_json::Value) -> Result<Option<&str>> {
+    match choice["finish_reason"].as_str() {
+        None | Some("") => Ok(None),
+        reason @ Some("stop" | "end" | "tool_calls" | "function_call" | "length") => Ok(reason),
+        Some(reason) => anyhow::bail!("provider stream stopped with finish_reason: {reason}"),
+    }
 }
 
 fn select_api(model: &ModelChoice) -> Result<(&str, &str)> {
@@ -823,11 +860,19 @@ fn request_body(
             if let Some(system) = system_prompt {
                 all_messages.push(serde_json::json!({ "role": "system", "content": system }));
             }
-            all_messages.extend(
-                messages
-                    .iter()
-                    .flat_map(|message| message_json(api, message, model)),
-            );
+            let mut trailing_images = Vec::new();
+            for message in messages {
+                if message.role == "tool" {
+                    let (result, image_message) = chat_completions_tool_json(message, model);
+                    all_messages.push(result);
+                    trailing_images.extend(image_message);
+                } else {
+                    // Tool results must be contiguous before any synthetic user messages.
+                    all_messages.append(&mut trailing_images);
+                    all_messages.extend(message_json(api, message, model));
+                }
+            }
+            all_messages.append(&mut trailing_images);
             let mut body = serde_json::json!({
                 "model": model.id,
                 "messages": all_messages,
@@ -1205,6 +1250,36 @@ fn tool_content<'a>(
     (message.content.clone(), message.images.iter().collect())
 }
 
+fn chat_completions_tool_json(
+    message: &ChatMessage,
+    model: &ModelChoice,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let (text, images) = tool_content(message, model);
+    let content = if !text.trim().is_empty() {
+        text
+    } else if !images.is_empty() {
+        "(see attached image)".to_owned()
+    } else {
+        "(no tool output)".to_owned()
+    };
+    let result = serde_json::json!({
+        "role": "tool",
+        "tool_call_id": message.tool_call_id,
+        "content": content,
+    });
+    let image_message = (!images.is_empty()).then(|| {
+        let mut content = vec![serde_json::json!({
+            "type": "text",
+            "text": "Attached image(s) from tool result:",
+        })];
+        for image in images {
+            content.push(openai_image_url_block(image));
+        }
+        serde_json::json!({"role": "user", "content": content})
+    });
+    (result, image_message)
+}
+
 fn message_json(api: &str, message: &ChatMessage, model: &ModelChoice) -> Vec<serde_json::Value> {
     match api {
         "messages" => {
@@ -1288,32 +1363,6 @@ fn message_json(api: &str, message: &ChatMessage, model: &ModelChoice) -> Vec<se
             vec![serde_json::json!({ "role": message.role, "content": content })]
         }
         "chat-completions" => {
-            if message.role == "tool" {
-                let (text, images) = tool_content(message, model);
-                let content = if !text.trim().is_empty() {
-                    text
-                } else if !images.is_empty() {
-                    "(see attached image)".to_owned()
-                } else {
-                    "(no tool output)".to_owned()
-                };
-                let mut out = vec![serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": message.tool_call_id,
-                    "content": content,
-                })];
-                if !images.is_empty() {
-                    let mut content = vec![serde_json::json!({
-                        "type": "text",
-                        "text": "Attached image(s) from tool result:",
-                    })];
-                    for image in images {
-                        content.push(openai_image_url_block(image));
-                    }
-                    out.push(serde_json::json!({"role": "user", "content": content}));
-                }
-                return out;
-            }
             let mut value;
             if message.role == "user" && !message.images.is_empty() {
                 let (text, images) = user_content(message, model);
@@ -1537,12 +1586,32 @@ fn apply_chat_reasoning(value: &mut serde_json::Value, message: &ChatMessage) {
     }
 }
 
+fn check_stream_error(event: &serde_json::Value) -> Result<()> {
+    let error = event
+        .get("error")
+        .filter(|error| !error.is_null())
+        .unwrap_or(&event["response"]["error"]);
+    if !error.is_null() || event["type"] == "error" {
+        let message = error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .or_else(|| event["message"].as_str())
+            .or_else(|| error["code"].as_str())
+            .or_else(|| event["code"].as_str())
+            .unwrap_or("stream error");
+        anyhow::bail!("provider stream error: {message}");
+    }
+    Ok(())
+}
+
 fn stream_messages(
     reader: impl std::io::Read,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
+    let mut saw_message_stop = false;
+    let mut incomplete_reason = None;
     let mut text = String::new();
     let mut thinking = String::new();
     let mut thinking_signature: Option<String> = None;
@@ -1562,6 +1631,7 @@ fn stream_messages(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
             continue;
         };
+        check_stream_error(&event)?;
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 let usage_value = &event["message"]["usage"];
@@ -1647,13 +1717,31 @@ fn stream_messages(
             }
             "message_delta" => {
                 usage.output_tokens = event["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                match event["delta"]["stop_reason"].as_str() {
+                    None | Some("" | "end_turn" | "stop_sequence" | "tool_use") => {}
+                    Some(
+                        reason @ ("max_tokens" | "model_context_window_exceeded" | "pause_turn"),
+                    ) => {
+                        incomplete_reason = Some(reason.to_owned());
+                    }
+                    Some(reason) => {
+                        anyhow::bail!("provider stream stopped with stop_reason: {reason}");
+                    }
+                }
             }
-            "error" => {
-                let message = event["error"]["message"].as_str().unwrap_or("stream error");
-                anyhow::bail!("provider stream error: {message}");
-            }
+            "message_stop" => saw_message_stop = true,
             _ => {}
         }
+    }
+    anyhow::ensure!(
+        saw_message_stop,
+        "provider stream ended before message_stop"
+    );
+    if let Some(reason) = incomplete_reason {
+        anyhow::ensure!(
+            tools.is_empty(),
+            "provider stream stopped with stop_reason: {reason} during tool calls"
+        );
     }
     let tool_calls = tools
         .into_values()
@@ -1690,6 +1778,7 @@ fn stream_responses(
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
+    let mut completed = false;
     let mut text = String::new();
     let mut thinking = String::new();
     let mut thinking_signature: Option<String> = None;
@@ -1713,7 +1802,9 @@ fn stream_responses(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
             continue;
         };
-        match event["type"].as_str().unwrap_or_default() {
+        check_stream_error(&event)?;
+        let event_type = event["type"].as_str().unwrap_or_default();
+        match event_type {
             "response.output_text.delta" => {
                 let piece = event["delta"].as_str().unwrap_or_default();
                 if !piece.is_empty() {
@@ -1783,8 +1874,29 @@ fn stream_responses(
                     }
                 }
             }
-            "response.completed" => {
+            "response.completed"
+            | "response.done"
+            | "response.failed"
+            | "response.incomplete"
+            | "response.cancelled" => {
                 let response = &event["response"];
+                let status = match event_type {
+                    "response.failed" => "failed",
+                    "response.incomplete" => "incomplete",
+                    "response.cancelled" => "cancelled",
+                    _ => response["status"].as_str().unwrap_or("completed"),
+                };
+                if status != "completed" {
+                    if let Some(reason) = response["incomplete_details"]["reason"].as_str() {
+                        anyhow::bail!("provider response {status}: {reason}");
+                    }
+                    anyhow::bail!("provider response {status}");
+                }
+                anyhow::ensure!(
+                    response.is_object(),
+                    "provider stream omitted final response"
+                );
+                completed = true;
                 usage = parse_usage("responses", response);
                 if tools.is_empty() {
                     for call in parse_tool_calls("responses", response) {
@@ -1817,16 +1929,13 @@ fn stream_responses(
                     thinking_signature = parse_thinking_signature("responses", response, &thinking);
                 }
             }
-            "response.failed" | "error" => {
-                let message = event["response"]["error"]["message"]
-                    .as_str()
-                    .or_else(|| event["error"]["message"].as_str())
-                    .unwrap_or("stream error");
-                anyhow::bail!("provider stream error: {message}");
-            }
             _ => {}
         }
     }
+    anyhow::ensure!(
+        completed,
+        "provider stream ended before response.completed or response.done"
+    );
     finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
@@ -1836,6 +1945,7 @@ fn stream_generate_content(
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
+    let mut incomplete_reason = None;
     let mut text = String::new();
     let mut thinking = String::new();
     let mut thinking_signature: Option<String> = None;
@@ -1859,14 +1969,24 @@ fn stream_generate_content(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
             continue;
         };
-        if event["error"].is_object() {
-            let message = event["error"]["message"].as_str().unwrap_or("stream error");
-            anyhow::bail!("provider stream error: {message}");
+        check_stream_error(&event)?;
+        if let Some(reason) = event["promptFeedback"]["blockReason"].as_str()
+            && !matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED")
+        {
+            anyhow::bail!("provider blocked the prompt: {reason}");
         }
         if event["usageMetadata"].is_object() {
             usage = parse_usage("generate-content", &event);
         }
-        if let Some(parts) = event["candidates"][0]["content"]["parts"].as_array() {
+        let candidate = &event["candidates"][0];
+        match candidate["finishReason"].as_str() {
+            None | Some("" | "STOP") => {}
+            Some(reason @ ("MAX_TOKENS" | "CONTINUATION")) => {
+                incomplete_reason = Some(reason.to_owned());
+            }
+            Some(reason) => anyhow::bail!("provider stream stopped with finishReason: {reason}"),
+        }
+        if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
                 if part["functionCall"].is_object() {
                     for call in parse_tool_calls(
@@ -1903,6 +2023,13 @@ fn stream_generate_content(
                 }
             }
         }
+    }
+    // GenerateContent closes at EOF without requiring a separate SSE sentinel.
+    if let Some(reason) = incomplete_reason {
+        anyhow::ensure!(
+            tools.is_empty(),
+            "provider stream stopped with finishReason: {reason} during tool calls"
+        );
     }
     finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
@@ -2708,6 +2835,67 @@ mod tests {
     }
 
     #[test]
+    fn chat_completions_replays_all_tool_results_before_their_images() {
+        let calls = ["call_1", "call_2", "call_3"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            })
+            .to_vec();
+        let messages = [
+            ChatMessage::user("look"),
+            ChatMessage::assistant_tools("", calls),
+            ChatMessage::tool_with_images("", "call_1", vec![tiny_image()], false),
+            ChatMessage::tool("text result", "call_2"),
+            ChatMessage::tool_with_images(
+                "image result",
+                "call_3",
+                vec![ImageBlock::new("image/png", "REVG")],
+                false,
+            ),
+            ChatMessage::assistant("answer"),
+            ChatMessage::user("next question"),
+        ];
+        let api = "chat-completions";
+        let body = request_body(api, &image_model(api), &messages, &[], None, "off").unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "tool",
+                "user",
+                "user",
+                "assistant",
+                "user"
+            ]
+        );
+        assert_eq!(messages[2]["tool_call_id"], "call_1");
+        assert_eq!(messages[2]["content"], "(see attached image)");
+        assert_eq!(messages[3]["tool_call_id"], "call_2");
+        assert_eq!(messages[3]["content"], "text result");
+        assert_eq!(messages[4]["tool_call_id"], "call_3");
+        assert_eq!(
+            messages[5]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
+        assert_eq!(
+            messages[6]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,REVG"
+        );
+        assert_eq!(messages[7]["content"], "answer");
+        assert_eq!(messages[8]["content"], "next question");
+    }
+
+    #[test]
     fn downgrades_images_for_non_vision_models() {
         let image = tiny_image();
         let call = ToolCall {
@@ -3142,6 +3330,7 @@ mod tests {
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"plan\"}}\n\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
         );
         let completion = stream_messages(stream.as_bytes(), |_| {}).unwrap();
         assert_eq!(completion.thinking, "plan");
@@ -3210,6 +3399,112 @@ mod tests {
         }
     }
 
+    fn sse_data(payloads: &[&str]) -> String {
+        payloads
+            .iter()
+            .map(|payload| format!("data: {payload}\n\n"))
+            .collect()
+    }
+
+    #[test]
+    fn chat_stream_accepts_done_or_finish_reason_and_collects_trailing_usage() {
+        let delta = r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}"#;
+        let finish = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let usage = r#"{"choices":[],"usage":{"completion_tokens":2}}"#;
+        for payloads in [[delta, usage, "[DONE]"], [delta, finish, usage]] {
+            let mut events = Vec::new();
+            let stream = sse_data(&payloads);
+            let completion =
+                stream_chat_completions(stream.as_bytes(), |event| events.push(event)).unwrap();
+            assert_eq!(completion.text, "hello");
+            assert_eq!(completion.usage.output_tokens, 2);
+            assert_eq!(events, [StreamEvent::Text("hello".into())]);
+        }
+    }
+
+    #[test]
+    fn chat_stream_rejects_errors_and_truncation_after_tool_deltas() {
+        let delta = r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"read","arguments":"{}"}}]}}]}"#;
+        let finish = r#"{"choices":[{"finish_reason":"tool_calls"}]}"#;
+        let stream = sse_data(&[delta, finish, "[DONE]"]);
+        let completion = stream_chat_completions(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+
+        let payloads: &[(&[&str], &str)] = &[
+            (&[delta], "without [DONE] or finish_reason"),
+            (
+                &[
+                    delta,
+                    finish,
+                    r#"{"error":{"message":"upstream disconnected"}}"#,
+                    "[DONE]",
+                ],
+                "upstream disconnected",
+            ),
+            (
+                &[delta, r#"{"choices":[{"finish_reason":"error"}]}"#],
+                "finish_reason: error",
+            ),
+            (
+                &[
+                    delta,
+                    r#"{"choices":[{"finish_reason":"length"}]}"#,
+                    "[DONE]",
+                ],
+                "finish_reason: length",
+            ),
+        ];
+        for (payloads, expected) in payloads {
+            let stream = sse_data(payloads);
+            let error = stream_chat_completions(stream.as_bytes(), |_| {}).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn chat_stream_preserves_the_non_sse_json_fallback() {
+        let response = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
+        let completion = stream_chat_completions(response.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.text, "hello");
+        let response = r#"{"error":{"message":"provider unavailable"}}"#;
+        let error = stream_chat_completions(response.as_bytes(), |_| {}).unwrap_err();
+        assert!(
+            error.to_string().contains("provider unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn messages_stream_requires_message_stop_and_rejects_failed_tool_turns() {
+        let tool = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read"}}"#;
+        let tool_use = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#;
+        let message_stop = r#"{"type":"message_stop"}"#;
+        let stream = sse_data(&[tool, tool_use, message_stop]);
+        let completion = stream_messages(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+
+        let payloads: &[(&[&str], &str)] = &[
+            (&[tool, tool_use], "before message_stop"),
+            (
+                &[
+                    tool,
+                    r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+                    message_stop,
+                ],
+                "stop_reason: max_tokens",
+            ),
+            (
+                &[tool, r#"{"type":"error","error":{"message":"overloaded"}}"#],
+                "overloaded",
+            ),
+        ];
+        for (payloads, expected) in payloads {
+            let stream = sse_data(payloads);
+            let error = stream_messages(stream.as_bytes(), |_| {}).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
     #[test]
     fn responses_stream_forwards_native_deltas_and_tool_arguments() {
         let stream = concat!(
@@ -3243,6 +3538,51 @@ mod tests {
     }
 
     #[test]
+    fn responses_stream_accepts_codex_done_event() {
+        let stream = sse_data(&[
+            r#"{"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}]}}"#,
+        ]);
+        let completion = stream_responses(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+    }
+
+    #[test]
+    fn responses_stream_rejects_errors_and_missing_terminal_response_after_tool_calls() {
+        let tool = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}}"#;
+        for (payload, expected) in [
+            (None, "before response.completed"),
+            (Some("[DONE]"), "before response.completed"),
+            (
+                Some(
+                    r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                ),
+                "incomplete: max_output_tokens",
+            ),
+            (
+                Some(
+                    r#"{"type":"response.failed","response":{"error":{"message":"upstream failed"}}}"#,
+                ),
+                "upstream failed",
+            ),
+            (
+                Some(r#"{"type":"response.done","response":{"status":"incomplete"}}"#),
+                "response incomplete",
+            ),
+            (
+                Some(r#"{"type":"error","code":"server_error","message":"service unavailable"}"#),
+                "service unavailable",
+            ),
+        ] {
+            let mut stream = sse_data(&[tool]);
+            if let Some(payload) = payload {
+                stream.push_str(&sse_data(&[payload]));
+            }
+            let error = stream_responses(stream.as_bytes(), |_| {}).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
     fn gemini_stream_forwards_text_thoughts_and_function_calls() {
         let stream = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}]}}]}\n\n",
@@ -3268,6 +3608,33 @@ mod tests {
         assert_eq!(completion.tool_calls[0].arguments, r#"{"command":"ls"}"#);
         assert_eq!(completion.usage.input_tokens, 8);
         assert_eq!(completion.usage.cache_read_tokens, 2);
+    }
+
+    #[test]
+    fn gemini_stream_rejects_explicit_failures_after_function_calls() {
+        let call = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}"#;
+        for (payload, expected) in [
+            (
+                r#"{"error":{"message":"quota exceeded"}}"#,
+                "quota exceeded",
+            ),
+            (
+                r#"{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}"#,
+                "finishReason: MALFORMED_FUNCTION_CALL",
+            ),
+            (
+                r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#,
+                "finishReason: MAX_TOKENS",
+            ),
+            (
+                r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+                "blocked the prompt: SAFETY",
+            ),
+        ] {
+            let stream = sse_data(&[call, payload]);
+            let error = stream_generate_content(stream.as_bytes(), |_| {}).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[test]
