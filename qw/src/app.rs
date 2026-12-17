@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -220,6 +220,210 @@ impl ProviderView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpAddTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpAddField {
+    Name,
+    Transport,
+    Scope,
+    Command,
+    Args,
+    Env,
+    Cwd,
+    Url,
+    Headers,
+    Description,
+}
+
+impl McpAddField {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name *",
+            Self::Transport => "type",
+            Self::Scope => "scope",
+            Self::Command => "command *",
+            Self::Args => "args",
+            Self::Env => "env",
+            Self::Cwd => "cwd",
+            Self::Url => "url *",
+            Self::Headers => "headers",
+            Self::Description => "description",
+        }
+    }
+
+    pub(crate) fn is_toggle(self) -> bool {
+        matches!(self, Self::Transport | Self::Scope)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct McpAddForm {
+    pub(crate) field: usize,
+    pub(crate) transport: McpAddTransport,
+    pub(crate) scope: mcp::AddScope,
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) args: String,
+    pub(crate) env: String,
+    pub(crate) cwd: String,
+    pub(crate) url: String,
+    pub(crate) headers: String,
+    pub(crate) description: String,
+    pub(crate) error: Option<String>,
+}
+
+impl Default for McpAddForm {
+    fn default() -> Self {
+        Self {
+            field: 0,
+            transport: McpAddTransport::Stdio,
+            scope: mcp::AddScope::User,
+            name: String::new(),
+            command: String::new(),
+            args: String::new(),
+            env: String::new(),
+            cwd: String::new(),
+            url: String::new(),
+            headers: String::new(),
+            description: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl McpAddForm {
+    pub(crate) fn fields(&self) -> Vec<McpAddField> {
+        let mut fields = vec![
+            McpAddField::Name,
+            McpAddField::Transport,
+            McpAddField::Scope,
+        ];
+        match self.transport {
+            McpAddTransport::Stdio => fields.extend([
+                McpAddField::Command,
+                McpAddField::Args,
+                McpAddField::Env,
+                McpAddField::Cwd,
+            ]),
+            McpAddTransport::Http => fields.extend([McpAddField::Url, McpAddField::Headers]),
+        }
+        fields.push(McpAddField::Description);
+        fields
+    }
+
+    pub(crate) fn selected_field(&self) -> McpAddField {
+        let fields = self.fields();
+        fields
+            .get(self.field.min(fields.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(McpAddField::Name)
+    }
+
+    pub(crate) fn value(&self, field: McpAddField) -> &str {
+        match field {
+            McpAddField::Name => &self.name,
+            McpAddField::Transport => match self.transport {
+                McpAddTransport::Stdio => "stdio",
+                McpAddTransport::Http => "http",
+            },
+            McpAddField::Scope => match self.scope {
+                mcp::AddScope::User => "user",
+                mcp::AddScope::Project => "project",
+            },
+            McpAddField::Command => &self.command,
+            McpAddField::Args => &self.args,
+            McpAddField::Env => &self.env,
+            McpAddField::Cwd => &self.cwd,
+            McpAddField::Url => &self.url,
+            McpAddField::Headers => &self.headers,
+            McpAddField::Description => &self.description,
+        }
+    }
+
+    fn value_mut(&mut self, field: McpAddField) -> Option<&mut String> {
+        match field {
+            McpAddField::Name => Some(&mut self.name),
+            McpAddField::Command => Some(&mut self.command),
+            McpAddField::Args => Some(&mut self.args),
+            McpAddField::Env => Some(&mut self.env),
+            McpAddField::Cwd => Some(&mut self.cwd),
+            McpAddField::Url => Some(&mut self.url),
+            McpAddField::Headers => Some(&mut self.headers),
+            McpAddField::Description => Some(&mut self.description),
+            McpAddField::Transport | McpAddField::Scope => None,
+        }
+    }
+
+    fn move_field(&mut self, forward: bool) {
+        let count = self.fields().len();
+        if count == 0 {
+            return;
+        }
+        self.field = if forward {
+            (self.field + 1) % count
+        } else {
+            self.field.checked_sub(1).unwrap_or(count - 1)
+        };
+        self.error = None;
+    }
+
+    fn toggle(&mut self) {
+        match self.selected_field() {
+            McpAddField::Transport => {
+                self.transport = match self.transport {
+                    McpAddTransport::Stdio => McpAddTransport::Http,
+                    McpAddTransport::Http => McpAddTransport::Stdio,
+                };
+                let count = self.fields().len();
+                self.field = self.field.min(count.saturating_sub(1));
+            }
+            McpAddField::Scope => {
+                self.scope = match self.scope {
+                    mcp::AddScope::User => mcp::AddScope::Project,
+                    mcp::AddScope::Project => mcp::AddScope::User,
+                };
+            }
+            _ => {}
+        }
+        self.error = None;
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let field = self.selected_field();
+        if field.is_toggle() {
+            if text == " " {
+                self.toggle();
+            }
+            return;
+        }
+        if let Some(value) = self.value_mut(field) {
+            value.push_str(text);
+        }
+        self.error = None;
+    }
+
+    fn pop_text(&mut self) {
+        let field = self.selected_field();
+        if let Some(value) = self.value_mut(field) {
+            value.pop();
+        }
+        self.error = None;
+    }
+
+    fn clear_text(&mut self) {
+        let field = self.selected_field();
+        if let Some(value) = self.value_mut(field) {
+            value.clear();
+        }
+        self.error = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct McpLogin {
     pub(crate) server: String,
@@ -242,6 +446,7 @@ pub(crate) struct McpView {
     pub(crate) scroll: usize,
     pub(crate) message: Option<String>,
     pub(crate) login: Option<McpLogin>,
+    pub(crate) add: Option<McpAddForm>,
 }
 
 impl McpView {
@@ -253,6 +458,7 @@ impl McpView {
             scroll: 0,
             message: None,
             login: None,
+            add: None,
         };
         view.reload(data_dir, cwd);
         view
@@ -858,6 +1064,12 @@ impl App {
         }
     }
 
+    /// Connect enabled MCP servers in the background at startup, so HTTP
+    /// servers run the standard initialize/tools-list discovery immediately.
+    pub fn warm_mcp_connections(&mut self) {
+        self.start_mcp_connect_all();
+    }
+
     pub(crate) fn open_mcp_view(&mut self) {
         let data_dir = self.provider_data_dir.clone();
         let cwd = self.session.cwd().to_owned();
@@ -876,6 +1088,20 @@ impl App {
         std::thread::spawn(move || {
             crate::mcp::connect_all(&data_dir, &cwd);
             let _ = sender.send(Ok(String::new()));
+        });
+        self.mcp_refresh = Some(receiver);
+    }
+
+    fn start_mcp_refresh_all(&mut self) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match crate::mcp::reconnect_all(&data_dir, &cwd) {
+                Ok(()) => Ok(String::new()),
+                Err(error) => Err(error),
+            };
+            let _ = sender.send(result);
         });
         self.mcp_refresh = Some(receiver);
     }
@@ -1102,7 +1328,99 @@ impl App {
         }
     }
 
+    fn handle_mcp_add_key(&mut self, key: KeyEvent) {
+        let escape = key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL));
+        if escape {
+            if let Some(view) = &mut self.mcp_view {
+                view.add = None;
+            }
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            self.submit_mcp_add();
+            return;
+        }
+        let Some(view) = &mut self.mcp_view else {
+            return;
+        };
+        let Some(form) = &mut view.add else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => form.move_field(false),
+            KeyCode::Down | KeyCode::Tab => form.move_field(true),
+            KeyCode::Left | KeyCode::Right => {
+                if form.selected_field().is_toggle() {
+                    form.toggle();
+                }
+            }
+            KeyCode::Backspace => form.pop_text(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                form.clear_text()
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                form.push_text(&character.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_mcp_add(&mut self) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let Some(form) = self.mcp_view.as_ref().and_then(|view| view.add.clone()) else {
+            return;
+        };
+        let result = build_new_server(&form).and_then(|new| {
+            let name = new.name.clone();
+            mcp::config::add_server(&data_dir, &cwd, &new).map(|path| (name, path))
+        });
+        match result {
+            Ok((name, path)) => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.add = None;
+                    view.reload(&data_dir, &cwd);
+                    if let Some(index) = view
+                        .snapshot
+                        .servers
+                        .iter()
+                        .position(|status| status.name == name)
+                    {
+                        view.selected = index;
+                    }
+                    view.message = Some(format!("Added {name} to {}", path.display()));
+                }
+                self.start_mcp_connect_all();
+            }
+            Err(error) => {
+                if let Some(form) = self.mcp_view.as_mut().and_then(|view| view.add.as_mut()) {
+                    form.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
     fn handle_mcp_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.mcp_signin.is_some() {
+                self.cancel_mcp_sign_in();
+            }
+            self.mcp_view = None;
+            return;
+        }
+        if self
+            .mcp_view
+            .as_ref()
+            .is_some_and(|view| view.add.is_some())
+        {
+            self.handle_mcp_add_key(key);
+            return;
+        }
         if self
             .mcp_view
             .as_ref()
@@ -1202,6 +1520,15 @@ impl App {
             _ => {}
         }
 
+        if key.code == KeyCode::Char('a') {
+            if let Some(view) = &mut self.mcp_view {
+                view.add = Some(McpAddForm::default());
+                view.login = None;
+                view.message = None;
+            }
+            return;
+        }
+
         let selected = self
             .mcp_view
             .as_ref()
@@ -1272,7 +1599,7 @@ impl App {
             }
             KeyCode::Char('R') => {
                 message = Some("Reloading MCP servers…".into());
-                self.start_mcp_connect_all();
+                self.start_mcp_refresh_all();
             }
             _ => {}
         }
@@ -2554,6 +2881,10 @@ impl App {
                 self.handle_key(key);
             }
             Event::Paste(text) => {
+                if let Some(form) = self.mcp_view.as_mut().and_then(|view| view.add.as_mut()) {
+                    form.push_text(&text);
+                    return;
+                }
                 if let Some(input) = self
                     .mcp_view
                     .as_mut()
@@ -3020,6 +3351,7 @@ impl App {
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
             KeyCode::PageUp => {
@@ -3122,6 +3454,7 @@ impl App {
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
             KeyCode::PageUp => view.selected = view.selected.saturating_sub(5),
@@ -3231,6 +3564,10 @@ impl App {
     }
 
     fn handle_provider_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.provider_view = None;
+            return;
+        }
         if self
             .provider_view
             .as_ref()
@@ -4114,6 +4451,141 @@ fn command_invocation(name: &str, input: &str) -> String {
 fn models_query(text: &str, cursor: usize) -> Option<&str> {
     let before = &text[..cursor.min(text.len())];
     before.strip_prefix("/models ")
+}
+
+fn build_new_server(form: &McpAddForm) -> anyhow::Result<mcp::NewServer> {
+    let name = form.name.trim().to_owned();
+    if name.is_empty() {
+        anyhow::bail!("name is required");
+    }
+    let description = Some(form.description.trim().to_owned()).filter(|value| !value.is_empty());
+    let transport = match form.transport {
+        McpAddTransport::Stdio => {
+            let command = form.command.trim().to_owned();
+            if command.is_empty() {
+                anyhow::bail!("command is required for a stdio server");
+            }
+            let args = if form.args.trim().is_empty() {
+                Vec::new()
+            } else {
+                shell_words::split(form.args.trim())
+                    .map_err(|error| anyhow::anyhow!("invalid args: {error}"))?
+            };
+            let env = parse_key_values(&form.env, false)
+                .map_err(|error| anyhow::anyhow!("env: {error}"))?;
+            let cwd = Some(form.cwd.trim().to_owned()).filter(|value| !value.is_empty());
+            mcp::NewTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            }
+        }
+        McpAddTransport::Http => {
+            let url = form.url.trim().to_owned();
+            if url.is_empty() {
+                anyhow::bail!("url is required for an HTTP server");
+            }
+            let headers = parse_key_values(&form.headers, true)
+                .map_err(|error| anyhow::anyhow!("headers: {error}"))?;
+            mcp::NewTransport::Http { url, headers }
+        }
+    };
+    Ok(mcp::NewServer {
+        name,
+        scope: form.scope,
+        transport,
+        description,
+    })
+}
+
+fn parse_key_values(
+    input: &str,
+    allow_colon: bool,
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let input = input.trim();
+    let mut pairs = BTreeMap::new();
+    if input.is_empty() {
+        return Ok(pairs);
+    }
+    for segment in split_top_level_commas(input) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let split = if allow_colon {
+            match (segment.find('='), segment.find(':')) {
+                (Some(equals), Some(colon)) if colon < equals => segment.split_once(':'),
+                (Some(_), _) => segment.split_once('='),
+                (None, Some(_)) => segment.split_once(':'),
+                _ => None,
+            }
+        } else {
+            segment.split_once('=')
+        }
+        .ok_or_else(|| {
+            format!(
+                "expected NAME=VALUE for \"{segment}\"{}",
+                if allow_colon { " (or NAME: VALUE)" } else { "" }
+            )
+        })?;
+        let key = unquote(split.0.trim());
+        if key.is_empty() {
+            return Err(format!("empty name in \"{segment}\""));
+        }
+        let value = unquote(split.1.trim());
+        pairs.insert(key, value);
+    }
+    Ok(pairs)
+}
+
+fn split_top_level_commas(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote = None::<char>;
+    let mut escaped = false;
+    for character in input.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if quote.is_some() && character == '\\' {
+            current.push(character);
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            current.push(character);
+        } else if character == '"' || character == '\'' {
+            quote = Some(character);
+            current.push(character);
+        } else if character == ',' {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(character);
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let first = value.chars().next();
+        let last = value.chars().next_back();
+        if matches!(
+            (first, last),
+            (Some('"'), Some('"')) | (Some('\''), Some('\''))
+        ) {
+            return value[1..value.len() - 1].to_owned();
+        }
+    }
+    value.to_owned()
 }
 
 #[cfg(test)]
@@ -5136,6 +5608,59 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_goes_back_in_fullscreen_modes() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("prompt".into()))
+            .unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(session);
+
+        run_command(&mut app, "tree");
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.tree_view.is_none());
+
+        run_command(&mut app, "branch");
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.branch_view.is_none());
+
+        run_command(&mut app, "providers");
+        app.provider_view.as_mut().unwrap().input = Some(String::new());
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.provider_view.is_none());
+
+        run_command(&mut app, "resume");
+        if let Some(view) = app.session_view.as_mut() {
+            view.input = Some("name".into());
+        }
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.session_view.is_none());
+
+        run_command(&mut app, "mcp");
+        app.mcp_view.as_mut().unwrap().add = Some(McpAddForm::default());
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.mcp_view.is_none());
+
+        run_command(&mut app, "mcp");
+        app.mcp_view.as_mut().unwrap().login = Some(McpLogin {
+            server: "docs".into(),
+            url: None,
+            input: Some(String::new()),
+        });
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.mcp_view.is_none());
+
+        run_command(&mut app, "mcp");
+        app.mcp_view.as_mut().unwrap().detail = true;
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.mcp_view.is_none());
+    }
+
+    #[test]
     fn ctrl_g_closes_modal_views() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -6130,6 +6655,112 @@ mod tests {
         let view = app.provider_view.as_ref().unwrap();
         assert!(!view.statuses[0].logged_in);
         assert!(view.message.as_deref().unwrap().contains("Logged out"));
+    }
+
+    #[test]
+    fn mcp_menu_adds_a_stdio_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
+        run_command(&mut app, "mcp");
+        assert!(app.mcp_view.as_ref().unwrap().snapshot.servers.is_empty());
+
+        app.handle_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        let form = app.mcp_view.as_ref().unwrap().add.as_ref().unwrap();
+        assert_eq!(form.selected_field(), McpAddField::Name);
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.mcp_view
+                .as_ref()
+                .unwrap()
+                .add
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("name")
+        );
+
+        app.handle_event(Event::Paste("demo".into()));
+        for _ in 0..3 {
+            app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_event(Event::Paste("true".into()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("-y server".into()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("TOKEN=secret, OTHER=\"two words\"".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        let view = app.mcp_view.as_ref().unwrap();
+        assert!(view.add.is_none());
+        assert!(view.message.as_deref().unwrap().contains("Added demo"));
+        assert!(
+            view.snapshot
+                .servers
+                .iter()
+                .any(|server| server.name == "demo")
+        );
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(directory.path().join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        let entry = &saved["mcpServers"]["demo"];
+        assert_eq!(entry["command"], "true");
+        assert_eq!(entry["args"][1], "server");
+        assert_eq!(entry["env"]["TOKEN"], "secret");
+        assert_eq!(entry["env"]["OTHER"], "two words");
+        assert_eq!(entry["exposure"], "direct");
+    }
+
+    #[test]
+    fn mcp_add_form_supports_http_toggle_and_project_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
+        run_command(&mut app, "mcp");
+        app.handle_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_event(Event::Paste("remote".into()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.mcp_view
+                .as_ref()
+                .unwrap()
+                .add
+                .as_ref()
+                .unwrap()
+                .transport,
+            McpAddTransport::Http
+        );
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.mcp_view.as_ref().unwrap().add.as_ref().unwrap().field,
+            2
+        );
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("https://example.com/mcp".into()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("Authorization=Bearer secret".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.mcp_view.as_ref().unwrap();
+        assert!(view.add.is_none());
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(directory.path().join(".qw/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            saved["mcpServers"]["remote"]["headers"]["Authorization"],
+            "Bearer secret"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Model Context Protocol client, configuration, and `/mcp` management state.
 
+mod cache;
 pub mod client;
 pub mod config;
 mod naming;
@@ -15,7 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 
 use self::client::{Client, RemoteTool};
-pub use self::config::{Exposure, find_server};
+pub use self::config::{AddScope, Exposure, NewServer, NewTransport, find_server};
 use self::config::{
     OAuthConfig, ServerConfig, TransportConfig, load_config, set_server_enabled,
     set_server_exposure,
@@ -84,6 +85,7 @@ pub struct ServerStatus {
     pub state: StatusState,
     pub instructions: Option<String>,
     pub server_info: Option<String>,
+    pub capabilities: Vec<String>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -98,6 +100,7 @@ struct ServerMeta {
     tools: Vec<RemoteTool>,
     instructions: Option<String>,
     server_info: Option<String>,
+    capabilities: Value,
 }
 
 #[derive(Debug)]
@@ -221,6 +224,23 @@ fn connect_slot(
     cwd: &Path,
     data_dir: &Path,
 ) -> std::result::Result<Arc<ServerSlot>, String> {
+    connect_slot_inner(server, cwd, data_dir, false)
+}
+
+fn connect_slot_refresh(
+    server: &ServerConfig,
+    cwd: &Path,
+    data_dir: &Path,
+) -> std::result::Result<Arc<ServerSlot>, String> {
+    connect_slot_inner(server, cwd, data_dir, true)
+}
+
+fn connect_slot_inner(
+    server: &ServerConfig,
+    cwd: &Path,
+    data_dir: &Path,
+    refresh: bool,
+) -> std::result::Result<Arc<ServerSlot>, String> {
     let key = server_key(server, cwd);
     let (slot, connector) = {
         let mut manager = lock(manager());
@@ -234,7 +254,7 @@ fn connect_slot(
         }
     };
     if connector {
-        let result = establish(server, cwd, data_dir);
+        let result = establish(server, cwd, data_dir, refresh);
         let mut state = lock(&slot.state);
         match result {
             Ok(connected) => *state = SlotState::Connected(Arc::new(connected)),
@@ -268,17 +288,51 @@ fn establish(
     server: &ServerConfig,
     cwd: &Path,
     data_dir: &Path,
+    refresh: bool,
 ) -> anyhow::Result<ConnectedServer> {
     let mut client = Client::connect(server, cwd, data_dir)?;
+    let key = server_key(server, cwd);
+    let cached = cache::load(data_dir, &key);
+    let capabilities = client.capabilities().clone();
+    let protocol_version = client.protocol_version().to_owned();
+    let stateless = client.is_stateless();
+    let instructions = client.instructions().map(str::to_owned);
+    let server_info = client.server_info().map(str::to_owned);
     let tools = if client.has_tools_capability() {
-        client.list_tools(None)?
+        let cache_hit = !refresh
+            && cached.as_ref().is_some_and(|entry| {
+                entry.protocol_version == protocol_version
+                    && entry.stateless == stateless
+                    && entry.capabilities == capabilities
+            });
+        if cache_hit {
+            cached.map(|entry| entry.tools).unwrap_or_default()
+        } else {
+            client.list_tools(None)?
+        }
     } else {
         Vec::new()
     };
+    let _ = cache::save(
+        data_dir,
+        &cache::CachedServer {
+            version: 1,
+            key,
+            server_name: server.name.clone(),
+            protocol_version: protocol_version.clone(),
+            stateless,
+            server_info: server_info.clone(),
+            instructions: instructions.clone(),
+            capabilities: capabilities.clone(),
+            tools: tools.clone(),
+            cached_at: cache::now(),
+        },
+    );
     let meta = ServerMeta {
         tools,
-        instructions: client.instructions().map(str::to_owned),
-        server_info: client.server_info().map(str::to_owned),
+        instructions,
+        server_info,
+        capabilities,
     };
     Ok(ConnectedServer {
         client: Mutex::new(client),
@@ -343,9 +397,45 @@ pub fn reconnect(data_dir: &Path, cwd: &Path, name: &str) -> std::result::Result
     let server = find_server(data_dir, cwd, name).map_err(|error| format!("{error:#}"))?;
     forget_server(name);
     if server.enabled {
-        connect_slot(&server, cwd, data_dir)?;
+        connect_slot_refresh(&server, cwd, data_dir)?;
     }
     Ok(())
+}
+
+/// Drop all connections and reconnect enabled servers with a fresh tool list.
+pub fn reconnect_all(data_dir: &Path, cwd: &Path) -> std::result::Result<(), String> {
+    let loaded = load_config(data_dir, cwd);
+    let enabled = loaded
+        .servers
+        .iter()
+        .filter(|server| server.enabled)
+        .collect::<Vec<_>>();
+    for server in &enabled {
+        forget_server(&server.name);
+    }
+    let results = std::thread::scope(|scope| {
+        let handles = enabled
+            .iter()
+            .map(|server| scope.spawn(move || connect_slot_refresh(server, cwd, data_dir)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("MCP connection panicked".to_owned()))
+            })
+            .collect::<Vec<_>>()
+    });
+    let errors = results
+        .into_iter()
+        .filter_map(|result| result.err())
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 pub fn set_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -391,38 +481,71 @@ pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
     let loaded = load_config(data_dir, cwd);
     let mut servers = Vec::with_capacity(loaded.servers.len());
     for server in &loaded.servers {
-        let mut tools = Vec::new();
+        let key = server_key(server, cwd);
+        let cached = cache::load(data_dir, &key);
+        let mut live_tools = None;
         let mut state = StatusState::Disconnected;
-        let mut instructions = None;
-        let mut server_info = None;
         if !server.enabled {
             state = StatusState::Disabled;
-        } else {
-            let key = server_key(server, cwd);
-            if let Some(slot) = lookup_slot(&key) {
-                let guard = lock(&slot.state);
-                match &*guard {
-                    SlotState::Connecting => state = StatusState::Connecting,
-                    SlotState::NeedsAuth(challenge) => {
-                        state = StatusState::NeedsAuth(challenge.clone())
-                    }
-                    SlotState::Failed(error) => state = StatusState::Failed(error.clone()),
-                    SlotState::Connected(connected) => {
-                        state = StatusState::Connected;
-                        instructions = connected.meta.instructions.clone();
-                        server_info = connected.meta.server_info.clone();
-                        for tool in &connected.meta.tools {
-                            tools.push(ToolStatus {
-                                name: tool.name.clone(),
-                                exposed_name: tool.exposed_name.clone(),
-                                description: tool.description.clone(),
-                                exposure: server.effective_exposure(&tool.name),
-                            });
-                        }
-                    }
+        } else if let Some(slot) = lookup_slot(&key) {
+            let guard = lock(&slot.state);
+            match &*guard {
+                SlotState::Connecting => state = StatusState::Connecting,
+                SlotState::NeedsAuth(challenge) => {
+                    state = StatusState::NeedsAuth(challenge.clone())
+                }
+                SlotState::Failed(error) => state = StatusState::Failed(error.clone()),
+                SlotState::Connected(connected) => {
+                    state = StatusState::Connected;
+                    live_tools = Some(connected.meta.tools.clone());
                 }
             }
         }
+        let tools_source = live_tools
+            .as_deref()
+            .or_else(|| cached.as_ref().map(|entry| entry.tools.as_slice()));
+        let tools = tools_source
+            .map(|tools| tool_statuses(server, tools))
+            .unwrap_or_default();
+        let instructions = match &state {
+            StatusState::Connected => lookup_slot(&key).and_then(|slot| {
+                let guard = lock(&slot.state);
+                match &*guard {
+                    SlotState::Connected(connected) => connected.meta.instructions.clone(),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        }
+        .or_else(|| cached.as_ref().and_then(|entry| entry.instructions.clone()));
+        let server_info = match &state {
+            StatusState::Connected => lookup_slot(&key).and_then(|slot| {
+                let guard = lock(&slot.state);
+                match &*guard {
+                    SlotState::Connected(connected) => connected.meta.server_info.clone(),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        }
+        .or_else(|| cached.as_ref().and_then(|entry| entry.server_info.clone()));
+        let capabilities = match &state {
+            StatusState::Connected => lookup_slot(&key)
+                .and_then(|slot| {
+                    let guard = lock(&slot.state);
+                    match &*guard {
+                        SlotState::Connected(connected) => {
+                            Some(capability_names(&connected.meta.capabilities))
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_default(),
+            _ => cached
+                .as_ref()
+                .map(|entry| capability_names(&entry.capabilities))
+                .unwrap_or_default(),
+        };
         servers.push(ServerStatus {
             name: server.name.clone(),
             enabled: server.enabled,
@@ -434,6 +557,7 @@ pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
             state,
             instructions,
             server_info,
+            capabilities,
             tools,
         });
     }
@@ -441,6 +565,27 @@ pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
         servers,
         errors: loaded.errors,
     }
+}
+
+fn tool_statuses(server: &ServerConfig, tools: &[RemoteTool]) -> Vec<ToolStatus> {
+    tools
+        .iter()
+        .map(|tool| ToolStatus {
+            name: tool.name.clone(),
+            exposed_name: tool.exposed_name.clone(),
+            description: tool.description.clone(),
+            exposure: server.effective_exposure(&tool.name),
+        })
+        .collect()
+}
+
+fn capability_names(capabilities: &Value) -> Vec<String> {
+    let mut names = capabilities
+        .as_object()
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// Tool declarations for every enabled, reachable MCP tool.
@@ -1167,6 +1312,7 @@ server.serve_forever()
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         let port_file = directory.path().join("port");
+        let count_file = directory.path().join("tools-list-count");
         let script = directory.path().join("fake_stateless.py");
         std::fs::write(
             &script,
@@ -1174,6 +1320,7 @@ server.serve_forever()
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port_file = sys.argv[1]
+count_file = sys.argv[2]
 seen_initialize = False
 
 class Handler(BaseHTTPRequestHandler):
@@ -1214,6 +1361,8 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if method == "tools/list":
+            with open(count_file, "a") as handle:
+                handle.write("1")
             assert meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28", meta
             assert self.headers.get("Mcp-Method") == "tools/list"
             ok({"tools": [
@@ -1270,6 +1419,7 @@ server.serve_forever()
         let mut child = std::process::Command::new("python3")
             .arg(&script)
             .arg(&port_file)
+            .arg(&count_file)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1305,14 +1455,14 @@ server.serve_forever()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["mcp__stateless__lookup"]);
-        let snapshot = snapshot(&data_dir, &cwd);
-        assert_eq!(snapshot.servers[0].state, StatusState::Connected);
+        let first_snapshot = snapshot(&data_dir, &cwd);
+        assert_eq!(first_snapshot.servers[0].state, StatusState::Connected);
         assert_eq!(
-            snapshot.servers[0].instructions.as_deref(),
+            first_snapshot.servers[0].instructions.as_deref(),
             Some("stateless instructions")
         );
         assert_eq!(
-            snapshot.servers[0].server_info.as_deref(),
+            first_snapshot.servers[0].server_info.as_deref(),
             Some("fake-stateless 1.0")
         );
 
@@ -1332,6 +1482,33 @@ server.serve_forever()
         );
         assert_eq!(result.output, "found needle");
         assert!(!result.is_error);
+
+        // Dropping the live connection and reconnecting uses the cached tool
+        // list when the negotiated capabilities and protocol match.
+        assert!(
+            snapshot(&data_dir, &cwd).servers[0]
+                .capabilities
+                .contains(&"tools".to_owned())
+        );
+        let server = find_server(&data_dir, &cwd, "stateless").unwrap();
+        forget_key(&server_key(&server, &cwd));
+        let cached_specs = tool_specs(&data_dir, &cwd);
+        assert!(
+            cached_specs
+                .iter()
+                .any(|spec| spec.name == "mcp__stateless__lookup")
+        );
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().len(), 1);
+        assert!(
+            std::fs::read_dir(data_dir.join("cache").join("mcp"))
+                .unwrap()
+                .next()
+                .is_some()
+        );
+
+        // An explicit reconnect refreshes the cached tools.
+        reconnect(&data_dir, &cwd, "stateless").unwrap();
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().len(), 2);
 
         let _ = child.kill();
         let _ = child.wait();
@@ -1607,6 +1784,12 @@ server.serve_forever()
             .unwrap();
         assert_eq!(state["tokens"]["access_token"], "access-2");
         assert_eq!(state["tokens"]["refresh_token"], "refresh-2");
+        assert!(
+            state
+                .get("discovery")
+                .and_then(|discovery| discovery.get("authorizationServerMetadata"))
+                .is_some()
+        );
 
         assert!(logout(&data_dir, &cwd, "remote").unwrap());
         assert!(!logout(&data_dir, &cwd, "remote").unwrap());

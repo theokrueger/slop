@@ -245,14 +245,16 @@ impl Tokens {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct ProtectedResourceMetadata {
     resource: Option<String>,
     authorization_servers: Vec<String>,
     scopes_supported: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct AuthServerMetadata {
     issuer: String,
     authorization_endpoint: String,
@@ -265,10 +267,13 @@ struct AuthServerMetadata {
     authorization_response_iss_parameter_supported: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Discovery {
     authorization_server_url: String,
+    #[serde(rename = "authorizationServerMetadata")]
     metadata: AuthServerMetadata,
+    #[serde(default)]
     resource_metadata: Option<ProtectedResourceMetadata>,
 }
 
@@ -477,7 +482,9 @@ pub fn refresh_tokens(
     let Some(client) = client else {
         return Ok(None);
     };
-    let discovered = discover_server(
+    let discovered = resolve_discovery(
+        data_dir,
+        name,
         server_url,
         settings,
         challenge.and_then(|challenge| challenge.resource_metadata_url.as_deref()),
@@ -856,6 +863,34 @@ fn discover_server(
         metadata,
         resource_metadata,
     })
+}
+
+fn resolve_discovery(
+    data_dir: &Path,
+    name: &str,
+    server_url: &str,
+    settings: &OAuthConfig,
+    challenge_resource_metadata_url: Option<&str>,
+) -> std::result::Result<Discovery, String> {
+    if settings.auth_server_metadata_url.is_none() {
+        let state = load_state(data_dir, name, server_url);
+        if let Some(discovery) = state.discovery
+            && let Ok(discovery) = serde_json::from_value::<Discovery>(discovery)
+            && !discovery.authorization_server_url.is_empty()
+            && !discovery.metadata.token_endpoint.is_empty()
+        {
+            return Ok(discovery);
+        }
+    }
+    let discovery = discover_server(server_url, settings, challenge_resource_metadata_url)?;
+    if settings.auth_server_metadata_url.is_none()
+        && let Ok(value) = serde_json::to_value(&discovery)
+    {
+        let _ = modify_state(data_dir, name, server_url, |state| {
+            state.discovery = Some(value);
+        });
+    }
+    Ok(discovery)
 }
 
 fn select_resource(
@@ -1500,7 +1535,9 @@ fn run_sign_in_inner(
     {
         return Ok(format!("Signed in to {}", server.name));
     }
-    let discovered = discover_server(
+    let discovered = resolve_discovery(
+        data_dir,
+        &server.name,
         &server_url,
         &settings,
         challenge

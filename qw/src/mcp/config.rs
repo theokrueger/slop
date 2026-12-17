@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -785,6 +785,164 @@ pub fn set_server_exposure(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddScope {
+    User,
+    Project,
+}
+
+#[derive(Debug, Clone)]
+pub enum NewTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct NewServer {
+    pub name: String,
+    pub scope: AddScope,
+    pub transport: NewTransport,
+    pub description: Option<String>,
+}
+
+/// Add a new server to the user or project `mcp.json`, preserving the rest
+/// of the file. Refuses names that already exist or share a namespace.
+pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<PathBuf> {
+    if !is_valid_server_name(&server.name) {
+        bail!(
+            "invalid server name \"{}\" (use letters, digits, \"_\" and \"-\")",
+            server.name
+        );
+    }
+    let namespace = mcp_namespace(&server.name);
+    if let Some(other) = load_config(data_dir, cwd)
+        .servers
+        .iter()
+        .find(|other| other.name == server.name || mcp_namespace(&other.name) == namespace)
+    {
+        if other.name == server.name {
+            bail!("MCP server \"{}\" is already configured", server.name);
+        }
+        bail!(
+            "server \"{}\" conflicts with \"{}\" (names differing only in - and _ share a namespace)",
+            server.name,
+            other.name
+        );
+    }
+    let path = match server.scope {
+        AddScope::User => user_config_path(data_dir),
+        AddScope::Project => project_config_path(cwd),
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let original = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut parsed = if original.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str::<Value>(original)
+            .with_context(|| format!("failed to parse {}", path.display()))?
+    };
+    let object = parsed
+        .as_object_mut()
+        .with_context(|| format!("{}: expected a JSON object", path.display()))?;
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("{}: expected an \"mcpServers\" object", path.display()))?;
+    if let Some(existing) = servers
+        .keys()
+        .find(|existing| *existing == &server.name || mcp_namespace(existing) == namespace)
+    {
+        if existing == &server.name {
+            bail!(
+                "{} already defines MCP server \"{}\"",
+                path.display(),
+                server.name
+            );
+        }
+        bail!(
+            "{} defines \"{}\", which conflicts with \"{}\"",
+            path.display(),
+            existing,
+            server.name
+        );
+    }
+    let mut entry = Map::new();
+    match &server.transport {
+        NewTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            if command.trim().is_empty() {
+                bail!("command is required for a stdio server");
+            }
+            entry.insert("command".into(), Value::String(command.trim().to_owned()));
+            if !args.is_empty() {
+                entry.insert(
+                    "args".into(),
+                    Value::Array(args.iter().map(|arg| Value::String(arg.clone())).collect()),
+                );
+            }
+            if !env.is_empty() {
+                entry.insert(
+                    "env".into(),
+                    Value::Object(
+                        env.iter()
+                            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(cwd) = cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()) {
+                entry.insert("cwd".into(), Value::String(cwd.to_owned()));
+            }
+        }
+        NewTransport::Http { url, headers } => {
+            if !valid_http_url(url.trim()) {
+                bail!("url must be an http or https URL");
+            }
+            entry.insert("url".into(), Value::String(url.trim().to_owned()));
+            if !headers.is_empty() {
+                entry.insert(
+                    "headers".into(),
+                    Value::Object(
+                        headers
+                            .iter()
+                            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(description) = server
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+    {
+        entry.insert("description".into(), Value::String(description.to_owned()));
+    }
+    entry.insert(
+        "exposure".into(),
+        Value::String(Exposure::Direct.as_str().into()),
+    );
+    servers.insert(server.name.clone(), Value::Object(entry));
+    let indent = detect_indent(original).unwrap_or_else(|| "  ".to_owned());
+    write_json(&path, &parsed, &indent)?;
+    Ok(path)
+}
+
 pub fn find_server(data_dir: &Path, cwd: &Path, name: &str) -> Result<ServerConfig> {
     load_config(data_dir, cwd)
         .servers
@@ -1242,5 +1400,76 @@ mod tests {
         let loaded = load_config(&data, &cwd);
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.errors.len(), 4);
+    }
+
+    #[test]
+    fn adds_servers_to_user_and_project_configs() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{
+  "keep": true,
+  "mcpServers": {
+    "existing": { "command": "old" }
+  }
+}
+"#,
+        );
+        let mut env = BTreeMap::new();
+        env.insert("TOKEN".into(), "secret".into());
+        let server = NewServer {
+            name: "demo-x".into(),
+            scope: AddScope::User,
+            transport: NewTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "server".into()],
+                env,
+                cwd: Some("workspace".into()),
+            },
+            description: Some("Demo server".into()),
+        };
+        let path = add_server(&data, &cwd, &server).unwrap();
+        assert_eq!(path, user_config_path(&data));
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["keep"], true);
+        assert_eq!(value["mcpServers"]["existing"]["command"], "old");
+        assert_eq!(value["mcpServers"]["demo-x"]["command"], "npx");
+        assert_eq!(value["mcpServers"]["demo-x"]["args"][1], "server");
+        assert_eq!(value["mcpServers"]["demo-x"]["env"]["TOKEN"], "secret");
+        assert_eq!(value["mcpServers"]["demo-x"]["cwd"], "workspace");
+        assert_eq!(value["mcpServers"]["demo-x"]["description"], "Demo server");
+        assert_eq!(value["mcpServers"]["demo-x"]["exposure"], "direct");
+        let loaded = load_config(&data, &cwd);
+        assert_eq!(loaded.servers.len(), 2);
+
+        assert!(add_server(&data, &cwd, &server).is_err());
+        let mut conflicting = server.clone();
+        conflicting.name = "demo_x".into();
+        assert!(add_server(&data, &cwd, &conflicting).is_err());
+
+        let project = NewServer {
+            name: "remote".into(),
+            scope: AddScope::Project,
+            transport: NewTransport::Http {
+                url: "https://example.com/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer x".into())]),
+            },
+            description: None,
+        };
+        let project_path = add_server(&data, &cwd, &project).unwrap();
+        assert_eq!(project_path, project_config_path(&cwd));
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
+        assert_eq!(
+            value["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            value["mcpServers"]["remote"]["headers"]["Authorization"],
+            "Bearer x"
+        );
+        assert!(value["mcpServers"]["remote"].get("description").is_none());
     }
 }

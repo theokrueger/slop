@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -40,7 +41,7 @@ const STATELESS_ERROR_CODES: [i64; 3] = [HEADER_MISMATCH_ERROR_CODE, -32021, -32
 const RESTART_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INPUT_METHODS: [&str; 3] = ["tools/call", "resources/read", "prompts/get"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteTool {
     pub name: String,
     pub exposed_name: String,
@@ -156,6 +157,14 @@ impl Client {
 
     pub fn is_stateless(&self) -> bool {
         self.stateless
+    }
+
+    pub fn capabilities(&self) -> &Value {
+        &self.server_capabilities
+    }
+
+    pub fn protocol_version(&self) -> &str {
+        &self.protocol_version
     }
 
     pub fn request(

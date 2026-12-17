@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, BranchView, McpView, ProviderView, SessionView};
+use crate::app::{App, BranchView, McpAddField, McpView, ProviderView, SessionView};
 use crate::chat::{ChatItem, ChatLog, ChatSelection};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::{SPINNER_FRAMES, SessionState, Status};
@@ -223,16 +223,31 @@ fn draw_sessions(
     }
 
     if area.height >= 3 {
-        let status = view
-            .input
-            .as_ref()
-            .map(|input| format!("name: {input}"))
-            .or_else(|| view.message.clone());
-        if let Some(status) = status {
+        let status_row = area.y + area.height.saturating_sub(2);
+        if let Some(input) = &view.input {
+            let prefix = "name: ";
             frame.render_widget(
-                Paragraph::new(status).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Paragraph::new(format!("{prefix}{input}"))
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
                 Rect {
-                    y: area.y + area.height.saturating_sub(2),
+                    y: status_row,
+                    height: 1,
+                    ..area
+                },
+            );
+            paint_block_cursor(
+                frame,
+                area,
+                (UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(input.as_str())) as u16,
+                status_row,
+                theme,
+            );
+        } else if let Some(message) = &view.message {
+            frame.render_widget(
+                Paragraph::new(message.clone())
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Rect {
+                    y: status_row,
                     height: 1,
                     ..area
                 },
@@ -434,14 +449,23 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
         } else {
             "api key"
         };
+        let prefix = format!("{label}: ");
         frame.render_widget(
-            Paragraph::new(format!("{label}: {value}"))
+            Paragraph::new(format!("{prefix}{value}"))
                 .style(Style::default().fg(theme.accent).bg(theme.bg)),
             Rect {
                 y: status_row,
                 height: 1,
                 ..area
             },
+        );
+        paint_block_cursor(
+            frame,
+            area,
+            (UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(value.as_str()))
+                as u16,
+            status_row,
+            theme,
         );
     } else if let Some(message) = &view.message {
         frame.render_widget(
@@ -459,6 +483,10 @@ fn draw_mcp(frame: &mut Frame<'_>, area: Rect, view: &mut McpView, theme: &Theme
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     frame.render_widget(Block::default().style(normal), area);
     if area.height < 2 {
+        return;
+    }
+    if view.add.is_some() {
+        draw_mcp_add(frame, area, view, theme);
         return;
     }
     if view.login.is_some() {
@@ -497,7 +525,7 @@ fn draw_mcp_list(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Them
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("up/down move | enter details | l login | L logout | e enable | x exposure | r reconnect | R reload | esc close")
+        Paragraph::new("enter details | a add | l login | L logout | e enable | x exposure | r reconnect | R reload | esc close")
             .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
@@ -603,6 +631,98 @@ fn draw_mcp_list(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Them
     }
 }
 
+fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
+    let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    let Some(form) = view.add.clone() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new("mcp / add server").style(accent.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new("up/down move | left/right toggle | enter save | esc cancel").style(muted),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+    let fields = form.fields();
+    let body_height = area.height.saturating_sub(3) as usize;
+    if body_height > 0 {
+        let start = if form.field >= body_height {
+            (form.field + 1 - body_height).min(fields.len().saturating_sub(body_height))
+        } else {
+            0
+        };
+        for (index, field) in fields.iter().enumerate().skip(start).take(body_height) {
+            let selected = index == form.field;
+            let background = if selected {
+                theme.menu_selection
+            } else {
+                theme.bg
+            };
+            let style = Style::default().fg(theme.fg).bg(background);
+            let label_style = Style::default().fg(theme.accent).bg(background);
+            let value = form.value(*field);
+            let placeholder = match field {
+                McpAddField::Name | McpAddField::Command | McpAddField::Url => "required",
+                McpAddField::Args => "e.g. -y server",
+                McpAddField::Env => "KEY=VALUE, ...",
+                McpAddField::Headers => "Name=Value, ...",
+                McpAddField::Cwd | McpAddField::Description => "optional",
+                McpAddField::Transport | McpAddField::Scope => "",
+            };
+            let mut spans = vec![
+                Span::styled(if selected { "> " } else { "  " }, style),
+                Span::styled(format!("{:<12}", field.label()), label_style),
+            ];
+            if value.is_empty() && !selected && !placeholder.is_empty() {
+                spans.push(Span::styled(
+                    placeholder.to_owned(),
+                    Style::default().fg(theme.fg_light).bg(background),
+                ));
+            } else {
+                spans.push(Span::styled(value.to_owned(), style));
+            }
+            let row = area.y + 1 + (index - start) as u16;
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)).style(style),
+                Rect {
+                    y: row,
+                    height: 1,
+                    ..area
+                },
+            );
+            if selected && !field.is_toggle() {
+                paint_block_cursor(
+                    frame,
+                    area,
+                    14 + UnicodeWidthStr::width(value) as u16,
+                    row,
+                    theme,
+                );
+            }
+        }
+    }
+    if area.height >= 3 {
+        let status_row = area.y + area.height.saturating_sub(2);
+        if let Some(error) = &form.error {
+            frame.render_widget(
+                Paragraph::new(format!("error: {error}"))
+                    .style(Style::default().fg(theme.fg).bg(theme.err_bg)),
+                Rect {
+                    y: status_row,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+    }
+}
+
 fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
@@ -642,7 +762,6 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
         lines.push(Line::from(vec![
             Span::styled("> ", accent),
             Span::styled(input.to_owned(), normal),
-            Span::styled("_", accent),
         ]));
     } else {
         lines.push(Line::from(Span::styled(
@@ -650,6 +769,11 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
             muted,
         )));
     }
+    let cursor_input = login
+        .url
+        .as_ref()
+        .map(|_| login.input.as_deref().unwrap_or_default().to_owned());
+    let cursor_line = lines.len().saturating_sub(1);
     let body_height = area.height.saturating_sub(3) as usize;
     for (offset, line) in lines.iter().take(body_height).enumerate() {
         frame.render_widget(
@@ -659,6 +783,17 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
                 height: 1,
                 ..area
             },
+        );
+    }
+    if let Some(input) = cursor_input
+        && cursor_line < body_height
+    {
+        paint_block_cursor(
+            frame,
+            area,
+            (UnicodeWidthStr::width("> ") + UnicodeWidthStr::width(input.as_str())) as u16,
+            area.y + 1 + cursor_line as u16,
+            theme,
         );
     }
     if area.height >= 3
@@ -696,7 +831,7 @@ fn draw_mcp_detail(
     );
     frame.render_widget(
         Paragraph::new(
-            "up/down scroll | enter back | l login | L logout | e enable | x exposure | r reconnect | esc back",
+            "up/down scroll | enter back | a add | l login | L logout | e enable | x exposure | r reconnect | esc back",
         )
         .style(muted),
         Rect {
@@ -740,6 +875,14 @@ fn draw_mcp_detail(
     if let Some(server_info) = &status.server_info {
         lines.push(label("server", server_info.clone()));
     }
+    lines.push(label(
+        "capabilities",
+        if status.capabilities.is_empty() {
+            "none".into()
+        } else {
+            status.capabilities.join(", ")
+        },
+    ));
     if let Some(instructions) = &status.instructions {
         for line in instructions.lines() {
             lines.push(Line::from(Span::styled(format!("  {line}"), normal)));
@@ -1639,6 +1782,17 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     }
 }
 
+fn paint_block_cursor(frame: &mut Frame<'_>, area: Rect, column: u16, row: u16, theme: &Theme) {
+    if area.is_empty() {
+        return;
+    }
+    let x = (area.x + column).min(area.x + area.width.saturating_sub(1));
+    if let Some(cell) = frame.buffer_mut().cell_mut((x, row)) {
+        cell.fg = theme.fg;
+        cell.bg = theme.cursor;
+    }
+}
+
 fn draw_prompt(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1709,12 +1863,15 @@ fn draw_prompt(
         area,
     );
 
-    let cursor_x = (area.x + PROMPT_PREFIX.width() as u16 + wrapped.cursor_column as u16)
-        .min(area.x + area.width.saturating_sub(1));
     let cursor_y = area.y + wrapped.cursor_row.saturating_sub(first_row) as u16;
-    if show_cursor && let Some(cell) = frame.buffer_mut().cell_mut((cursor_x, cursor_y)) {
-        cell.fg = theme.fg;
-        cell.bg = theme.cursor;
+    if show_cursor {
+        paint_block_cursor(
+            frame,
+            area,
+            PROMPT_PREFIX.width() as u16 + wrapped.cursor_column as u16,
+            cursor_y,
+            theme,
+        );
     }
 }
 
@@ -2956,6 +3113,61 @@ third"
     }
 
     #[test]
+    fn modal_text_inputs_use_block_cursor() {
+        let theme = Theme::from(&Config::default());
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        run_command(&mut app, "providers");
+        let selected = app
+            .provider_view
+            .as_ref()
+            .unwrap()
+            .statuses
+            .iter()
+            .position(|provider| provider.id == "opencode-go")
+            .unwrap();
+        app.provider_view.as_mut().unwrap().selected = selected;
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(Event::Paste("abc".into()));
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let y = (0..10)
+            .find(|y| row(&terminal, *y).contains("api key: ***"))
+            .unwrap();
+        let x = "api key: ***".len() as u16;
+        assert_eq!(
+            terminal.backend().buffer().cell((x, y)).unwrap().bg,
+            theme.cursor
+        );
+
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(crate::session::SessionManager::in_memory(directory.path()));
+        run_command(&mut app, "mcp");
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(Event::Paste("demo".into()));
+        let backend = TestBackend::new(70, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer().cell((18, 1)).unwrap().bg,
+            theme.cursor
+        );
+    }
+
+    #[test]
     fn providers_view_lists_status_and_login_input() {
         let directory = tempfile::tempdir().unwrap();
         let theme = Theme::from(&Config::default());
@@ -3063,6 +3275,22 @@ third"
         assert!(login_screen.contains("https://example.com/authorize?state=abc"));
         assert!(login_screen.contains("submit redirect URL"));
         assert!(login_screen.contains("code=x"));
+
+        let view = app.mcp_view.as_mut().unwrap();
+        view.login = None;
+        view.add = Some(crate::app::McpAddForm {
+            name: "demo".into(),
+            ..Default::default()
+        });
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let add_screen = screen_rows(&terminal);
+        assert!(add_screen.contains("mcp / add server"));
+        assert!(add_screen.contains("name *"));
+        assert!(add_screen.contains("demo"));
+        assert!(add_screen.contains("command *"));
+        assert!(add_screen.contains("up/down move"));
     }
 
     #[test]

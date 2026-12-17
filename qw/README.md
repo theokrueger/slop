@@ -39,16 +39,24 @@ Alt+H does not reveal logged-out providers. Hiding preserves caches and does not
 disable an active or configured default model. Ctrl+U clears modal text input.
 
 `/mcp` manages Model Context Protocol servers: Up/Down select, Enter opens the
-server details and tool list, `l` signs in to an OAuth server (showing the
-authorization URL and accepting a pasted redirect URL), `L` signs out, `e`
-enables or disables the server, `x` cycles its exposure (`codemode`,
-`deferred`, `direct`, `hidden`), `r` reconnects it, `R` reloads configuration
-and reconnects all enabled servers, and Esc or Ctrl+G closes the screen (Esc in
-details returns to the list; Esc while signing in cancels the sign-in).
-Enabled-state and exposure changes are written back to the `mcp.json` that
-defines the server without replacing unrelated content. Connections are
-attempted in the background when the screen opens and before model requests;
-failures and servers needing sign-in are shown in the list and details.
+server details and tool list, `a` opens the add-server form, `l` signs in to an
+OAuth server (showing the authorization URL and accepting a pasted redirect
+URL), `L` signs out, `e` enables or disables the server, `x` cycles its
+exposure (`codemode`, `deferred`, `direct`, `hidden`), `r` reconnects it, `R`
+reloads configuration and reconnects all enabled servers, and Esc or Ctrl+G
+closes the screen (Esc in details returns to the list; Esc while adding or
+signing in cancels that screen). The add form asks for a name, stdio or HTTP
+transport, user or project scope, the transport fields (`command`, `args`,
+`env`, `cwd` for stdio; `url`, `headers` for HTTP), and an optional
+description; `args` use shell-style quoting, and `env`/`headers` are comma
+separated `NAME=VALUE` pairs with optional quotes. Enter validates and adds the
+server to `mcp.json` (with `exposure: "direct"`), reloads the list, and starts
+connecting; errors stay in the form so fields can be fixed. Enabled-state,
+exposure, and added-server writes preserve unrelated content in the file.
+Enabled servers connect in the background at startup (running the standard
+`initialize` and `tools/list` discovery), when the screen opens, after a server
+is added, and before model requests; failures and servers needing sign-in are
+shown in the list and details.
 
 `/resume` opens the session picker. Tab switches between the current folder and
 all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
@@ -122,7 +130,7 @@ above whatever is already typed; press it repeatedly to recover the rest.
 - **Alt+X**: open or close the command menu (typing `/` at the start of the prompt opens it too)
 - **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
-- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output, and marking a running tool failed); otherwise quit
+- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output, and marking a running tool failed); otherwise quit. In fullscreen views (tree, branch, providers, resume, MCP) it closes the active view and returns to the chat
 - **Esc**: toggle the session tree (or close the active menu or modal view)
 - **Ctrl+G**: close the active menu or modal view (same cancel behavior as Esc)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
@@ -145,9 +153,11 @@ prompt grows with wrapped and explicit lines up to seven rows, with `^` / `v`
 indicators for hidden content above or below. Multiline prompts highlight the
 current line's text, hl-line-style, without filling the trailing blank space;
 an empty cursor line highlights the whole line instead.
-The prompt cursor blinks while the terminal window has focus and is solid
-otherwise, except that it stays solid while positioned over existing text
-inside a line; terminals that do not report focus events always blink. Shift+Enter
+The prompt cursor is a filled block that blinks while the terminal window has
+focus and is solid otherwise, except that it stays solid while positioned over
+existing text inside a line; terminals that do not report focus events always
+blink. Modal text inputs (provider login, session rename, and MCP add/login
+screens) use the same block cursor. Shift+Enter
 and Alt+Enter require a terminal that supports the kitty keyboard protocol;
 other terminals may report them as plain Enter, so Shift+Enter cannot insert a
 newline and Alt+Enter cannot queue a follow-up.
@@ -314,6 +324,17 @@ resources are saved under `~/.local/share/qw/tool-output/`); text over 20 KB
 keeps its start and end around a truncation marker and the full text is saved
 under the tool-output directory. MCP connections stay open across turns and a
 failed connection is retried on a later turn or with `/mcp`.
+
+Server metadata is cached heavily. The negotiated protocol version,
+capabilities, server info, instructions, and tool list are kept in memory for
+the whole session and persisted under `~/.local/share/qw/cache/mcp/`, keyed by
+the server configuration fingerprint. Reconnecting with matching protocol and
+capabilities reuses the cached tool list instead of calling `tools/list` again,
+and `/mcp` shows cached tools and capabilities even when a server is offline,
+needs sign-in, or is disabled. `r` reconnects one server with a fresh tool
+list, and `R` reconnects all enabled servers and refreshes their caches.
+OAuth authorization-server discovery metadata is cached in `mcp-auth.json` and
+reused for token refreshes.
 
 ## Sessions
 

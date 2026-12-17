@@ -84,6 +84,7 @@ fn main() -> Result<()> {
     if cli.resume {
         app.open_session_picker(false);
     }
+    app.warm_mcp_connections();
     let result = qw::runtime::run(&mut app, &theme, &config.general.editor);
     qw::mcp::shutdown();
     result
