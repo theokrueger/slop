@@ -292,8 +292,8 @@ pub struct ToolCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub parameters: serde_json::Value,
 }
 
@@ -2083,6 +2083,11 @@ fn http_error(error: ureq::Error) -> anyhow::Error {
     }
 }
 
+/// Current credential token for a provider, for features such as MCP `auth`.
+pub fn access_token(data_dir: &Path, provider_id: &str) -> Option<String> {
+    find(provider_id).and_then(|provider| resolved_key(data_dir, provider))
+}
+
 fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
     let mut auth = load_auth(data_dir);
     if provider.id() == "openai-plan" && auth.providers.contains_key(provider.id()) {
@@ -2385,8 +2390,8 @@ mod tests {
         );
 
         let tools = vec![ToolSpec {
-            name: "bash",
-            description: "run",
+            name: "bash".into(),
+            description: "run".into(),
             parameters: serde_json::json!({"type": "object"}),
         }];
         let model = test_model("chat-completions");
@@ -2426,8 +2431,8 @@ mod tests {
         assert_eq!(calls[1].id, "call_1");
 
         let tools = vec![ToolSpec {
-            name: "bash",
-            description: "run",
+            name: "bash".into(),
+            description: "run".into(),
             parameters: serde_json::json!({"type": "object"}),
         }];
         let model = test_model("chat-completions");
@@ -2488,8 +2493,8 @@ mod tests {
 
         let model = test_model("generate-content");
         let tools = vec![ToolSpec {
-            name: "bash",
-            description: "run",
+            name: "bash".into(),
+            description: "run".into(),
             parameters: serde_json::json!({"type": "object"}),
         }];
         let body = request_body(

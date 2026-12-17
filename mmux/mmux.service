@@ -18,8 +18,8 @@ Type=simple
 # - TERM/COLORTERM: panes have no terminal of their own to inherit these from,
 #   and full-screen programs such as `emacs -nw` and `pi` exit immediately
 #   without a TERM.
-# - %h/.pi/agent/bin: mmux looks up `pi` on the daemon's PATH (and checks it
-#   for the memory MCP integration), which shell files do not provide.
+# - %h/.pi/agent/bin: mmux looks up `pi` on the daemon's PATH, which shell
+#   files do not provide.
 # `$$` is an escaped dollar: systemd would otherwise expand `$PATH` from its
 # own (un-sourced) environment before bash runs, discarding the sourced PATH.
 Environment=TERM=xterm-256color

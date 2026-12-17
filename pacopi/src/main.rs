@@ -383,11 +383,11 @@ fn main() -> ! {
 
     // ---- load the saved bank -------------------------------------------
     let bank = flash_store::load().unwrap_or_else(Bank::factory);
-    let mut state = State::with_bank(bank);
+    let mut state = State::with_physical_bank(bank);
     let mut input = Rp2350Input::new(matrix, adc, adc_a, adc_b, adc_master, sys_freq);
     let panel: PanelState = input.poll();
-    // The physical pots are wherever they were left; keep the loaded patch
-    // until a pot actually moves (soft takeover in `State`).
+    // Start pickup at the real slider positions, without moving the stored
+    // values. Fixed selectors, volume and tempo follow the panel immediately.
     state.note_panel_synced(panel);
     state.update(panel);
 
@@ -407,7 +407,7 @@ fn main() -> ! {
     let mut missed = 0u32;
     let mut max_work_us = 0u32;
     let mut save_errors = 0u32;
-    let mut save_after = None;
+    let mut pending_save: Option<(u64, Bank)> = None;
     loop {
         wait_until(&timer, next);
         let started = timer.get_counter().ticks();
@@ -468,11 +468,12 @@ fn main() -> ! {
         let panel = input.poll();
         state.tick(panel, 1.0 / CONTROL_HZ as f32);
 
-        if state.save_requested {
-            state.save_requested = false;
+        if pending_save.is_none()
+            && let Some(bank) = state.save_requested.take()
+        {
             output.backend_mut().fade_to_silence(true);
             // Give the ramp and queued DAC frames time to reach the output.
-            save_after = Some(started + 6 * CONTROL_US);
+            pending_save = Some((started + 6 * CONTROL_US, bank));
         }
 
         let derived = OutputState::derive(&state);
@@ -506,16 +507,20 @@ fn main() -> ! {
         }
         ticks = ticks.wrapping_add(1);
 
-        if save_after.is_some_and(|deadline| started >= deadline) {
-            save_after = None;
+        if let Some((deadline, bank)) = pending_save.as_ref()
+            && started >= *deadline
+        {
             // ROM erase/program pauses the CPU, not PIO/DMA. Do not let the
             // DAC replay the last ring contents while the flash is busy.
             output.backend_mut().mute();
             // Allow the current frame and four TX FIFO words to drain.
             cortex_m::asm::delay(SYS_HZ / AUDIO_HZ * 6);
-            if !flash_store::save(&state.saved) {
+            let ok = flash_store::save(bank);
+            if !ok {
                 save_errors = save_errors.wrapping_add(1);
             }
+            state.complete_save(*bank, ok);
+            pending_save = None;
             output.backend_mut().reprime();
             output.backend_mut().fade_to_silence(false);
             next = timer.get_counter().ticks() + CONTROL_US;

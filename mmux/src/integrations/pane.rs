@@ -1,13 +1,10 @@
 //! Built-in programs a pane can open.
 
-use std::path::Path;
-
 use uuid::Uuid;
 
 use crate::config::PaneConfig;
 
 const SESSION_ID_KEY: &str = "session_id";
-const FILE_KEY: &str = "file";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PaneIntegration {
@@ -20,6 +17,8 @@ pub enum PaneIntegration {
     Bash,
     /// pi with a session id owned by this pane.
     Pi,
+    /// qw harness.
+    Qw,
     /// Emacs in terminal mode.
     Emacs,
 }
@@ -27,13 +26,14 @@ pub enum PaneIntegration {
 impl PaneIntegration {
     /// Integrations a selector pane can chainload. `Select` is intentionally
     /// absent: choosing it would leave the pane as a selector.
-    pub const ALL: [Self; 3] = [Self::Bash, Self::Pi, Self::Emacs];
+    pub const ALL: [Self; 4] = [Self::Bash, Self::Pi, Self::Qw, Self::Emacs];
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Select => "select",
             Self::Bash => "bash",
             Self::Pi => "pi",
+            Self::Qw => "qw",
             Self::Emacs => "emacs",
         }
     }
@@ -43,6 +43,7 @@ impl PaneIntegration {
             "select" => Some(Self::Select),
             "bash" => Some(Self::Bash),
             "pi" => Some(Self::Pi),
+            "qw" => Some(Self::Qw),
             "emacs" => Some(Self::Emacs),
             _ => None,
         }
@@ -63,6 +64,7 @@ impl PaneIntegration {
             Self::Select => "select".to_owned(),
             Self::Bash => shell.to_owned(),
             Self::Pi => "pi".to_owned(),
+            Self::Qw => "qw".to_owned(),
             Self::Emacs => "emacs".to_owned(),
         }
     }
@@ -80,22 +82,6 @@ impl PaneIntegration {
         pane
     }
 
-    /// Whether this integration can open a file for editing.
-    pub fn can_edit_files(self) -> bool {
-        matches!(self, Self::Emacs)
-    }
-
-    /// Fresh pane definition that opens `path` for editing.
-    pub fn edit_file(self, path: &Path) -> Option<PaneConfig> {
-        if !self.can_edit_files() {
-            return None;
-        }
-        let mut pane = self.create();
-        pane.metadata
-            .insert(FILE_KEY.into(), path.to_string_lossy().into_owned());
-        Some(pane)
-    }
-
     /// Resolves a pane's command from its stored integration metadata.
     pub fn apply(self, pane: &mut PaneConfig) {
         match self {
@@ -108,13 +94,13 @@ impl PaneIntegration {
                     .clone();
                 pane.command = vec!["pi".into(), "--session-id".into(), session];
             }
-            Self::Emacs => {
-                let mut command = vec!["emacs".into(), "-nw".into()];
-                if let Some(file) = pane.metadata.get(FILE_KEY) {
-                    command.push(file.clone());
-                }
-                pane.command = command;
+            Self::Qw if pane.command.is_empty() => {
+                pane.command = vec!["qw".into()];
             }
+            Self::Emacs if pane.command.is_empty() => {
+                pane.command = vec!["emacs".into(), "-nw".into()];
+            }
+            Self::Qw | Self::Emacs => {}
         }
     }
 }
@@ -162,6 +148,17 @@ mod tests {
     }
 
     #[test]
+    fn qw_opens_the_harness() {
+        let mut pane = PaneIntegration::Qw.create();
+        PaneIntegration::Qw.apply(&mut pane);
+        assert_eq!(pane.integration.as_deref(), Some("qw"));
+        assert_eq!(pane.command, vec!["qw".to_owned()]);
+        assert_eq!(PaneIntegration::parse("qw"), Some(PaneIntegration::Qw));
+        assert_eq!(PaneIntegration::Qw.label("bash"), "qw");
+        assert!(PaneIntegration::ALL.contains(&PaneIntegration::Qw));
+    }
+
+    #[test]
     fn emacs_runs_in_terminal_mode() {
         let mut pane = PaneIntegration::Emacs.create();
         PaneIntegration::Emacs.apply(&mut pane);
@@ -175,23 +172,22 @@ mod tests {
     }
 
     #[test]
-    fn emacs_can_open_a_file() {
-        let path = Path::new("/tmp/note.md");
-        let mut pane = PaneIntegration::Emacs.edit_file(path).unwrap();
-        PaneIntegration::Emacs.apply(&mut pane);
-        assert_eq!(
-            pane.command,
-            vec![
-                "emacs".to_owned(),
-                "-nw".to_owned(),
-                "/tmp/note.md".to_owned()
-            ]
-        );
-        assert_eq!(
-            pane.metadata.get("file").map(String::as_str),
-            Some("/tmp/note.md")
-        );
-        assert!(PaneIntegration::Bash.edit_file(path).is_none());
+    fn restore_preserves_saved_arguments() {
+        for (integration, command) in [
+            (
+                PaneIntegration::Qw,
+                vec!["qw".to_owned(), "--resume".to_owned()],
+            ),
+            (
+                PaneIntegration::Emacs,
+                vec!["emacs".to_owned(), "-nw".to_owned(), "notes.org".to_owned()],
+            ),
+        ] {
+            let mut pane = integration.create();
+            pane.command = command.clone();
+            integration.apply(&mut pane);
+            assert_eq!(pane.command, command);
+        }
     }
 
     #[test]

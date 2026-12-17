@@ -10,15 +10,11 @@ use ratatui::layout::Rect;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use crate::config::Config;
-use crate::integrations;
 use crate::integrations::PaneIntegration;
-use crate::memory::{Author, DocKind, Filters, Memory, NewDoc, Update, Workspace};
 use crate::protocol::{
     ClientMessage, MouseButton, MouseEventMsg, MouseKind, PROTOCOL_VERSION, ServerMessage,
     write_message,
 };
-use crate::session::layout::Direction;
 use crate::session::pane::{LinePos, Pane, WheelRoute};
 use crate::session::{PaneId, ProjectId, Session, SessionEvent, View, default_project_name};
 mod tty;
@@ -30,10 +26,12 @@ use crate::ui::{
 use tty::Tty;
 
 type ClientId = u64;
-type Outbound = mpsc::UnboundedSender<ServerMessage>;
+type Outbound = mpsc::Sender<ServerMessage>;
 
 /// Lines one wheel notch moves, the usual terminal default.
 const WHEEL_LINES: u8 = 3;
+/// Disconnect a stalled client rather than accumulating unbounded redraws.
+const OUTBOUND_CAPACITY: usize = 64;
 
 /// Events from client connection tasks.
 #[derive(Debug)]
@@ -73,7 +71,7 @@ struct Client {
     tty: Tty,
     needs_redraw: bool,
     drag_pane: Option<PaneId>,
-    /// Each client has its own screen (project selector, help, memory, panes)
+    /// Each client has its own screen (project selector, help, panes)
     /// while the session below it is shared.
     ui: UiState,
 }
@@ -84,13 +82,7 @@ pub struct Server {
     next_client: ClientId,
     control_tx: mpsc::UnboundedSender<ControlEvent>,
     control_rx: Option<mpsc::UnboundedReceiver<ControlEvent>>,
-    memory: Option<Arc<Memory>>,
-    editor: PaneIntegration,
     workspace_root: PathBuf,
-    integration_warning: Option<String>,
-    /// Memory document count per project, for the status bar of whichever
-    /// project a client is looking at.
-    memory_counts: HashMap<ProjectId, usize>,
     /// Text of the last selection, shared by every client so a copy in one
     /// client can be pasted from another.
     kill: String,
@@ -98,35 +90,18 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(
-        session: Session,
-        config: Arc<Config>,
-        workspace_root: PathBuf,
-        memory: Option<Arc<Memory>>,
-    ) -> Self {
+    pub fn new(session: Session, workspace_root: PathBuf) -> Self {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let integration_warning = integrations::check_all(&config)
-            .into_iter()
-            .find_map(|status| status.readiness.message());
-        let editor = PaneIntegration::parse(&config.memory.editor)
-            .filter(|integration| integration.can_edit_files())
-            .unwrap_or(PaneIntegration::Emacs);
-        let mut server = Self {
+        Self {
             session,
             clients: HashMap::new(),
             next_client: 1,
             control_tx,
             control_rx: Some(control_rx),
-            memory,
-            editor,
             workspace_root,
-            integration_warning,
-            memory_counts: HashMap::new(),
             kill: String::new(),
             dirty: true,
-        };
-        server.refresh_memory_counts();
-        server
+        }
     }
 
     /// Runs until SIGINT/SIGTERM, then saves and stops every pane.
@@ -135,8 +110,6 @@ impl Server {
         listener: UnixListener,
         mut session_events: mpsc::UnboundedReceiver<SessionEvent>,
     ) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shutdown = Box::pin(shutdown_signal());
         // Take the control receiver out of `self` so the select futures
         // borrow locals, leaving `self` available inside each branch.
@@ -159,7 +132,6 @@ impl Server {
                         self.handle_session(event);
                     }
                 }
-                _ = ticker.tick() => self.tick(),
             }
             self.drain(&mut control_rx, &mut session_events);
             self.render();
@@ -243,7 +215,7 @@ impl Server {
                         }
                         self.dirty = true;
                     }
-                    Mode::Projects | Mode::PathPicker | Mode::Memory | Mode::Help => {}
+                    Mode::Projects | Mode::PathPicker | Mode::Help => {}
                 }
             }
             ControlEvent::Resize { id, rows, cols } => {
@@ -332,10 +304,14 @@ impl Server {
                     .map(|(id, _)| *id)
                     .collect();
                 for id in clients {
-                    if let Some(client) = self.clients.get(&id) {
-                        let _ = client
+                    let failed = self.clients.get(&id).is_some_and(|client| {
+                        client
                             .tx
-                            .send(ServerMessage::Clipboard { text: text.clone() });
+                            .try_send(ServerMessage::Clipboard { text: text.clone() })
+                            .is_err()
+                    });
+                    if failed {
+                        self.clients.remove(&id);
                     }
                 }
             }
@@ -447,8 +423,14 @@ impl Server {
             return;
         }
         self.kill = text.clone();
-        if let Some(client) = self.clients.get(&id) {
-            let _ = client.tx.send(ServerMessage::Clipboard { text });
+        let failed = self.clients.get(&id).is_some_and(|client| {
+            client
+                .tx
+                .try_send(ServerMessage::Clipboard { text })
+                .is_err()
+        });
+        if failed {
+            self.clients.remove(&id);
         }
     }
 
@@ -667,7 +649,6 @@ impl Server {
                             .set_project_view_size(id, (client.rows, client.cols));
                     }
                     self.session.resize_project(id);
-                    self.refresh_memory_counts();
                     self.session.save();
                     self.dirty = true;
                 }
@@ -685,22 +666,7 @@ impl Server {
             Action::RestoreProject(id) => self.restore_project(client, id),
             Action::DeleteProject(id) => self.delete_project(client, id),
             Action::RenameProject { id, name } => self.rename_project(client, id, &name),
-            Action::CreateMemory(title) => self.create_memory(client, &title),
-            Action::ArchiveMemory(slug) => self.archive_memory(client, &slug),
-            Action::RestoreMemory(id) => self.restore_memory(client, &id),
-            Action::DeleteMemory(id) => self.delete_memory(client, &id),
             Action::LoadArchives => self.load_archives(client),
-            Action::LoadMemory => {
-                self.reload_memory_for(client);
-                self.load_memory_preview_for(client);
-                self.dirty = true;
-            }
-            Action::ReadMemory(slug) => {
-                self.load_memory_doc_for(client, &slug);
-                self.dirty = true;
-            }
-            Action::EditMemory(slug) => self.edit_memory(client, &slug),
-            Action::RenameMemory { slug, title } => self.rename_memory(client, &slug, &title),
         }
     }
 
@@ -739,7 +705,10 @@ impl Server {
                     picker.query.trim().to_owned(),
                     picker.selected_path(),
                     picker.typed_is_path_like(),
-                    picker.new_directory_name().map(str::to_owned),
+                    match picker.entries.get(picker.selected) {
+                        Some(crate::ui::PathEntry::New { name }) => Some(name.clone()),
+                        _ => None,
+                    },
                 )
             })
         else {
@@ -757,14 +726,17 @@ impl Server {
             return;
         }
         let mut candidates = Vec::new();
+        // For a plain-name filter, the highlighted row is authoritative.
+        // The raw query may also name a real directory, but moving the
+        // selection must not be ignored just because that directory exists.
+        if !path_like && let Some(path) = selected {
+            candidates.push(path);
+        }
         if !typed.is_empty() {
             let mut path = crate::fsutil::expand_tilde(Path::new(&typed));
             if !path.is_absolute() {
                 path = cwd.join(path);
             }
-            candidates.push(path);
-        }
-        if !path_like && let Some(path) = selected {
             candidates.push(path);
         }
         let mut chosen = None;
@@ -897,7 +869,6 @@ impl Server {
             .create_project(cwd, Some(name.to_owned()), PaneIntegration::Select)
         {
             Ok(project) => {
-                self.refresh_memory_counts();
                 self.session.save();
                 let focus = self.session.project(project.id).and_then(|p| p.focus);
                 let view = View::of(project.id, focus);
@@ -935,30 +906,6 @@ impl Server {
                 self.dirty = true;
             }
             Err(err) => self.set_error(client, err.to_string()),
-        }
-    }
-
-    fn rename_memory(&mut self, client: ClientId, slug: &str, title: &str) {
-        self.pop_prompt(client);
-        let Some((memory, workspace)) = self.memory_context(client, false) else {
-            return;
-        };
-        match memory.update(
-            &workspace,
-            slug,
-            Update {
-                title: Some(title.to_owned()),
-                ..Default::default()
-            },
-        ) {
-            Ok(doc) => {
-                self.reload_memory_for(client);
-                self.select_memory(client, &doc.slug);
-                self.load_memory_preview_for(client);
-                self.set_status(client, format!("renamed memory {}", doc.title));
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
         }
     }
 
@@ -1001,68 +948,22 @@ impl Server {
             }
         }
         self.refresh_project_archives();
-        self.refresh_memory_counts();
     }
 
     fn load_archives(&mut self, client: ClientId) {
-        let Some(mode) = self.clients.get(&client).map(|client| client.ui.mode) else {
+        if !self
+            .clients
+            .get(&client)
+            .is_some_and(|client| client.ui.mode == Mode::Projects)
+        {
             return;
-        };
-        match mode {
-            Mode::Projects => {
-                let items = self.archived_project_items();
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.switcher.archived_items = items;
-                    client.ui.switcher.selected = 0;
-                }
-                self.dirty = true;
-            }
-            Mode::Memory => {
-                let archived = self
-                    .clients
-                    .get(&client)
-                    .is_some_and(|client| client.ui.memory.archived);
-                if archived {
-                    self.load_archived_memory(client);
-                } else {
-                    self.reload_memory_for(client);
-                    self.load_memory_preview_for(client);
-                }
-            }
-            _ => {}
         }
-    }
-
-    fn load_archived_memory(&mut self, client: ClientId) {
-        let Some(cwd) = self
-            .session
-            .view_project(&self.view(client))
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(client, "no active project");
-            return;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(client, "project memory is disabled");
-            return;
-        };
-        let workspace = match memory.workspace_view(&cwd) {
-            Ok(workspace) => workspace,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
-        };
-        match memory.archived(&workspace) {
-            Ok(docs) => {
-                if let Some(client) = self.clients.get_mut(&client) {
-                    client.ui.memory.archived_docs = docs;
-                    client.ui.memory.selected = 0;
-                }
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
+        let items = self.archived_project_items();
+        if let Some(client) = self.clients.get_mut(&client) {
+            client.ui.switcher.archived_items = items;
+            client.ui.switcher.selected = 0;
         }
+        self.dirty = true;
     }
 
     fn archived_project_items(&self) -> Vec<ArchivedProjectItem> {
@@ -1094,7 +995,6 @@ impl Server {
     fn restore_project(&mut self, client: ClientId, id: uuid::Uuid) {
         match self.session.restore_archived(id) {
             Ok(project) => {
-                self.refresh_memory_counts();
                 self.session.save();
                 self.session.resize_project(project.id);
                 self.refresh_project_archives();
@@ -1123,190 +1023,13 @@ impl Server {
         }
     }
 
-    fn create_memory(&mut self, client: ClientId, title: &str) {
-        self.pop_prompt(client);
-        let Some((memory, workspace)) = self.memory_context(client, true) else {
-            return;
-        };
-        match memory.add(
-            &workspace,
-            NewDoc {
-                title: title.to_owned(),
-                kind: DocKind::Note,
-                body: String::new(),
-                ..Default::default()
-            },
-            &Author::user(),
-        ) {
-            Ok(doc) => {
-                if let Some(c) = self.clients.get_mut(&client) {
-                    c.ui.memory.archived = false;
-                    c.ui.memory.filter.clear();
-                    c.ui.memory.filter_editing = false;
-                    c.ui.memory.selected = 0;
-                }
-                self.reload_memory_for(client);
-                self.load_memory_preview_for(client);
-                self.select_memory(client, &doc.slug);
-                self.refresh_memory_counts();
-                self.set_status(client, format!("created memory {}", doc.slug));
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
-        }
-    }
-
-    fn archive_memory(&mut self, client: ClientId, slug: &str) {
-        let Some((memory, workspace)) = self.memory_context(client, false) else {
-            return;
-        };
-        match memory.archive(&workspace, slug) {
-            Ok(doc) => {
-                self.reload_memory_for(client);
-                self.load_memory_preview_for(client);
-                self.refresh_memory_counts();
-                self.set_status(client, format!("archived memory {}", doc.slug));
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
-        }
-    }
-
-    fn delete_memory(&mut self, client: ClientId, id: &str) {
-        let Some((memory, workspace)) = self.memory_context(client, false) else {
-            return;
-        };
-        match memory.purge_archived(&workspace, id) {
-            Ok(()) => {
-                self.load_archived_memory(client);
-                self.set_status(client, "deleted archived memory");
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
-        }
-    }
-
-    fn restore_memory(&mut self, client: ClientId, id: &str) {
-        let Some((memory, workspace)) = self.memory_context(client, false) else {
-            return;
-        };
-        match memory.restore_archived(&workspace, id) {
-            Ok(doc) => {
-                if let Some(c) = self.clients.get_mut(&client) {
-                    c.ui.memory.archived = false;
-                    c.ui.memory.filter.clear();
-                    c.ui.memory.filter_editing = false;
-                    c.ui.memory.selected = 0;
-                }
-                self.reload_memory_for(client);
-                self.load_memory_preview_for(client);
-                self.select_memory(client, &doc.slug);
-                self.refresh_memory_counts();
-                self.set_status(client, format!("restored memory {}", doc.slug));
-                self.dirty = true;
-            }
-            Err(err) => self.set_memory_error(client, err.to_string()),
-        }
-    }
-
     fn close_client(&mut self, id: ClientId, reason: &str) {
         if let Some(client) = self.clients.remove(&id) {
-            let _ = client.tx.send(ServerMessage::Close {
+            let _ = client.tx.try_send(ServerMessage::Close {
                 reason: reason.to_owned(),
             });
         }
         self.dirty = true;
-    }
-
-    /// Memory document counts per project, so the status bar can show the
-    /// count for whichever project each client is looking at.
-    fn refresh_memory_counts(&mut self) {
-        let Some(memory) = self.memory.clone() else {
-            return;
-        };
-        let mut counts = HashMap::new();
-        for project in self.session.projects() {
-            counts.insert(project.id, count_memories(&memory, &project.cwd));
-        }
-        if counts != self.memory_counts {
-            self.memory_counts = counts;
-            self.dirty = true;
-        }
-    }
-
-    fn tick(&mut self) {
-        self.refresh_memory_counts();
-        let memory_clients: Vec<ClientId> = self
-            .clients
-            .iter()
-            .filter(|(_, client)| client.ui.mode == Mode::Memory)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &memory_clients {
-            self.reload_memory_for(*id);
-            self.load_memory_preview_for(*id);
-        }
-        if !memory_clients.is_empty() {
-            self.dirty = true;
-        }
-    }
-
-    fn reload_memory_for(&mut self, id: ClientId) {
-        if !self.clients.contains_key(&id) {
-            return;
-        }
-        let Some((memory, workspace)) = self.memory_context(id, false) else {
-            return;
-        };
-        match memory.summaries(&workspace, &Filters::default()) {
-            Ok(docs) => {
-                if let Some(client) = self.clients.get_mut(&id) {
-                    client
-                        .ui
-                        .set_memory_docs(docs, self.integration_warning.clone());
-                }
-            }
-            Err(err) => self.set_memory_error(id, err.to_string()),
-        }
-    }
-
-    fn memory_context(&mut self, id: ClientId, create: bool) -> Option<(Arc<Memory>, Workspace)> {
-        let Some(cwd) = self
-            .session
-            .view_project(&self.view(id))
-            .map(|project| project.cwd.clone())
-        else {
-            self.set_memory_error(id, "no active project");
-            return None;
-        };
-        let Some(memory) = self.memory.clone() else {
-            self.set_memory_error(id, "project memory is disabled");
-            return None;
-        };
-        let resolved = if create {
-            memory.workspace_for(&cwd)
-        } else {
-            memory.workspace_view(&cwd)
-        };
-        match resolved {
-            Ok(workspace) => Some((memory, workspace)),
-            Err(err) => {
-                self.set_memory_error(id, err.to_string());
-                None
-            }
-        }
-    }
-
-    fn select_memory(&mut self, id: ClientId, slug: &str) {
-        if let Some(client) = self.clients.get_mut(&id)
-            && let Some(index) = client
-                .ui
-                .visible_docs()
-                .iter()
-                .position(|doc| doc.slug == slug)
-        {
-            client.ui.memory.selected = index;
-        }
     }
 
     fn set_error(&mut self, id: ClientId, message: impl Into<String>) {
@@ -1321,77 +1044,6 @@ impl Server {
         }
     }
 
-    fn set_memory_error(&mut self, id: ClientId, message: impl Into<String>) {
-        if let Some(client) = self.clients.get_mut(&id) {
-            client.ui.set_memory_error(message);
-        }
-    }
-
-    fn edit_memory(&mut self, client: ClientId, slug: &str) {
-        let Some((memory, workspace)) = self.memory_context(client, false) else {
-            return;
-        };
-        let path = match memory.doc_path(&workspace, slug) {
-            Ok(path) => path,
-            Err(err) => {
-                self.set_memory_error(client, err.to_string());
-                return;
-            }
-        };
-        if !path.is_file() {
-            self.set_memory_error(
-                client,
-                format!("memory document not found: {}", path.display()),
-            );
-            return;
-        }
-        let mut view = self.view(client);
-        if self
-            .session
-            .split_focused_with_file_in(&mut view, Direction::Right, self.editor, &path)
-            .is_none()
-        {
-            self.set_memory_error(client, "could not open the memory for editing");
-            return;
-        }
-        self.set_view(client, view);
-        self.session.save();
-        self.resize_view(&view);
-        self.dirty = true;
-        if let Some(client) = self.clients.get_mut(&client) {
-            client.ui.reset_to_project();
-        }
-        self.set_status(client, format!("editing memory {slug}"));
-    }
-
-    fn load_memory_preview_for(&mut self, id: ClientId) {
-        let slug = self
-            .clients
-            .get(&id)
-            .and_then(|client| client.ui.selected_memory_slug());
-        if let Some(slug) = slug {
-            self.load_memory_doc_for(id, &slug);
-        }
-    }
-
-    fn load_memory_doc_for(&mut self, id: ClientId, slug: &str) {
-        let Some((memory, workspace)) = self.memory_context(id, false) else {
-            return;
-        };
-        match memory.read(&workspace, slug) {
-            Ok(doc) => {
-                if let Some(client) = self.clients.get_mut(&id) {
-                    client.ui.set_memory_preview(
-                        slug,
-                        format!("{} [{}]", doc.title, doc.kind),
-                        doc.body,
-                    );
-                }
-            }
-            Err(err) => self.set_memory_error(id, err.to_string()),
-        }
-    }
-
     fn render(&mut self) {
         if self.clients.is_empty() {
             self.dirty = false;
@@ -1401,7 +1053,6 @@ impl Server {
             return;
         }
 
-        let warning = self.integration_warning.clone();
         let mut failed = Vec::new();
         for (id, client) in self.clients.iter_mut() {
             let view = self.session.resolve(&client.ui.view);
@@ -1412,17 +1063,7 @@ impl Server {
                 client.needs_redraw = true;
             }
             let area = Rect::new(0, 0, client.cols, client.rows);
-            let memories = view
-                .project
-                .and_then(|id| self.memory_counts.get(&id).copied())
-                .unwrap_or(0);
-            let rendered = ui::render(
-                &self.session,
-                &client.ui,
-                area,
-                memories,
-                warning.as_deref(),
-            );
+            let rendered = ui::render(&self.session, &client.ui, area);
             let data = client
                 .tty
                 .draw(&rendered.buffer, rendered.cursor, client.needs_redraw);
@@ -1430,7 +1071,7 @@ impl Server {
             if data.is_empty() {
                 continue;
             }
-            if client.tx.send(ServerMessage::Draw { data }).is_err() {
+            if client.tx.try_send(ServerMessage::Draw { data }).is_err() {
                 failed.push(*id);
             }
         }
@@ -1511,13 +1152,6 @@ fn remove_empty_directory(path: &Path) -> Result<(), String> {
     std::fs::remove_dir(path).map_err(|err| format!("could not delete {}: {err}", path.display()))
 }
 
-fn count_memories(memory: &Memory, cwd: &Path) -> usize {
-    memory
-        .workspace_view(cwd)
-        .map(|workspace| memory.doc_count(&workspace))
-        .unwrap_or(0)
-}
-
 fn clamp_rows(rows: u16) -> u16 {
     rows.clamp(3, 500)
 }
@@ -1564,7 +1198,7 @@ async fn connection(
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
     // The writer owns its half. Reading runs in this task without a select!,
     // so a partial message can never be canceled by a pending write.
     tokio::spawn(async move {

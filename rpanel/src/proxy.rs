@@ -11,14 +11,11 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use hyper_util::rt::TokioIo;
 use tracing::{debug, info, warn};
 
-use crate::{
-    route::Route,
-    state::{AppState, ProxyClient},
-};
+use crate::{route::Route, state::AppState};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -35,38 +32,41 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
-const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
+
+mod rewrite;
+
+use rewrite::{DocumentKind, is_root_relative, needs_prefix};
 
 pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    if let Some(location) = trailing_slash_redirect(&state.routes, &path, req.uri().query()) {
+    let path = req.uri().path();
+    let matched = state
+        .routes
+        .iter()
+        .find(|route| route.capture(path).is_some());
+    if matched.is_none_or(Route::is_wildcard)
+        && let Some(location) = trailing_slash_redirect(&state.routes, path, req.uri().query())
+    {
         return (
             StatusCode::PERMANENT_REDIRECT,
             [(header::LOCATION, location)],
         )
             .into_response();
     }
-    let Some(route) = state
-        .routes
-        .iter()
-        .find(|route| route.capture(&path).is_some())
-    else {
-        // Root-absolute requests from a proxied app land here instead of on
-        // the app's prefix; this line names the ones that escaped rewriting.
-        info!(method = %req.method(), %path, "no route");
+    let Some(route) = matched else {
+        info!(%method, %path, "no route");
         return (StatusCode::NOT_FOUND, "not found\n").into_response();
     };
 
-    let Some(uri) = route.upstream_uri(&path, req.uri().query()) else {
-        warn!(group = %route.group, path = %path, "could not build upstream URI");
+    let Some(uri) = route.upstream_uri(path, req.uri().query()) else {
+        warn!(group = %route.group, %path, "could not build upstream URI");
         return (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response();
     };
+    let path = path.to_owned();
 
     // Captured before the request is forwarded, for the access log: enough to
     // tell why an upstream rejected a request (CSRF headers, session cookie).
-    // Only built when debug logging is enabled; fingerprinting cookies is not
-    // worth the cost on every proxied request.
+    // Only built when debug logging is enabled. Cookie values are never logged.
     let access = tracing::enabled!(tracing::Level::DEBUG).then(|| access_log(req.headers()));
 
     let client_ip = req
@@ -79,39 +79,67 @@ pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Respon
         "https"
     };
 
-    let result = if is_upgrade_request(&req) {
-        forward_upgrade(&state.client, route, uri, req, client_ip, proto).await
-    } else {
-        forward(&state.client, route, uri, req, client_ip, proto).await
-    };
-    match result {
-        Ok(response) => {
-            if let Some(access) = &access {
-                debug!(
-                    group = %route.group,
-                    method = %method,
-                    %path,
-                    status = response.status().as_u16(),
-                    referer = %access.referer,
-                    origin = %access.origin,
-                    credentials = access.credentials,
-                    cookie_names = %access.cookies,
-                    set_cookie = %set_cookie_description(response.headers()),
-                    "proxied"
-                );
-            }
-            response
-        }
-        Err(error) => {
-            warn!(group = %route.group, %error, "upstream request failed");
-            (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response()
-        }
+    let mut req = req;
+    let downstream = is_protocol_upgrade(req.headers()).then(|| hyper::upgrade::on(&mut req));
+    let (parts, body) = req.into_parts();
+    let mut request = Request::new(body);
+    if let Err(error) = copy_upstream_headers(
+        request.headers_mut(),
+        &parts,
+        route,
+        client_ip,
+        proto,
+        downstream.is_some(),
+    ) {
+        warn!(group = %route.group, %error, "building upstream request");
+        return (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response();
     }
+    *request.method_mut() = parts.method;
+    *request.uri_mut() = uri;
+
+    let mut upstream =
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, state.client.request(request)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                warn!(group = %route.group, %error, "upstream request failed");
+                return (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response();
+            }
+            Err(_) => {
+                warn!(group = %route.group, "upstream request timed out");
+                return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n").into_response();
+            }
+        };
+
+    let response = if upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(downstream) = downstream.filter(|_| is_protocol_upgrade(upstream.headers()))
+        else {
+            warn!(group = %route.group, "invalid upstream protocol switch");
+            return (StatusCode::BAD_GATEWAY, "bad gateway\n").into_response();
+        };
+        tunnel(downstream, hyper::upgrade::on(&mut upstream));
+        relay_upgrade_response(upstream, route)
+    } else {
+        relay_response(upstream, route, method == http::Method::HEAD).await
+    };
+
+    if let Some(access) = access {
+        debug!(
+            group = %route.group,
+            %method,
+            %path,
+            status = response.status().as_u16(),
+            origin = %access.origin,
+            credentials = access.credentials,
+            cookie_names = %access.cookies,
+            set_cookie = %set_cookie_description(response.headers()),
+            "proxied"
+        );
+    }
+    response
 }
 
 #[derive(Debug)]
 struct AccessLog {
-    referer: String,
     origin: String,
     credentials: &'static str,
     cookies: String,
@@ -119,8 +147,18 @@ struct AccessLog {
 
 fn access_log(headers: &HeaderMap) -> AccessLog {
     AccessLog {
-        referer: header(headers, header::REFERER),
-        origin: header(headers, header::ORIGIN),
+        origin: headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Uri>().ok())
+            .and_then(|uri| {
+                Some(format!(
+                    "{}://{}",
+                    uri.scheme_str()?,
+                    uri.authority()?.host()
+                ))
+            })
+            .unwrap_or_default(),
         credentials: if headers.contains_key(header::COOKIE) {
             "cookie"
         } else if headers.contains_key(header::AUTHORIZATION) {
@@ -142,21 +180,12 @@ fn cookie_names(headers: &HeaderMap) -> String {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
+            let (name, _) = pair.split_once('=')?;
             let name = name.trim();
-            (!name.is_empty()).then(|| format!("{name}#{:x}", fingerprint(value.trim())))
+            (!name.is_empty()).then_some(name)
         })
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Stable-within-a-run hash of a cookie value, so a request can be matched to
-/// the `Set-Cookie` that produced it without logging the secret itself.
-fn fingerprint(value: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// `name[attributes]` for each `Set-Cookie`, with the value redacted.
@@ -167,10 +196,10 @@ fn set_cookie_description(headers: &HeaderMap) -> String {
         .filter_map(|value| value.to_str().ok())
         .map(|value| {
             let mut parts = value.split(';').map(str::trim);
-            let (name, value) = parts
+            let name = parts
                 .next()
                 .and_then(|pair| pair.split_once('='))
-                .unwrap_or(("", ""));
+                .map_or("", |(name, _)| name);
             let attributes = parts
                 .filter(|attribute| {
                     let attribute = attribute.to_ascii_lowercase();
@@ -181,26 +210,20 @@ fn set_cookie_description(headers: &HeaderMap) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("{name}#{:x}[{attributes}]", fingerprint(value.trim()))
+            format!("{name}[{attributes}]")
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn header(headers: &HeaderMap, name: HeaderName) -> String {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned()
-}
-
 /// Whether the request asks to switch protocols (a WebSocket handshake, or any
 /// other `Connection: Upgrade` request).
-fn is_upgrade_request(req: &Request) -> bool {
-    req.headers().contains_key(header::UPGRADE)
-        && req
-            .headers()
+fn is_protocol_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .any(|value| value.to_str().is_ok_and(|value| !value.trim().is_empty()))
+        && headers
             .get_all(header::CONNECTION)
             .iter()
             .filter_map(|value| value.to_str().ok())
@@ -208,96 +231,24 @@ fn is_upgrade_request(req: &Request) -> bool {
             .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-/// Proxies a protocol-upgrade request (WebSocket) by tunnelling the two upgraded
-/// connections after the upstream answers `101 Switching Protocols`.
-async fn forward_upgrade(
-    client: &ProxyClient,
-    route: &Route,
-    uri: Uri,
-    mut req: Request,
-    client_ip: Option<IpAddr>,
-    proto: &'static str,
-) -> Result<Response> {
-    // Capture the downstream upgrade before splitting the request: `Parts` is
-    // not upgradeable, but `&mut Request` is.
-    let downstream = hyper::upgrade::on(&mut req);
-    let (parts, body) = req.into_parts();
-
-    let mut request = Request::new(body);
-    *request.version_mut() = hyper::Version::HTTP_11;
-    copy_upstream_headers(request.headers_mut(), &parts, route, client_ip, proto, true)?;
-    let head = parts.method == http::Method::HEAD;
-    *request.method_mut() = parts.method;
-    *request.uri_mut() = uri;
-
-    let mut response = tokio::time::timeout(UPSTREAM_TIMEOUT, client.request(request))
-        .await
-        .context("upstream timed out")?
-        .context("upstream request failed")?;
-
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        // The upstream declined the upgrade; relay its response as a normal one.
-        return Ok(relay_response(response, route, head).await);
-    }
-
-    let upstream = hyper::upgrade::on(&mut response);
-
+/// Tunnel the upgraded connections once the 101 handshake is sent.
+fn tunnel(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::OnUpgrade) {
     tokio::spawn(async move {
-        let (down, up) = match (downstream.await, upstream.await) {
-            (Ok(down), Ok(up)) => (down, up),
-            (down, up) => {
-                if let Err(error) = down {
-                    warn!(%error, "downstream upgrade failed");
-                }
-                if let Err(error) = up {
-                    warn!(%error, "upstream upgrade failed");
-                }
+        let (down, up) = match tokio::try_join!(downstream, upstream) {
+            Ok(connections) => connections,
+            Err(error) => {
+                warn!(%error, "connection upgrade failed");
                 return;
             }
         };
         let mut down = TokioIo::new(down);
         let mut up = TokioIo::new(up);
-        // Copy both directions until each side closes its write half, so a
-        // client half-close does not truncate the upstream response.
+        // Copy until both write halves close so a half-close does not truncate
+        // the other side's response.
         if let Err(error) = tokio::io::copy_bidirectional(&mut down, &mut up).await {
             warn!(%error, "upgraded connection copy failed");
         }
     });
-
-    // Relay the 101 handshake response; hyper flushes it and upgrades the
-    // downstream connection, which resolves the `downstream` future above.
-    Ok(relay_upgrade_response(response))
-}
-
-async fn forward(
-    client: &ProxyClient,
-    route: &Route,
-    uri: Uri,
-    req: Request,
-    client_ip: Option<IpAddr>,
-    proto: &'static str,
-) -> Result<Response> {
-    let (parts, body) = req.into_parts();
-
-    let mut request = Request::new(body);
-    copy_upstream_headers(
-        request.headers_mut(),
-        &parts,
-        route,
-        client_ip,
-        proto,
-        false,
-    )?;
-    let head = parts.method == http::Method::HEAD;
-    *request.method_mut() = parts.method;
-    *request.uri_mut() = uri;
-
-    let response = tokio::time::timeout(UPSTREAM_TIMEOUT, client.request(request))
-        .await
-        .context("upstream timed out")?
-        .context("upstream request failed")?;
-
-    Ok(relay_response(response, route, head).await)
 }
 
 /// Copies end-to-end request headers to `target` and adds the forwarding
@@ -312,11 +263,7 @@ fn copy_upstream_headers(
     upgrade: bool,
 ) -> Result<()> {
     let source = &parts.headers;
-    if upgrade {
-        copy_upgrade_headers(source, target);
-    } else {
-        copy_headers(source, target);
-    }
+    copy_headers(source, target, upgrade);
 
     // Rewriting needs the plain upstream bytes: ask for an identity response
     // rather than decompressing.
@@ -355,6 +302,9 @@ fn copy_upstream_headers(
         rewrite_origin_headers(target, route, public_host, proto);
     }
 
+    for name in [X_REAL_IP, X_FORWARDED_HOST, X_FORWARDED_PREFIX] {
+        target.remove(name);
+    }
     if let Some(ip) = client_ip {
         let ip = ip.to_string();
         append_forwarded(target, X_FORWARDED_FOR, &ip);
@@ -400,9 +350,9 @@ async fn relay_response(
     // describes the body of the equivalent GET and must survive.
     if !head
         && let Some(prefix) = prefix
-        && rewrite_candidate(parts.status, &parts.headers)
+        && let Some(kind) = rewrite_candidate(parts.status, &parts.headers)
     {
-        match buffer_body(Body::new(body), REWRITE_BODY_LIMIT).await {
+        match buffer_body(Body::new(body), REWRITE_BODY_LIMIT, REWRITE_BUFFER_TIMEOUT).await {
             Ok(RewriteBody::Streamed(body)) => {
                 debug!(
                     group = %route.group,
@@ -412,21 +362,32 @@ async fn relay_response(
                 return relay(parts, body, location, route);
             }
             Ok(RewriteBody::Complete(bytes)) => {
-                if let Some(bytes) = rewrite_body(&bytes, prefix) {
+                if let Some(text) = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| kind.rewrite(text, prefix))
+                {
                     debug!(
                         group = %route.group,
                         prefix,
-                        bytes = bytes.len(),
+                        bytes = text.len(),
                         "rewrote response body"
                     );
-                    let length = bytes.len();
-                    let mut response = relay(parts, Body::from(bytes), location, route);
+                    let length = text.len();
+                    let mut response = relay(parts, Body::from(text), location, route);
                     let headers = response.headers_mut();
-                    // The body changed, so its length and validators are stale.
-                    headers.remove(header::CONTENT_ENCODING);
-                    headers.remove(header::ETAG);
-                    headers.remove(header::LAST_MODIFIED);
-                    headers.remove(CONTENT_MD5);
+                    // Values describing the original representation are stale.
+                    for name in [
+                        "etag",
+                        "last-modified",
+                        "accept-ranges",
+                        "content-location",
+                        "content-md5",
+                        "content-digest",
+                        "repr-digest",
+                        "digest",
+                    ] {
+                        headers.remove(name);
+                    }
                     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
                     return response;
                 }
@@ -453,12 +414,14 @@ fn relay(
     let mut response = Response::new(body);
     *response.status_mut() = parts.status;
     *response.version_mut() = parts.version;
-    copy_headers(&parts.headers, response.headers_mut());
+    copy_headers(&parts.headers, response.headers_mut(), false);
     if let Some(namespace) = route.cookie_prefix() {
         namespace_response_cookies(response.headers_mut(), namespace);
     }
-    if let Some(location) = location {
-        response.headers_mut().insert(header::LOCATION, location);
+    if let Some(location) = location
+        && let Some(value) = response.headers_mut().get_mut(header::LOCATION)
+    {
+        *value = location;
     }
     response
 }
@@ -470,48 +433,39 @@ enum RewriteBody {
     Streamed(Body),
 }
 
-/// Buffer a response body up to `limit` bytes and for at most
-/// [`REWRITE_BUFFER_TIMEOUT`]. Once either bound is exceeded, the bytes already
-/// read are replayed in front of the remaining stream so the response can still
-/// be relayed unmodified. Data-frame trailers are dropped by
-/// `into_data_stream` on both paths, which is acceptable for the text responses
-/// we rewrite.
-async fn buffer_body(body: Body, limit: usize) -> Result<RewriteBody, axum::Error> {
-    let mut stream = body.into_data_stream();
-    let mut chunks: Vec<Bytes> = Vec::new();
-    let mut size: usize = 0;
-    let deadline = tokio::time::Instant::now() + REWRITE_BUFFER_TIMEOUT;
+/// Read data up to either bound and replay already-read bytes on fallback.
+/// The rewriting path does not forward hop-specific trailers.
+async fn buffer_body(
+    body: Body,
+    limit: usize,
+    timeout: Duration,
+) -> Result<RewriteBody, axum::Error> {
+    let mut chunks = Vec::<Bytes>::new();
+    let mut size = 0usize;
+    let mut body = body.into_data_stream();
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(chunk)) => chunk?,
-            Ok(None) => break,
-            Err(_) => {
-                let replay =
-                    futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
-                return Ok(RewriteBody::Streamed(Body::from_stream(
-                    replay.chain(stream),
-                )));
+        match tokio::time::timeout_at(deadline, body.next()).await {
+            Ok(Some(chunk)) => {
+                let chunk = chunk?;
+                size = size.saturating_add(chunk.len());
+                chunks.push(chunk);
+                if size > limit {
+                    break;
+                }
             }
-        };
-        if size.saturating_add(chunk.len()) > limit {
-            let replay = futures_util::stream::iter(
-                chunks
-                    .into_iter()
-                    .chain(std::iter::once(chunk))
-                    .map(Ok::<_, axum::Error>),
-            );
-            return Ok(RewriteBody::Streamed(Body::from_stream(
-                replay.chain(stream),
-            )));
+            Ok(None) => {
+                let mut bytes = Vec::with_capacity(size);
+                for chunk in chunks {
+                    bytes.extend_from_slice(&chunk);
+                }
+                return Ok(RewriteBody::Complete(bytes));
+            }
+            Err(_) => break,
         }
-        size += chunk.len();
-        chunks.push(chunk);
     }
-    let mut bytes = Vec::with_capacity(size);
-    for chunk in chunks {
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(RewriteBody::Complete(bytes))
+    let replay = stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+    Ok(RewriteBody::Streamed(Body::from_stream(replay.chain(body))))
 }
 
 /// Renames this group's cookies into the group namespace on the way to the
@@ -588,147 +542,34 @@ fn namespace_request_cookies(target: &mut HeaderMap, namespace: &str) {
     }
 }
 
-/// Whether a response body can be rewritten: a plain 200 of an HTML or CSS
-/// document. A declared length above the buffer limit is relayed untouched; a
-/// body without a length is still buffered up to the limit.
-fn rewrite_candidate(status: StatusCode, headers: &HeaderMap) -> bool {
-    if status != StatusCode::OK || headers.contains_key(header::CONTENT_ENCODING) {
-        return false;
+/// A plain 200 HTML/CSS response can be rewritten. A known oversized body
+/// can skip buffering altogether; an unknown size is checked while buffering.
+fn rewrite_candidate(status: StatusCode, headers: &HeaderMap) -> Option<DocumentKind> {
+    if status != StatusCode::OK
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::CONTENT_RANGE)
+        || headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+            .is_some_and(|length| length > REWRITE_BODY_LIMIT)
+    {
+        return None;
     }
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > REWRITE_BODY_LIMIT) {
-        return false;
-    }
-    let Some(content_type) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let mime = content_type
+    let mime = headers
+        .get(header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
         .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        mime.as_str(),
-        "text/html" | "application/xhtml+xml" | "text/css"
-    )
-}
-
-/// Rewrite absolute paths in `bytes`. `None` means the body was not valid UTF-8
-/// or contained nothing to rewrite, so the caller can keep it as-is.
-fn rewrite_body(bytes: &[u8], prefix: &str) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    rewrite_absolute_paths(text, prefix).map(String::into_bytes)
-}
-
-/// Prefixes root-absolute URLs in a document: values of HTML attributes
-/// (`href="/x"`, `src='/x'`, `action`, `poster`) and CSS `url(/x)`.
-/// Bare quoted strings are left alone: rewriting every `"/` corrupts regex
-/// literals in vendored scripts (`replace(/"/g, ...)`), which silently breaks
-/// the pages that load them.
-fn rewrite_absolute_paths(text: &str, prefix: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut result: Option<String> = None;
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let at = attribute_target(bytes, i).or_else(|| url_target(bytes, i));
-        if let Some(at) = at
-            && needs_prefix(&text[at..], prefix)
-        {
-            let out = result.get_or_insert_with(|| String::with_capacity(text.len() + 256));
-            out.push_str(&text[copied..at]);
-            out.push_str(prefix);
-            copied = at;
-            i = at;
-        }
-        i += 1;
-    }
-    result.map(|mut out| {
-        out.push_str(&text[copied..]);
-        out
-    })
-}
-
-/// Byte offset of the `/` in an HTML attribute value that starts a path, e.g.
-/// `href="/x"` or `src='/x'`. The value must be quoted and the attribute must
-/// follow markup, so JS assignments are not touched.
-fn attribute_target(bytes: &[u8], i: usize) -> Option<usize> {
-    const ATTRIBUTES: [&[u8]; 4] = [b"href", b"src", b"action", b"poster"];
-    if i > 0 && !matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<') {
-        return None;
-    }
-    for attribute in ATTRIBUTES {
-        if bytes.len() < i + attribute.len() + 3
-            || !bytes[i..i + attribute.len()].eq_ignore_ascii_case(attribute)
-        {
-            continue;
-        }
-        let mut at = i + attribute.len();
-        while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
-            at += 1;
-        }
-        if bytes.get(at) != Some(&b'=') {
-            continue;
-        }
-        at += 1;
-        while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
-            at += 1;
-        }
-        if !matches!(bytes.get(at), Some(b'"') | Some(b'\'')) {
-            continue;
-        }
-        at += 1;
-        if starts_root_path(bytes, at) {
-            return Some(at);
-        }
-    }
-    None
-}
-
-/// Byte offset of the `/` in an unquoted CSS `url(/...)`, if `i` starts one.
-fn url_target(bytes: &[u8], i: usize) -> Option<usize> {
-    if i + 5 > bytes.len() || !bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
-        return None;
-    }
-    // Require a boundary so `curl(` is not mistaken for the CSS function.
-    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')) {
-        return None;
-    }
-    let mut at = i + 4;
-    while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
-        at += 1;
-    }
-    if matches!(bytes.get(at), Some(b'"') | Some(b'\'')) {
-        at += 1;
-    }
-    starts_root_path(bytes, at).then_some(at)
-}
-
-/// Whether a URL value starts with a root-absolute path. Protocol-relative
-/// URLs (`//cdn.example/x`) are left alone, but `/` itself is rewritten so an
-/// app's own home link points at its prefix.
-fn starts_root_path(bytes: &[u8], at: usize) -> bool {
-    bytes.get(at) == Some(&b'/') && bytes.get(at + 1) != Some(&b'/')
-}
-
-/// Whether `/x` still needs the prefix, i.e. it is not already `/prefix/...`,
-/// `/prefix?query`, or `/prefix#fragment`.
-fn needs_prefix(path: &str, prefix: &str) -> bool {
-    match path.strip_prefix(prefix) {
-        Some(rest) => {
-            !rest.is_empty()
-                && !rest.starts_with('/')
-                && !rest.starts_with('?')
-                && !rest.starts_with('#')
-        }
-        None => true,
+        .next()?
+        .trim();
+    if mime.eq_ignore_ascii_case("text/html") {
+        Some(DocumentKind::Html)
+    } else if mime.eq_ignore_ascii_case("application/xhtml+xml") {
+        Some(DocumentKind::Xhtml)
+    } else if mime.eq_ignore_ascii_case("text/css") {
+        Some(DocumentKind::Css)
+    } else {
+        None
     }
 }
 
@@ -740,45 +581,50 @@ fn rewrite_location(
     upstream_host: &str,
     upstream_https: bool,
 ) -> Option<HeaderValue> {
-    let path = if location.starts_with('/') {
-        location.to_owned()
-    } else {
-        let uri = location.parse::<Uri>().ok()?;
-        let scheme = if upstream_https { "https" } else { "http" };
-        if !uri
-            .scheme_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(scheme))
-        {
-            return None;
-        }
-        let same_host = uri.authority().is_some_and(|authority| {
-            strip_default_port(authority.as_str(), scheme)
-                .eq_ignore_ascii_case(strip_default_port(upstream_host, scheme))
-        });
-        if !same_host {
-            return None;
-        }
-        uri.path_and_query()?.as_str().to_owned()
-    };
-    if path.starts_with("//") || !needs_prefix(&path, prefix) {
+    if location.starts_with('/') {
+        return needs_prefix(location, prefix)
+            .then(|| HeaderValue::from_str(&format!("{prefix}{location}")).ok())
+            .flatten();
+    }
+
+    let (url, fragment) = location.split_once('#').unwrap_or((location, ""));
+    let uri = url.parse::<Uri>().ok()?;
+    let scheme = if upstream_https { "https" } else { "http" };
+    if !same_authority(&uri, upstream_host, scheme) || !is_root_relative(uri.path()) {
         return None;
     }
-    HeaderValue::from_str(&format!("{prefix}{path}")).ok()
+    let path = uri.path();
+    let base = if needs_prefix(path, prefix) {
+        prefix
+    } else {
+        ""
+    };
+    let mut target = format!("{base}{path}");
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    if location.contains('#') {
+        target.push('#');
+        target.push_str(fragment);
+    }
+    HeaderValue::from_str(&target).ok()
 }
 
 /// Relays a `101 Switching Protocols` response, preserving the `Connection`
 /// and `Upgrade` headers needed by the tunnel.
-fn relay_upgrade_response(response: hyper::Response<hyper::body::Incoming>) -> Response {
-    let (parts, _body) = response.into_parts();
+fn relay_upgrade_response(
+    response: hyper::Response<hyper::body::Incoming>,
+    route: &Route,
+) -> Response {
+    let (parts, _) = response.into_parts();
     let mut response = Response::new(Body::empty());
     *response.status_mut() = parts.status;
     *response.version_mut() = parts.version;
     let headers = response.headers_mut();
-    copy_headers(&parts.headers, headers);
-    for name in [header::CONNECTION, header::UPGRADE] {
-        if let Some(value) = parts.headers.get(&name) {
-            headers.insert(name, value.clone());
-        }
+    copy_headers(&parts.headers, headers, true);
+    if let Some(namespace) = route.cookie_prefix() {
+        namespace_response_cookies(headers, namespace);
     }
     response
 }
@@ -788,8 +634,22 @@ fn relay_upgrade_response(response: hyper::Response<hyper::body::Incoming>) -> R
 /// and `X-Forwarded-Host`, and browsers never include the default port in those
 /// headers, so a literal `Host: cow:443` would otherwise not match.
 fn strip_default_port<'a>(host: &'a str, proto: &str) -> &'a str {
-    let default = if proto == "https" { ":443" } else { ":80" };
-    host.strip_suffix(default).unwrap_or(host)
+    let default = if proto.eq_ignore_ascii_case("https") {
+        443
+    } else if proto.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return host;
+    };
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if (!name.contains(':') || name.ends_with(']'))
+                && port.parse::<u16>() == Ok(default) =>
+        {
+            name
+        }
+        _ => host,
+    }
 }
 
 /// Applies the same canonicalization to an `Origin` or `Referer` value, keeping
@@ -806,24 +666,13 @@ fn canonicalize_default_port(headers: &mut HeaderMap, name: HeaderName) {
     let Some(scheme) = uri.scheme_str() else {
         return;
     };
-    let default = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else if scheme.eq_ignore_ascii_case("http") {
-        80
-    } else {
-        return;
-    };
     let Some(authority) = uri.authority() else {
         return;
     };
-    if authority.port_u16() != Some(default) {
+    let host = strip_default_port(authority.as_str(), scheme);
+    if host == authority.as_str() {
         return;
     }
-    let suffix = format!(":{default}");
-    let host = authority
-        .as_str()
-        .strip_suffix(suffix.as_str())
-        .unwrap_or(authority.as_str());
     // Keep exactly what followed the authority: `Origin` normally has no path
     // at all, and `Uri` would otherwise report "/".
     let rest = value
@@ -895,9 +744,9 @@ fn same_authority(uri: &Uri, public_host: &str, proto: &str) -> bool {
     let Some(authority) = uri.authority() else {
         return false;
     };
-    // A relative `Referer` has no scheme and is treated as same-origin.
-    if let Some(scheme) = uri.scheme_str()
-        && !scheme.eq_ignore_ascii_case(proto)
+    if !uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(proto))
     {
         return false;
     }
@@ -910,47 +759,35 @@ fn same_authority(uri: &Uri, public_host: &str, proto: &str) -> bool {
 /// under the wildcard, even when no exact route was configured for the bare
 /// prefix.
 fn trailing_slash_redirect(routes: &[Route], path: &str, query: Option<&str>) -> Option<String> {
-    if path.ends_with('/') {
+    if path.ends_with('/') || !is_root_relative(path) {
         return None;
     }
-    let with_slash = format!("{path}/");
     let wildcard = routes
         .iter()
-        .any(|route| route.is_wildcard() && route.prefix() == with_slash);
+        .any(|route| route.is_wildcard() && route.prefix().strip_suffix('/') == Some(path));
     if !wildcard {
         return None;
     }
-    let mut location = with_slash;
-    if let Some(query) = query.filter(|query| !query.is_empty()) {
+    let mut location = format!("{path}/");
+    if let Some(query) = query {
         location.push('?');
         location.push_str(query);
     }
     Some(location)
 }
 
-/// Copies request headers for a protocol upgrade, keeping `Connection` and
-/// `Upgrade` (and the `Sec-WebSocket-*` handshake headers) that `copy_headers`
-/// would strip as hop-by-hop.
-fn copy_upgrade_headers(source: &HeaderMap, target: &mut HeaderMap) {
-    for (name, value) in source {
-        if name == header::CONNECTION || name == header::UPGRADE {
-            target.append(name.clone(), value.clone());
-            continue;
-        }
-        if is_hop_by_hop(name) {
-            continue;
-        }
-        target.append(name.clone(), value.clone());
-    }
-}
-
-fn copy_headers(source: &HeaderMap, target: &mut HeaderMap) {
+/// Copy end-to-end headers, plus the pair needed for a protocol switch.
+fn copy_headers(source: &HeaderMap, target: &mut HeaderMap, upgrade: bool) {
     let connection_headers = connection_header_names(source);
     for (name, value) in source {
-        if is_hop_by_hop(name) || connection_headers.iter().any(|header| header == name) {
-            continue;
+        if upgrade && name == header::UPGRADE
+            || !is_hop_by_hop(name) && !connection_headers.contains(name)
+        {
+            target.append(name, value.clone());
         }
-        target.append(name, value.clone());
+    }
+    if upgrade {
+        target.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     }
 }
 
@@ -981,10 +818,15 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 fn append_forwarded(headers: &mut HeaderMap, name: HeaderName, value: &str) {
-    let value = match headers.get(&name).and_then(|value| value.to_str().ok()) {
-        Some(existing) if !existing.is_empty() => format!("{existing}, {value}"),
-        _ => value.to_owned(),
-    };
+    let value = headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|entry| entry.to_str().ok())
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .chain(std::iter::once(value))
+        .collect::<Vec<_>>()
+        .join(", ");
     if let Ok(value) = HeaderValue::from_str(&value) {
         headers.insert(name, value);
     }
@@ -1004,83 +846,6 @@ mod tests {
             preserve_origin: false,
             cookie_namespace: false,
         }
-    }
-
-    #[test]
-    fn redirects_bare_prefix_to_trailing_slash() {
-        let group = crate::config::Group {
-            host: "nastty.local:8080".into(),
-            https: true,
-            paths: [
-                ("/qbittorrent".to_string(), "/".to_string()),
-                ("/qbittorrent/*".to_string(), "/*".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-            forwarded_prefix: false,
-            rewrite: false,
-            preserve_origin: false,
-            cookie_namespace: false,
-        };
-        let routes =
-            crate::route::build_routes(&indexmap::IndexMap::from([("qbit".to_string(), group)]));
-
-        assert_eq!(
-            trailing_slash_redirect(&routes, "/qbittorrent", None).as_deref(),
-            Some("/qbittorrent/")
-        );
-        assert_eq!(
-            trailing_slash_redirect(&routes, "/qbittorrent", Some("a=1")).as_deref(),
-            Some("/qbittorrent/?a=1")
-        );
-        assert_eq!(
-            trailing_slash_redirect(&routes, "/qbittorrent/", None),
-            None
-        );
-        assert_eq!(trailing_slash_redirect(&routes, "/other", None), None);
-
-        // A wildcard route is enough on its own: the bare prefix redirects
-        // instead of 404ing.
-        let only_wildcard = crate::route::build_routes(&indexmap::IndexMap::from([(
-            "qbit".to_string(),
-            crate::config::Group {
-                host: "nastty.local:8080".into(),
-                https: true,
-                paths: [("/qbittorrent/*".to_string(), "/*".to_string())]
-                    .into_iter()
-                    .collect(),
-                forwarded_prefix: false,
-                rewrite: false,
-                preserve_origin: false,
-                cookie_namespace: false,
-            },
-        )]));
-        assert_eq!(
-            trailing_slash_redirect(&only_wildcard, "/qbittorrent", None).as_deref(),
-            Some("/qbittorrent/")
-        );
-    }
-
-    #[test]
-    fn does_not_redirect_an_exact_route_shadowed_by_a_catch_all() {
-        let group = |host: &str, from: &str, to: &str| crate::config::Group {
-            host: host.into(),
-            https: false,
-            paths: [(from.to_string(), to.to_string())].into_iter().collect(),
-            forwarded_prefix: false,
-            rewrite: false,
-            preserve_origin: false,
-            cookie_namespace: false,
-        };
-        let routes = crate::route::build_routes(&indexmap::IndexMap::from([
-            ("root".to_string(), group("root:1", "/*", "/root/*")),
-            (
-                "health".to_string(),
-                group("health:1", "/health", "/health"),
-            ),
-        ]));
-
-        assert_eq!(trailing_slash_redirect(&routes, "/health", None), None);
     }
 
     #[test]
@@ -1154,99 +919,45 @@ mod tests {
         );
 
         let mut target = HeaderMap::new();
-        copy_headers(&source, &mut target);
+        copy_headers(&source, &mut target, false);
 
         assert!(!target.contains_key("x-drop"));
         assert!(!target.contains_key(header::TRANSFER_ENCODING));
         assert_eq!(target["x-keep"], "yes");
     }
 
+    #[tokio::test]
+    async fn replays_buffered_and_later_bytes_when_rewrite_times_out() {
+        let first = stream::iter([Ok::<_, axum::Error>(axum::body::Bytes::from_static(
+            b"first",
+        ))]);
+        let (release, pending) = tokio::sync::oneshot::channel();
+        let second = stream::once(async {
+            pending.await.unwrap();
+            Ok::<_, axum::Error>(axum::body::Bytes::from_static(b"second"))
+        });
+        let body = Body::from_stream(first.chain(second));
+        let RewriteBody::Streamed(body) = buffer_body(body, 100, Duration::from_millis(10))
+            .await
+            .unwrap()
+        else {
+            panic!("slow body should be streamed");
+        };
+        release.send(()).unwrap();
+        assert_eq!(
+            axum::body::to_bytes(body, 100).await.unwrap(),
+            "firstsecond"
+        );
+    }
+
     #[test]
     fn appends_forwarded_for() {
         let mut headers = HeaderMap::new();
         headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("10.0.0.1"));
-        append_forwarded(&mut headers, X_FORWARDED_FOR, "10.0.0.2");
-        assert_eq!(headers[X_FORWARDED_FOR], "10.0.0.1, 10.0.0.2");
-    }
-
-    #[test]
-    fn prefixes_root_absolute_urls() {
-        let html = r#"<link href="/css/style.css"><script src="/scripts/app.js"></script>"#;
-        assert_eq!(
-            rewrite_absolute_paths(html, "/app").unwrap(),
-            r#"<link href="/app/css/style.css"><script src="/app/scripts/app.js"></script>"#
-        );
-
-        let css = "a { background: url(/images/x.png) } b { background: url( '/images/y.png' ) }";
-        assert_eq!(
-            rewrite_absolute_paths(css, "/app").unwrap(),
-            "a { background: url(/app/images/x.png) } b { background: url( '/app/images/y.png' ) }"
-        );
-    }
-
-    #[test]
-    fn leaves_scripts_and_other_strings_alone() {
-        // A vendored library: rewriting `"/` here corrupts the regex literal
-        // and breaks every page that loads it.
-        for script in [
-            r#"return(""+t).replace(/&/g,"&amp;").replace(/"/g,"&quot;")"#,
-            r#"gradient.to.replace(/\"/,"")"#,
-            r#"fetch("/api/v2/x"); a.split("/"); const u = `/api/z`;"#,
-            r#"var data="/not-an-attribute""#,
-        ] {
-            assert_eq!(rewrite_absolute_paths(script, "/app"), None, "{script}");
-        }
-    }
-
-    #[test]
-    fn rewrites_quoted_and_unquoted_css_urls() {
-        assert_eq!(
-            rewrite_absolute_paths("x { background: url( \"/a.png\" ) }", "/app").unwrap(),
-            "x { background: url( \"/app/a.png\" ) }"
-        );
-        assert_eq!(
-            rewrite_absolute_paths("@font-face { src: url(//cdn.test/f.woff) }", "/app"),
-            None
-        );
-    }
-
-    #[test]
-    fn leaves_urls_that_do_not_need_a_prefix() {
-        let mixed = r#"<a href="//cdn.test/x">a</a><a href="/app/keep">b</a>"#;
-        assert_eq!(rewrite_absolute_paths(mixed, "/app"), None);
-        assert_eq!(rewrite_absolute_paths("no urls here", "/app"), None);
-        // An already-prefixed path with a query or fragment is left alone.
-        assert_eq!(
-            rewrite_absolute_paths(r#"<a href="/app?x=1">a</a>"#, "/app"),
-            None
-        );
-        assert_eq!(
-            rewrite_absolute_paths(r#"<a href="/app#top">a</a>"#, "/app"),
-            None
-        );
-        // `/` is the app's own root, not the panel's, so it gets the prefix.
-        assert_eq!(
-            rewrite_absolute_paths(r#"<a href="/">c</a>"#, "/app").unwrap(),
-            r#"<a href="/app/">c</a>"#
-        );
-    }
-
-    #[test]
-    fn accepts_whitespace_around_the_attribute_equals_sign() {
-        let html = r#"<a href = "/x"><img src='/y'>"#;
-        assert_eq!(
-            rewrite_absolute_paths(html, "/app").unwrap(),
-            r#"<a href = "/app/x"><img src='/app/y'>"#
-        );
-    }
-
-    #[test]
-    fn does_not_mistake_identifier_text_for_a_css_url() {
-        assert_eq!(rewrite_absolute_paths("curl(/x)", "/app"), None);
-        assert_eq!(
-            rewrite_absolute_paths("background:url(/x)", "/app").unwrap(),
-            "background:url(/app/x)"
-        );
+        headers.append(X_FORWARDED_FOR, HeaderValue::from_static("10.0.0.2"));
+        append_forwarded(&mut headers, X_FORWARDED_FOR, "10.0.0.3");
+        assert_eq!(headers[X_FORWARDED_FOR], "10.0.0.1, 10.0.0.2, 10.0.0.3");
+        assert_eq!(headers.get_all(X_FORWARDED_FOR).iter().count(), 1);
     }
 
     #[test]
@@ -1257,6 +968,7 @@ mod tests {
         assert_eq!(strip_default_port("cow:8080", "https"), "cow:8080");
         assert_eq!(strip_default_port("cow:443", "http"), "cow:443");
         assert_eq!(strip_default_port("[::1]:443", "https"), "[::1]");
+        assert_eq!(strip_default_port("cow:0443", "https"), "cow");
     }
 
     #[test]
@@ -1359,7 +1071,16 @@ mod tests {
         // prefixed twice.
         assert!(redirect("/app?x=1").is_none());
         assert!(redirect("/app#top").is_none());
-        assert!(redirect("https://nas:8080/app?x=1").is_none());
+        assert_eq!(redirect("https://nas:8080/app?x=1").unwrap(), "/app?x=1");
+        assert_eq!(
+            redirect("https://nas:8080?x=1#top").unwrap(),
+            "/app/?x=1#top"
+        );
+        assert_eq!(
+            redirect("https://nas:8080/login#top").unwrap(),
+            "/app/login#top"
+        );
+        assert!(redirect("https://nas:8080//foo").is_none());
         assert!(redirect("https://elsewhere.test/login").is_none());
         assert!(redirect("relative/login").is_none());
         // The upstream's own default port is omitted from the comparison.

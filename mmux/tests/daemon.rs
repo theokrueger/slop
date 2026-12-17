@@ -103,7 +103,7 @@ fn nonzero(value: u16) -> std::num::NonZeroU16 {
 }
 
 struct TestClient {
-    reader: tokio::io::ReadHalf<UnixStream>,
+    incoming: tokio::sync::mpsc::UnboundedReceiver<ServerMessage>,
     writer: tokio::io::WriteHalf<UnixStream>,
     screen: Screen,
 }
@@ -126,8 +126,19 @@ impl TestClient {
             Some(ServerMessage::Welcome { version }) => assert_eq!(version, PROTOCOL_VERSION),
             other => panic!("unexpected handshake: {other:?}"),
         }
+        let (incoming_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
+        // Keep frame reads alive across polling timeouts. Cancelling
+        // read_message after a partial header or body would corrupt the next
+        // read and make these tests flaky.
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = read_message::<_, ServerMessage>(&mut reader).await {
+                if incoming_tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
         let mut client = Self {
-            reader,
+            incoming,
             writer,
             screen: Screen::new(rows, cols),
         };
@@ -168,11 +179,9 @@ impl TestClient {
 
     async fn read_draw(&mut self, timeout: Duration) -> Option<()> {
         loop {
-            let message =
-                tokio::time::timeout(timeout, read_message::<_, ServerMessage>(&mut self.reader))
-                    .await
-                    .ok()?
-                    .ok()??;
+            let message = tokio::time::timeout(timeout, self.incoming.recv())
+                .await
+                .ok()??;
             match message {
                 ServerMessage::Draw { data } => {
                     self.screen.apply(&data);
@@ -214,13 +223,8 @@ impl TestClient {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let message = match tokio::time::timeout(
-                remaining,
-                read_message::<_, ServerMessage>(&mut self.reader),
-            )
-            .await
-            {
-                Ok(Ok(Some(message))) => message,
+            let message = match tokio::time::timeout(remaining, self.incoming.recv()).await {
+                Ok(Some(message)) => message,
                 _ => return None,
             };
             match message {
@@ -360,9 +364,6 @@ fn write_config(root: &Path) {
         r#"
 [workspace]
 root = "{}"
-
-[memory]
-enabled = false
 "#,
         root.display()
     );
@@ -509,13 +510,9 @@ async fn end_to_end_session_lifecycle() {
     let mut closed = false;
     while Instant::now() < deadline && !closed {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let message = tokio::time::timeout(
-            remaining,
-            read_message::<_, ServerMessage>(&mut client.reader),
-        )
-        .await
-        .expect("close message timed out")
-        .unwrap();
+        let message = tokio::time::timeout(remaining, client.incoming.recv())
+            .await
+            .expect("close message timed out");
         match message {
             Some(ServerMessage::Close { .. }) => closed = true,
             Some(ServerMessage::Draw { data }) => client.screen.apply(&data),
@@ -785,6 +782,30 @@ async fn path_picker_right_enters_a_filtered_directory() {
     assert!(
         client
             .wait_for_text("grandchild/", Duration::from_secs(5))
+            .await,
+        "{}",
+        client.screen.text()
+    );
+    daemon.terminate();
+}
+
+#[tokio::test]
+async fn path_picker_enter_chooses_the_highlighted_directory() {
+    let root = tempfile::TempDir::new().unwrap();
+    write_config(root.path());
+    std::fs::create_dir(root.path().join("chi")).unwrap();
+    std::fs::create_dir(root.path().join("child-notes")).unwrap();
+
+    let mut daemon = Daemon::start(root.path()).await;
+    let mut client = TestClient::connect(&daemon.socket, 30, 90).await;
+    open_new_project_picker(&mut client).await;
+    client.chars("chi").await;
+    client.key(KeyCodeMsg::Down).await;
+    client.key(KeyCodeMsg::Enter).await;
+
+    assert!(
+        client
+            .wait_for_text("> child-notes", Duration::from_secs(5))
             .await,
         "{}",
         client.screen.text()

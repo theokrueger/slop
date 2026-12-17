@@ -99,31 +99,54 @@ pub struct Pane {
 struct PaneState {
     parser: Parser<PaneCallbacks>,
     status: PaneStatus,
-    /// Lines that have left the top of the screen since the pane started. Line
-    /// ids are built on it, so it must only ever grow.
+    /// Absolute line id of the first live-screen row. It grows as rows leave
+    /// the screen and shrinks when a resize pulls rows back out of history.
     scrolled: u64,
 }
 
 impl PaneState {
-    /// Accounts for one chunk of output: counts the lines that left the screen
-    /// and keeps a scrolled-back view on the same content.
-    ///
-    /// The parser counts its scroll position from the live screen, so lines
-    /// scrolling off the top would otherwise slide the view forward under the
-    /// reader. Adding the lines that just left the screen pins the view to what
-    /// the user is reading, the way a terminal does. The live view (`0`) is
-    /// unaffected, so a pane nobody scrolled stays at the bottom.
+    /// Accounts for one chunk of output: counts the lines that left the screen.
+    /// Newly retained lines grow `scrollback_len`; once it is full, vt100
+    /// reports each eviction through `on_scroll` instead. vt100 also advances a
+    /// nonzero scrollback offset itself, including when rows are evicted, so
+    /// the viewport must not be adjusted again here.
     fn settle_output(&mut self, scrollback_before: usize) {
-        let screen = self.parser.screen_mut();
-        let left_the_screen = screen.scrollback_len().saturating_sub(scrollback_before);
-        if left_the_screen == 0 {
-            return;
-        }
-        self.scrolled = self.scrolled.saturating_add(left_the_screen as u64);
-        let offset = screen.scrollback();
-        if offset > 0 {
-            let target = (offset + left_the_screen).min(screen.scrollback_len());
-            screen.set_scrollback(target);
+        let scrollback_after = self.parser.screen().scrollback_len();
+        let evicted = self.parser.callbacks_mut().take_evicted();
+        let (retained, evicted) = if scrollback_after < scrollback_before {
+            // CSI 3 J reports every discarded history row through on_scroll,
+            // just like a capacity eviction. Those rows were already counted
+            // when they left the screen. In a chunk containing output on both
+            // sides of one clear, this is the number of newly scrolled rows:
+            // pre-clear rows plus post-clear evictions, plus retained rows.
+            (
+                scrollback_after as u64,
+                evicted.saturating_sub(scrollback_before as u64),
+            )
+        } else {
+            ((scrollback_after - scrollback_before) as u64, evicted)
+        };
+        self.scrolled = self
+            .scrolled
+            .saturating_add(retained)
+            .saturating_add(evicted);
+    }
+
+    /// Accounts for a resize. Shrinking pushes live rows into history, while
+    /// growing pulls retained rows back onto the live screen; neither is the
+    /// same as output scrolling or an explicit history clear.
+    fn settle_resize(&mut self, scrollback_before: usize) {
+        let scrollback_after = self.parser.screen().scrollback_len();
+        let evicted = self.parser.callbacks_mut().take_evicted();
+        if scrollback_after < scrollback_before {
+            let pulled = (scrollback_before - scrollback_after) as u64;
+            self.scrolled = self.scrolled.saturating_sub(pulled);
+        } else {
+            let retained = (scrollback_after - scrollback_before) as u64;
+            self.scrolled = self
+                .scrolled
+                .saturating_add(retained)
+                .saturating_add(evicted);
         }
     }
 }
@@ -135,6 +158,7 @@ impl PaneState {
 struct PaneCallbacks {
     responses: String,
     clipboard: Option<String>,
+    evicted: u64,
     palette: Palette,
 }
 
@@ -149,8 +173,13 @@ impl PaneCallbacks {
         Self {
             responses: String::new(),
             clipboard: None,
+            evicted: 0,
             palette: theme::palette(appearance),
         }
+    }
+
+    fn take_evicted(&mut self) -> u64 {
+        std::mem::take(&mut self.evicted)
     }
 
     fn osc_color(&mut self, code: &str, color: theme::Rgb) {
@@ -180,6 +209,12 @@ impl PaneCallbacks {
 }
 
 impl Callbacks for PaneCallbacks {
+    fn on_scroll(&mut self, _contents: vt100::capture::RowContents<'_>, alternate: bool) {
+        if !alternate {
+            self.evicted = self.evicted.saturating_add(1);
+        }
+    }
+
     fn copy_to_clipboard(&mut self, _screen: &mut Screen, _ty: &[u8], data: &[u8]) {
         let Some(bytes) = std::str::from_utf8(data).ok().and_then(clipboard::decode) else {
             return;
@@ -426,12 +461,23 @@ impl Pane {
         while line <= end.line {
             let offset = usize::try_from(scrolled.saturating_sub(line)).unwrap_or(usize::MAX);
             state.parser.screen_mut().set_scrollback(offset);
+            let viewport_start = scrolled.saturating_sub(state.parser.screen().scrollback() as u64);
+            let first_row = line.saturating_sub(viewport_start);
             let last = end.line.min(line.saturating_add(rows).saturating_sub(1));
-            let last_row = u16::try_from(last - line).unwrap_or(u16::MAX);
-            let start_col = if line == start.line { start.column } else { 0 };
-            let end_col = if last == end.line { end.column } else { cols };
+            let first_row = u16::try_from(first_row).unwrap_or(u16::MAX);
+            let last_row = u16::try_from(first_row as u64 + (last - line)).unwrap_or(u16::MAX);
+            let start_col = if line == start.line {
+                start.column.min(cols)
+            } else {
+                0
+            };
+            let end_col = if last == end.line {
+                end.column.min(cols)
+            } else {
+                cols
+            };
             let screen = state.parser.screen();
-            text.push_str(&screen.contents_between(0, start_col, last_row, end_col));
+            text.push_str(&screen.contents_between(first_row, start_col, last_row, end_col));
             // Rows carry their own soft-wrap flag, and a chunk that stops
             // mid-selection has to end like any other row: with a newline
             // unless the long line continues into the next chunk.
@@ -524,7 +570,9 @@ impl Pane {
             if current_rows == rows && current_cols == cols {
                 return;
             }
+            let scrollback_before = state.parser.screen().scrollback_len();
             state.parser.set_size(rows, cols);
+            state.settle_resize(scrollback_before);
         }
         if let Some(process) = self.process.lock().as_ref() {
             let result = process.master.resize(PtySize {
@@ -868,6 +916,33 @@ mod tests {
         Pane::spawn(PaneId::new(1), spec(command, cwd), (24, 80), events)
     }
 
+    fn parser_pane(rows: u16, cols: u16, history: usize) -> Pane {
+        let (rows, cols) = sanitize_size(rows, cols);
+        let parser = Parser::new_with_callbacks(rows, cols, history, PaneCallbacks::default());
+        let (events, _) = mpsc::unbounded_channel();
+        Pane {
+            id: PaneId::new(1),
+            spec: spec(vec!["sh"], std::path::Path::new(".")),
+            state: Mutex::new(PaneState {
+                parser,
+                status: PaneStatus::Running,
+                scrolled: 0,
+            }),
+            process: Mutex::new(None),
+            next_generation: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            reopen: AtomicBool::new(false),
+            events,
+        }
+    }
+
+    fn process_output(pane: &Pane, bytes: &[u8]) {
+        let mut state = pane.state.lock();
+        let scrollback_before = state.parser.screen().scrollback_len();
+        state.parser.process(bytes);
+        state.settle_output(scrollback_before);
+    }
+
     fn marker_pane(dir: &std::path::Path, marker: &std::path::Path) -> Arc<Pane> {
         let (events, _) = mpsc::unbounded_channel();
         let mut env = BTreeMap::new();
@@ -1043,6 +1118,87 @@ mod tests {
     }
 
     #[test]
+    fn selection_text_starts_at_its_row_in_the_live_viewport() {
+        let pane = parser_pane(3, 20, 10);
+        process_output(&pane, b"zero\r\none\r\ntwo\r\nthree");
+        assert_eq!(pane.line_at(0), 1);
+        assert_eq!(pane.history_offset(), 0);
+
+        let start = pane.line_at(1);
+        let end = pane.line_at(2);
+        assert_eq!(
+            pane.selection_text(LinePos::new(start, 0), LinePos::new(start, 3))
+                .as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            pane.selection_text(LinePos::new(start, 0), LinePos::new(end, 5))
+                .as_deref(),
+            Some("two\nthree")
+        );
+    }
+
+    #[test]
+    fn selection_text_clamps_columns_to_the_current_width() {
+        let pane = parser_pane(2, 8, 10);
+        process_output(&pane, b"abcd\r\nefgh");
+        pane.resize(2, 4);
+
+        assert_eq!(
+            pane.selection_text(LinePos::new(0, 6), LinePos::new(1, 80))
+                .as_deref(),
+            Some("\nefgh")
+        );
+    }
+
+    #[test]
+    fn output_does_not_advance_a_scrolled_viewport_twice() {
+        let pane = parser_pane(3, 20, 8);
+        process_output(&pane, b"zero\r\none\r\ntwo\r\nthree\r\nfour");
+        assert!(pane.scroll_history(1));
+        let anchored = pane.contents();
+        assert_eq!(pane.first_visible_line(), 1);
+
+        process_output(&pane, b"\r\nfive\r\nsix");
+
+        assert_eq!(pane.history_offset(), 3);
+        assert_eq!(pane.first_visible_line(), 1);
+        assert_eq!(pane.contents(), anchored);
+    }
+
+    #[test]
+    fn line_ids_and_viewport_survive_scrollback_evictions() {
+        let pane = parser_pane(3, 20, 4);
+        process_output(&pane, b"zero\r\none\r\ntwo\r\nthree\r\nfour");
+        process_output(&pane, b"\r\nfive\r\nsix");
+        assert_eq!(
+            pane.with_screen(vt100::Screen::scrollback_len),
+            4,
+            "scrollback is full"
+        );
+        assert!(pane.scroll_history(3));
+        assert!(pane.scroll_history(-2));
+        let anchored = pane.contents();
+        assert_eq!(pane.first_visible_line(), 3);
+
+        process_output(&pane, b"\r\nseven\r\neight");
+
+        assert_eq!(pane.history_offset(), 3);
+        assert_eq!(pane.first_visible_line(), 3);
+        assert_eq!(pane.contents(), anchored);
+        assert!(pane.scroll_to_live());
+        assert_eq!(pane.line_at(0), 6);
+
+        assert!(pane.scroll_history(4));
+        process_output(&pane, b"\r\nnine");
+        assert_eq!(pane.history_offset(), 4);
+        assert_eq!(pane.first_visible_line(), 3);
+        assert_eq!(pane.contents(), anchored);
+        assert!(pane.scroll_to_live());
+        assert_eq!(pane.line_at(0), 7);
+    }
+
+    #[test]
     fn wheel_route_follows_the_program_in_the_pane() {
         let dir = cwd();
         // No mouse tracking, no alternate screen: the wheel walks the history.
@@ -1203,6 +1359,48 @@ mod tests {
             pane.contents()
         );
         pane.kill();
+    }
+
+    #[test]
+    fn clearing_history_does_not_count_discarded_rows_again() {
+        let pane = parser_pane(3, 20, 20);
+        process_output(
+            &pane,
+            b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight",
+        );
+        let live = pane.line_at(0);
+        assert_eq!(live, 5);
+        assert!(pane.with_screen(vt100::Screen::scrollback_len) > 0);
+
+        process_output(&pane, b"\x1b[3J");
+        assert_eq!(pane.with_screen(vt100::Screen::scrollback_len), 0);
+        assert_eq!(pane.line_at(0), live);
+
+        process_output(&pane, b"nine\r\nten\r\n\x1b[3Jeleven\r\ntwelve");
+        assert_eq!(pane.line_at(0), live + 3);
+        assert!(pane.scroll_history(2));
+        assert_eq!(pane.line_at(0), live + 2);
+    }
+
+    #[test]
+    fn resize_accounts_for_rows_moved_into_history() {
+        let pane = parser_pane(5, 20, 20);
+        process_output(&pane, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        assert_eq!(pane.line_at(0), 0);
+
+        pane.resize(3, 20);
+        assert_eq!(pane.with_screen(vt100::Screen::scrollback_len), 2);
+        assert_eq!(pane.line_at(0), 2);
+
+        pane.resize(5, 20);
+        assert_eq!(pane.with_screen(vt100::Screen::scrollback_len), 0);
+        assert_eq!(pane.line_at(0), 0);
+
+        pane.resize(3, 20);
+        assert_eq!(pane.line_at(0), 2);
+        assert!(pane.scroll_history(2));
+        assert_eq!(pane.line_at(0), 0);
+        assert!(pane.contents().starts_with("one\ntwo"));
     }
 
     #[test]

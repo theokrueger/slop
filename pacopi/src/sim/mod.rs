@@ -12,7 +12,7 @@
 //! | `GET /` | the SH-101-style panel ([`page.html`](page.html)) |
 //! | `GET /panel` | control inventory: groups, parameters, switches, keys |
 //! | `GET /board` | physical placement of every panel part (from the PCB) |
-//! | `GET /state` | JSON: every control, the patch/sequence, output |
+//! | `GET /state` | JSON: session ID, every control, the patch/sequence, output |
 //! | `GET /control?...` | drive the panel; returns the refreshed snapshot |
 //! | `GET /audio.wav` | chunked 48 kHz mono PCM from the shared engine |
 //! | `GET /bank` | download the 1280-byte instrument bank |
@@ -22,8 +22,9 @@
 //! thread ticks at 1 kHz, and the accept loop spawns a bounded number of
 //! connection workers. No async runtime, no `serde`, no extra crates.
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::RandomState};
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -37,13 +38,13 @@ use crate::bank::{BPM_MAX, BPM_MIN, Bank, GlobalSettings};
 use crate::dsp::{SAMPLE_RATE, dac_to_i16};
 use crate::input::{
     ButtonId, ControlGroup, KEY_COUNT, KnobId, PanelState, SEQUENCER_MEASURES, SEQUENCER_STEPS,
-    STEP_BUTTONS, SwitchId, SwitchPosition, key_is_black, key_name, sim_input::SimInput,
+    STEP_BUTTONS, SwitchId, SwitchPosition, key_is_black, key_midi, key_name, sim_input::SimInput,
 };
 use crate::output::sim_output::{SimOutput, encode_pcm_le, wav_header};
 use crate::output::{Output, OutputState};
 use crate::params::ParamId;
 use crate::sequence::SEQ_STEPS;
-use crate::state::{Arp, CONTROL_RATE, Keys, State};
+use crate::state::{Arp, CONTROL_RATE, Keys, PanelNotice, State};
 
 /// Default listen address: every interface, port 8080.
 pub const DEFAULT_ADDR: &str = "0.0.0.0:8080";
@@ -190,6 +191,8 @@ struct Sim {
     output: Output<SimOutput>,
     bank_path: Option<PathBuf>,
     load_note: String,
+    /// Identifies the server session in which `ticks` is meaningful.
+    session_id: u64,
     ticks: u64,
     /// Incremented by LOAD / instrument select; the simulator resyncs its
     /// virtual knobs when it changes.
@@ -216,6 +219,7 @@ impl Sim {
             output,
             bank_path,
             load_note,
+            session_id: RandomState::new().hash_one(()),
             ticks: 0,
             synced_epoch: 0,
             clients: None,
@@ -237,9 +241,9 @@ impl Sim {
 
         self.sync_epoch_now();
 
-        if self.state.save_requested {
-            self.state.save_requested = false;
-            self.persist();
+        if let Some(bank) = self.state.save_requested.take() {
+            let ok = self.persist(&bank);
+            self.state.complete_save(bank, ok);
         }
 
         self.output.apply(OutputState::derive(&self.state));
@@ -260,14 +264,20 @@ impl Sim {
         self.state.note_panel_synced(panel);
     }
 
-    fn persist(&mut self) {
+    fn persist(&self, bank: &Bank) -> bool {
         let Some(path) = &self.bank_path else {
-            return;
+            return true;
         };
-        let bytes = self.state.bank.to_bytes();
+        let bytes = bank.to_bytes();
         match save_bank(path, &bytes) {
-            Ok(()) => std::println!("sim: saved {} ({} bytes)", path.display(), bytes.len()),
-            Err(err) => std::eprintln!("sim: could not save {}: {err}", path.display()),
+            Ok(()) => {
+                std::println!("sim: saved {} ({} bytes)", path.display(), bytes.len());
+                true
+            }
+            Err(err) => {
+                std::eprintln!("sim: could not save {}: {err}", path.display());
+                false
+            }
         }
     }
 
@@ -461,7 +471,7 @@ impl Sim {
             }
             "clear" => {
                 if parse_truthy(value) {
-                    self.state.bank.sequences[track].clear();
+                    self.state.clear_sequence();
                 }
             }
             "tie" | "accent" => {
@@ -504,6 +514,7 @@ impl Sim {
             &self.state,
             &self.panel(),
             self.output.state(),
+            self.session_id,
             self.ticks,
             clients,
         )
@@ -1113,6 +1124,7 @@ fn snapshot_json(
     state: &State,
     panel: &PanelState,
     out: &OutputState,
+    session_id: u64,
     ticks: u64,
     audio_clients: usize,
 ) -> String {
@@ -1217,10 +1229,25 @@ fn snapshot_json(
         })
         .collect();
 
+    let step_lamps = crate::lamps::steps(
+        &state.bank.sequences[state.selected],
+        key_midi(out.seq_focus),
+        usize::from(out.step[0]),
+        out.playing,
+    )
+    .map(|brightness| brightness.to_string())
+    .join(",");
+    let save_status = match state.panel_notice() {
+        Some(PanelNotice::Saving) => "SAVING",
+        Some(PanelNotice::Saved) => "SAVED",
+        Some(PanelNotice::SaveFailed) => "SAVE FAILED",
+        _ => "",
+    };
     let _ = write!(
         json,
         concat!(
-            "{{\"mode\":\"sim\",\"ticks\":{},\"audio_clients\":{},",
+            "{{\"mode\":\"sim\",\"session_id\":\"{:016x}\",\"ticks\":{},\"audio_clients\":{},",
+            "\"save_status\":\"{}\",\"step_lamps\":[{}],",
             "\"selected\":{},\"instrument_count\":{},",
             "\"enabled\":[{}],\"playing\":{},\"cursor\":{},",
             "\"transpose\":{},\"key_transpose\":{},\"octave\":{},\"seq_focus\":{},",
@@ -1233,8 +1260,11 @@ fn snapshot_json(
             "\"global\":{{\"arp_mode\":{},\"arp_octaves\":{},\"bpm\":{},\"seq_division\":{},",
             "\"midi_channel\":{},\"transposes\":[\"L\",\"M\",\"H\"]}}"
         ),
+        session_id,
         ticks,
         audio_clients,
+        save_status,
+        step_lamps,
         state.selected,
         crate::dsp::MAX_VOICES,
         state
@@ -1455,6 +1485,8 @@ mod tests {
         for expected in [
             "\"mode\":\"sim\"",
             "\"audio_clients\":",
+            "\"save_status\":\"\"",
+            "\"step_lamps\":[70,70,30,",
             "\"selected\":0",
             "\"enabled\":[",
             "\"buttons\":[",
@@ -1472,6 +1504,18 @@ mod tests {
             assert!(json.contains(expected), "missing {expected} in {json}");
         }
         assert_eq!(sim.state.selected, 0);
+    }
+
+    #[test]
+    fn snapshot_session_id_is_stable_until_the_simulator_restarts() {
+        let (mut sim, json) = pipeline();
+        let session = std::format!("\"session_id\":\"{:016x}\"", sim.session_id);
+        assert!(json.contains(&session));
+        sim.apply_control("seq.1.gate=0.75");
+        assert!(sim.snapshot_json().contains(&session));
+        let (restarted, json) = pipeline();
+        assert_ne!(sim.session_id, restarted.session_id);
+        assert!(!json.contains(&session));
     }
 
     #[test]
@@ -1523,8 +1567,7 @@ mod tests {
         assert_eq!(parse_note("H2"), None);
     }
 
-    #[test]
-    fn save_and_load_persist_to_a_temporary_bank() {
+    fn temporary_bank_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(std::format!(
             "pacopi-test-{}-{}",
             std::process::id(),
@@ -1534,6 +1577,12 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_and_load_persist_to_a_temporary_bank() {
+        let dir = temporary_bank_dir();
         let path = dir.join("test.bank");
         let mut sim = Sim::new(Some(path.clone()));
         sim.apply_control("knob.cutoff=0.5&save=1");
@@ -1543,6 +1592,34 @@ mod tests {
         let loaded = Sim::new(Some(path));
         assert_eq!(loaded.state.bank.patches[0].get(ParamId::Cutoff), 0.125);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_after_failed_save_restores_the_last_successful_save() {
+        let dir = temporary_bank_dir();
+        let path = dir.join("test.bank");
+        let mut sim = Sim::new(Some(path.clone()));
+        sim.apply_control("knob.cutoff=0.5&master=0.25&save=1");
+        assert!(path.exists(), "bank file was not written");
+        assert!(sim.snapshot_json().contains("\"save_status\":\"SAVED\""));
+        let saved = sim.state.bank;
+
+        // Replacing a directory with the temporary bank file must fail.
+        std::fs::rename(&path, dir.join("previous.bank")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        sim.apply_control("knob.cutoff=0.125&master=0.75");
+        let edited = sim.state.bank;
+        assert_ne!(edited, saved);
+        sim.apply_control("save=1");
+        assert_eq!(sim.state.bank, edited);
+        assert!(
+            sim.snapshot_json()
+                .contains("\"save_status\":\"SAVE FAILED\"")
+        );
+
+        sim.apply_control("load=1");
+        assert_eq!(sim.state.bank, saved);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

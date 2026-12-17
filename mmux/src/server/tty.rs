@@ -37,13 +37,13 @@ impl Tty {
                 for x in 0..buffer.area.width {
                     let cell = &buffer[(x, y)];
                     if needs_draw(cell) {
-                        out.cell(x, y, cell);
+                        out.cell(x, y, cell, buffer.area.width);
                     }
                 }
             }
         } else if let Some(previous) = self.previous.as_ref() {
             for (x, y, cell) in previous.diff(buffer) {
-                out.cell(x, y, cell);
+                out.cell(x, y, cell, buffer.area.width);
             }
         }
         out.finish(cursor);
@@ -94,11 +94,19 @@ struct Ansi {
 }
 
 impl Ansi {
-    fn cell(&mut self, x: u16, y: u16, cell: &Cell) {
+    fn cell(&mut self, x: u16, y: u16, cell: &Cell, columns: u16) {
         let symbol = if cell.symbol().is_empty() {
             " "
         } else {
             cell.symbol()
+        };
+        let width = UnicodeWidthStr::width(symbol).max(1) as u16;
+        // A projection can clip the second half of a wide glyph. Writing its
+        // first half in the last column would wrap and corrupt the next row.
+        let symbol = if x.saturating_add(width) > columns {
+            " "
+        } else {
+            symbol
         };
         if self.cursor != Some((x, y)) {
             self.move_to(x, y);
@@ -130,7 +138,6 @@ impl Ansi {
             self.out.push('m');
         }
         self.out.push_str(symbol);
-        let width = UnicodeWidthStr::width(symbol).max(1) as u16;
         self.cursor = Some((x.saturating_add(width), y));
     }
 
@@ -262,6 +269,23 @@ mod tests {
         assert!(first.contains("\x1b[2J"));
         let second = tty.draw(&Buffer::empty(Rect::new(0, 0, 10, 3)), None, false);
         assert!(second.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn clipped_wide_glyphs_do_not_wrap() {
+        for force_full in [true, false] {
+            let mut tty = Tty::default();
+            let mut initial = Buffer::empty(Rect::new(0, 0, 4, 2));
+            initial.set_string(0, 1, "keep", Style::default());
+            let first = tty.draw(&initial, None, true);
+            let mut parser = screen(2, 4, &first);
+
+            let mut buffer = initial.clone();
+            buffer.set_string(3, 0, "界", Style::default());
+            let data = tty.draw(&buffer, None, force_full);
+            parser.process(data.as_bytes());
+            assert_eq!(parser.screen().contents().lines().nth(1), Some("keep"));
+        }
     }
 
     #[test]

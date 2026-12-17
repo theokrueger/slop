@@ -9,7 +9,8 @@ use std::path::Path;
 use anyhow::Context;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton as CtMouseButton, MouseEvent, MouseEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton as CtMouseButton, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::style::Print;
 use crossterm::{cursor, execute, terminal};
@@ -187,9 +188,10 @@ impl TerminalGuard {
             terminal::EnterAlternateScreen,
             EnableBracketedPaste,
             terminal::Clear(terminal::ClearType::All),
-            cursor::Hide
+            cursor::Hide,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         ) {
-            let _ = terminal::disable_raw_mode();
+            Self { active: true }.restore();
             return Err(err).context("could not initialise the terminal");
         }
         if mouse && let Err(err) = execute!(io::stdout(), Print(MOUSE_ON)) {
@@ -209,6 +211,7 @@ impl TerminalGuard {
             stdout,
             Print(MOUSE_OFF),
             DisableBracketedPaste,
+            PopKeyboardEnhancementFlags,
             terminal::Clear(terminal::ClearType::All),
             terminal::LeaveAlternateScreen,
             cursor::Show,

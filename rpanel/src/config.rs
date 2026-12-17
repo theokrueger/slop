@@ -1,15 +1,17 @@
 use std::{
     collections::HashSet,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use anyhow::{Context, Result, bail};
-use http::uri::Authority;
+use http::uri::{Authority, PathAndQuery};
 use indexmap::IndexMap;
 use serde::Deserialize;
 
-/// Top-level configuration, loaded from `~/.config/rpanel.yaml` by default.
+/// Top-level configuration, loaded from the platform config directory by default
+/// (`$XDG_CONFIG_HOME/rpanel.yaml` or `~/.config/rpanel.yaml` on Linux).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -26,6 +28,7 @@ pub struct Config {
 pub struct ServerConfig {
     /// File to append logs to. Logs go to stdout when unset.
     pub log: Option<PathBuf>,
+    /// Hostname or IP address without a port. Use bare IPv6 (e.g. `::1`).
     #[serde(default = "default_host")]
     pub host: String,
     #[serde(default = "default_port")]
@@ -115,7 +118,11 @@ impl Default for StatusConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a unit name or a mapping with only `name` and optional `user` fields"
+)]
 pub enum Service {
     System(String),
     Detailed {
@@ -140,7 +147,8 @@ impl Service {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
-    /// Upstream authority, e.g. `127.0.0.1:8080` or `cow.local:3001`.
+    /// Upstream hostname or IP address, with an optional port. Use brackets for
+    /// IPv6, e.g. `[::1]:8080`.
     pub host: String,
     #[serde(default)]
     pub https: bool,
@@ -158,8 +166,8 @@ pub struct Group {
     /// are only buffered when they are HTML/XHTML or CSS.
     #[serde(default)]
     pub rewrite: bool,
-    /// Forward `Origin` and `Referer` unchanged instead of rewriting them to
-    /// the upstream origin. Use for upstreams that validate those headers
+    /// Keep the public origin in `Origin` and `Referer` instead of rewriting
+    /// it to the upstream origin. Use for upstreams that validate those headers
     /// against `X-Forwarded-Host` (reverse-proxy aware, e.g. qBittorrent);
     /// rewriting them there fails the cross-origin check.
     #[serde(default)]
@@ -184,15 +192,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.server.host.trim().is_empty() {
-            bail!("server.host must not be empty");
-        }
-        if self.server.host.chars().any(char::is_whitespace) {
-            bail!("server.host must not contain whitespace");
-        }
-        if self.server.host.contains("://") || self.server.host.contains('/') {
-            bail!("server.host must be a hostname or IP address, not a URL");
-        }
+        validate_server_host(&self.server.host)?;
         if self.server.port == 0 {
             bail!("server.port must not be zero");
         }
@@ -212,7 +212,7 @@ impl Config {
 
         let mut seen = HashSet::new();
         for (name, group) in &self.groups {
-            validate_host(name, &group.host)?;
+            validate_upstream_authority(name, &group.host)?;
             if group.paths.is_empty() {
                 bail!("group {name:?}: paths must not be empty");
             }
@@ -233,7 +233,41 @@ impl Config {
     }
 }
 
-fn validate_host(group: &str, host: &str) -> Result<()> {
+fn validate_server_host(host: &str) -> Result<()> {
+    if host.trim().is_empty() {
+        bail!("server.host must not be empty");
+    }
+    if host.chars().any(char::is_whitespace) {
+        bail!("server.host must not contain whitespace");
+    }
+    if host.contains("://") || host.contains('/') {
+        bail!("server.host must be a hostname or IP address, not a URL");
+    }
+    let (address, scope) = host
+        .split_once('%')
+        .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+    if address.parse::<Ipv6Addr>().is_ok()
+        && scope.is_none_or(|zone| {
+            !zone.is_empty() && !zone.contains('%') && !zone.chars().any(char::is_control)
+        })
+    {
+        return Ok(());
+    }
+    if host.contains([':', '[', ']']) {
+        bail!(
+            "server.host {host:?} must be a hostname or bare IP address (e.g. \"::1\"); set server.port separately"
+        );
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        bail!("server.host {host:?} must be a hostname or IP address");
+    }
+    Ok(())
+}
+
+fn validate_upstream_authority(group: &str, host: &str) -> Result<()> {
     if host.trim().is_empty() {
         bail!("group {group:?}: host must not be empty");
     }
@@ -245,8 +279,32 @@ fn validate_host(group: &str, host: &str) -> Result<()> {
     }
     let authority = Authority::from_str(host)
         .with_context(|| format!("group {group:?}: invalid host {host:?}"))?;
-    if authority.port_u16() == Some(0) {
-        bail!("group {group:?}: host {host:?} must not use port 0");
+    let hostname = authority.host();
+    if hostname.is_empty() || hostname == "[]" {
+        bail!("group {group:?}: host {host:?} must include a hostname or IP address");
+    }
+    if hostname.contains(['[', ']'])
+        && !hostname
+            .strip_prefix('[')
+            .and_then(|ip| ip.strip_suffix(']'))
+            .is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok())
+    {
+        bail!("group {group:?}: host {host:?} must use a valid bracketed IPv6 address");
+    }
+    // Authority::port_u16() alone cannot distinguish an omitted port from an
+    // invalid explicit port. Split after the hostname, not at an IPv6 colon.
+    let suffix = &host[hostname.len()..];
+    if !suffix.is_empty() {
+        let port = suffix
+            .strip_prefix(':')
+            .filter(|port| port.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+            .with_context(|| {
+                format!("group {group:?}: host {host:?} must use a port in 1..=65535 after ':'")
+            })?;
+        if port == 0 {
+            bail!("group {group:?}: host {host:?} must not use port 0");
+        }
     }
     Ok(())
 }
@@ -273,6 +331,8 @@ fn validate_pattern(group: &str, pattern: &str, what: &str) -> Result<()> {
             bail!("group {group:?}: {what} {pattern:?} may only contain a single trailing wildcard")
         }
     }
+    PathAndQuery::from_str(pattern)
+        .with_context(|| format!("group {group:?}: {what} {pattern:?} is not a valid HTTP path"))?;
     Ok(())
 }
 
@@ -318,6 +378,7 @@ panel:
       - tary
       - name: my-unit
         user: true
+      - name: my-system-unit
 groups:
   Name:
     host: 127.0.0.1:8080
@@ -352,6 +413,10 @@ groups:
                 Service::Detailed {
                     name: "my-unit".into(),
                     user: true
+                },
+                Service::Detailed {
+                    name: "my-system-unit".into(),
+                    user: false
                 }
             ]
         );
@@ -376,12 +441,36 @@ groups:
 
     #[test]
     fn rejects_bad_patterns() {
-        for pattern in ["api", "/api*", "/a/*/b", "/a/**"] {
-            let yaml = format!(
-                "server: {{ allow_insecure: true }}\ngroups:\n  g:\n    host: localhost:1\n    paths:\n      \"{pattern}\": /x\n"
-            );
-            assert!(Config::parse(&yaml).is_err(), "{pattern} should fail");
+        for (pattern, message) in [
+            ("api", "must start with '/'"),
+            ("/api*", "trailing wildcard"),
+            ("/a/*/b", "trailing wildcard"),
+            ("/a/**", "trailing wildcard"),
+            ("/a?b", "query or fragment"),
+            ("/a#b", "query or fragment"),
+            ("/a<b", "not a valid HTTP path"),
+        ] {
+            for (from, to) in [(pattern, "/x"), ("/x", pattern)] {
+                let yaml = format!(
+                    "server: {{ allow_insecure: true }}\ngroups:\n  g:\n    host: localhost:1\n    paths:\n      \"{from}\": \"{to}\"\n"
+                );
+                let err = Config::parse(&yaml).unwrap_err().to_string();
+                assert!(err.contains(message), "{pattern}: {err}");
+            }
         }
+    }
+
+    #[test]
+    fn preserves_raw_patterns() {
+        let yaml = r#"
+server: { allow_insecure: true }
+groups:
+  g:
+    host: localhost
+    paths: { "/a//%2F/*": "/b/%2A/*" }
+"#;
+        let config = Config::parse(yaml).unwrap();
+        assert_eq!(config.groups["g"].paths["/a//%2F/*"], "/b/%2A/*");
     }
 
     #[test]
@@ -429,16 +518,93 @@ groups: {}
     }
 
     #[test]
-    fn rejects_port_zero_upstream() {
-        let yaml = r#"
-server: { allow_insecure: true }
-groups:
-  a:
-    host: "localhost:0"
-    paths: { "/x": /x }
-"#;
-        let err = Config::parse(yaml).unwrap_err().to_string();
-        assert!(err.contains("port 0"), "{err}");
+    fn rejects_unknown_service_fields() {
+        for service in [
+            "{ name: my-unit, users: true }",
+            "{ name: my-unit, user: true, extra: false }",
+        ] {
+            let yaml = format!(
+                "server: {{ allow_insecure: true }}\npanel:\n  status:\n    status:\n      - {service}\n"
+            );
+            let err = format!("{:#}", Config::parse(&yaml).unwrap_err());
+            assert!(
+                err.contains("mapping with only `name` and optional `user` fields"),
+                "{service}: {err}"
+            );
+        }
+    }
+
+    fn parse_with_upstream_host(host: &str) -> Result<Config> {
+        Config::parse(&format!(
+            "server: {{ allow_insecure: true }}\ngroups:\n  g:\n    host: \"{host}\"\n    paths: {{ \"/x\": /x }}\n"
+        ))
+    }
+
+    #[test]
+    fn accepts_upstream_hosts_with_and_without_ports() {
+        for host in [
+            "localhost",
+            "cow.local:65535",
+            "127.0.0.1:80",
+            "[::1]",
+            "[2001:db8::1]:8080",
+        ] {
+            let config = parse_with_upstream_host(host).unwrap();
+            assert_eq!(config.groups["g"].host, host);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_upstream_authorities() {
+        for (host, message) in [
+            (":80", "must include a hostname or IP address"),
+            ("[]:80", "must include a hostname or IP address"),
+            ("localhost:", "port in 1..=65535"),
+            ("localhost:http", "port in 1..=65535"),
+            ("localhost:+80", "port in 1..=65535"),
+            ("localhost:65536", "port in 1..=65535"),
+            ("localhost:0", "must not use port 0"),
+            ("::1", "invalid host"),
+            ("[not-ipv6]", "valid bracketed IPv6 address"),
+            ("[::1]8080", "port in 1..=65535"),
+            ("[::1]:", "port in 1..=65535"),
+            ("[::1]:80x", "port in 1..=65535"),
+            ("[::1]:65536", "port in 1..=65535"),
+            ("[::1]:0", "must not use port 0"),
+        ] {
+            let err = parse_with_upstream_host(host).unwrap_err().to_string();
+            assert!(
+                err.contains("group \"g\"") && err.contains(message),
+                "{host}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_hostnames_and_bare_ips_as_server_host() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::1",
+            "fe80::1%eth0",
+        ] {
+            let yaml = format!("server: {{ allow_insecure: true, host: \"{host}\" }}\n");
+            let config = Config::parse(&yaml).unwrap();
+            assert_eq!(config.server.host, host);
+        }
+    }
+
+    #[test]
+    fn rejects_ports_and_brackets_in_server_host() {
+        for host in ["localhost:8080", "127.0.0.1:8080", "[::1]", "[::1]:8080"] {
+            let yaml = format!("server: {{ allow_insecure: true, host: \"{host}\" }}\n");
+            let err = Config::parse(&yaml).unwrap_err().to_string();
+            assert!(
+                err.contains("server.host") && err.contains("set server.port separately"),
+                "{host}: {err}"
+            );
+        }
     }
 
     #[test]

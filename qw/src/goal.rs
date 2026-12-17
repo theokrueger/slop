@@ -148,13 +148,13 @@ pub fn evaluator_tools() -> Vec<ToolSpec> {
     });
     vec![
         ToolSpec {
-            name: GOAL_PASS_TOOL,
-            description: "Report that the user's goal has been fully achieved. The agent's summary must show that every requirement is complete.",
+            name: GOAL_PASS_TOOL.into(),
+            description: "Report that the user's goal has been fully achieved. The agent's summary must show that every requirement is complete.".into(),
             parameters: reason.clone(),
         },
         ToolSpec {
-            name: GOAL_FAIL_TOOL,
-            description: "Report that the user's goal has not been achieved yet because the summary shows missing, incomplete, or unverified requirements.",
+            name: GOAL_FAIL_TOOL.into(),
+            description: "Report that the user's goal has not been achieved yet because the summary shows missing, incomplete, or unverified requirements.".into(),
             parameters: reason,
         },
     ]

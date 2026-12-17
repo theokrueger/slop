@@ -16,23 +16,6 @@ history = 2000
 # Base for relative paths; fallback when no project is active.
 root = "~"
 
-[memory]
-# Project memory: a plaintext vault of meta-docs (decisions, plans, runbooks).
-# Agents reach the vault through `mmux mcp`.
-enabled = true
-# Maximum size of one document, in bytes.
-max_doc_bytes = 65536
-# Previous versions kept per document; 0 disables history.
-history_versions = 20
-# Allow agents to write through MCP. Reads are always allowed.
-agent_writes = true
-# Integration used to edit a memory document (must support files; emacs).
-editor = "emacs"
-
 [integrations.bash]
 # Program behind the "bash" pane integration; no arguments.
 command = "bash"
-
-[integrations.pi]
-# pi's config directory. mmux reads its mcp.json; it never writes it.
-agent_dir = "~/.pi/agent"

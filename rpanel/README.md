@@ -10,21 +10,27 @@ A small Rust reverse proxy with a server-rendered status panel.
 
 ## Build and run
 
+Requires Rust 1.95 or newer.
+
 ```sh
-cargo build --release
+cargo build --release --locked
 ./target/release/rpanel --config ~/.config/rpanel.yaml
 ```
 
-The default config path is `~/.config/rpanel.yaml` (or the platform config
-directory). Validate a config without starting the server:
+The default config file is `rpanel.yaml` in the platform config directory
+(`$XDG_CONFIG_HOME`, falling back to `~/.config` on Linux). Check the YAML and
+configuration values without opening listeners, resolving hosts, or reading
+TLS files:
 
 ```sh
 rpanel --check --config ./rpanel.example.yaml
 ```
 
-To serve on a privileged port as a user, the binary needs the
-`cap_net_bind_service` file capability. Use the install script, which installs
-the binary, applies the capability, and restarts the user unit:
+On Linux with systemd, prepare your config and run the install script. It
+installs to `~/.cargo/bin`, grants the `cap_net_bind_service` file capability
+so the user service can bind a privileged port, and enables and restarts the
+user unit. If the user manager uses a custom `XDG_CONFIG_HOME`, run the
+installer with that same setting and put `rpanel.yaml` there first:
 
 ```sh
 ./install.sh
@@ -42,7 +48,7 @@ See [`rpanel.example.yaml`](rpanel.example.yaml) for a complete example.
 | Key | Default | Description |
 | --- | --- | --- |
 | `log` | stdout | File to append logs to. |
-| `host` | `127.0.0.1` | Listen address. |
+| `host` | `127.0.0.1` | Listen hostname or IP address, without a port. Write IPv6 without brackets (e.g. `::1`). |
 | `port` | `80` | Listen port. |
 | `allow_insecure` | `false` | Serve plain HTTP instead of HTTPS. |
 | `allow_insecure_upstream` | `false` | Accept invalid upstream TLS certificates (self-signed, wrong hostname). |
@@ -54,7 +60,7 @@ See [`rpanel.example.yaml`](rpanel.example.yaml) for a complete example.
 | Key | Default | Description |
 | --- | --- | --- |
 | `enable` | `true` | Serve the panel at `/`. |
-| `refresh_seconds` | `10` | Auto-refresh interval. `0` disables it. |
+| `refresh_seconds` | `10` | Auto-refresh interval when a status section is visible. `0` disables it. |
 | `status.storage` | `true` | Mounted drive usage. |
 | `status.ram` | `true` | RAM and swap usage. |
 | `status.uptime` | `true` | System uptime. |
@@ -76,13 +82,17 @@ status:
 Network counters are sampled every 10 seconds while the panel is enabled and
 `status.network` is on. The panel shows the current upload/download speed for
 "Now", and the total bytes transferred for the last 5 minutes, hour, day,
-month, and all time. Loopback interfaces are excluded.
+30 days, and all time. Loopback interfaces are excluded. Newly detected
+interfaces start at their current counters rather than counting older traffic.
 
 The history is written to `panel.network_state` (by default
 `~/.local/state/rpanel/network.yaml`, or the platform state directory) every
 minute and on shutdown, so the windows and the all-time total survive restarts
-and reboots. Set `network_state` to override the location. When the panel or
-`status.network` is disabled, the history is kept in memory only.
+and reboots. Older samples are grouped into wider time buckets, so long
+windows are approximate. Older state files are migrated when loaded; keep a
+backup of the old file if you may roll back to an earlier binary. Set
+`network_state` to override the location. When the panel or `status.network`
+is disabled, network history is neither sampled nor written.
 
 ### `groups`
 
@@ -91,13 +101,13 @@ patterns to upstream path patterns.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `host` | — | Upstream authority, e.g. `127.0.0.1:8080` or `cow.local:3001`. |
+| `host` | required | Upstream hostname or IP address, with an optional port. Use brackets for IPv6 (e.g. `[::1]:8080`). |
 | `https` | `false` | Connect to the upstream over TLS. |
-| `paths` | `{}` | Incoming path pattern -> upstream path pattern. |
+| `paths` | required | Incoming path pattern -> upstream path pattern; at least one entry. |
 | `forwarded_prefix` | `false` | Send `X-Forwarded-Prefix` with the matched incoming path prefix (no trailing slash). |
 | `rewrite` | `false` | Rewrite root-absolute URLs in HTML/XHTML and CSS responses to the group's path prefix. |
-| `preserve_origin` | `false` | Forward `Origin`/`Referer` unchanged instead of rewriting them to the upstream origin. |
-| `cookie_namespace` | `false` | Keep the group's cookies under `rp_<prefix>_<name>` so apps on the same origin cannot shadow each other's sessions. |
+| `preserve_origin` | `false` | Keep the public origin in `Origin`/`Referer` instead of substituting the upstream origin (default ports are still removed). |
+| `cookie_namespace` | `false` | Keep the group's cookies under `rp_<prefix>_<name>` to avoid session-cookie name conflicts between apps on the same origin. |
 
 ```yaml
 groups:
@@ -126,12 +136,12 @@ Path matching:
   `/api/*` matches `/api/request` with capture `request`.
 - The wildcard is substituted into the upstream pattern:
   `/api/request` -> `/v1/request`, and `/name/request` -> `/request`.
-- If `/x/*` is configured, a request for `/x` (without the trailing slash)
-  is redirected (308) to `/x/` so relative URLs resolve under the wildcard
-  route. This redirect runs before route matching, so an exact `/x` route
-  alongside it is shadowed.
-- Among the routes that still match, exact routes win over wildcards, and
-  longer wildcard prefixes win over shorter ones.
+- Exact routes win over wildcards, and longer wildcard prefixes win over
+  shorter ones.
+- If `/x/*` is configured without an exact `/x` route, a request for `/x`
+  redirects (308) to `/x/` so relative URLs resolve under that prefix. If an
+  existing config used to rely on this redirect despite having an exact `/x`
+  mapping, remove the exact mapping to keep redirecting.
 - Query strings are preserved.
 - Unmatched paths return `404`.
 
@@ -139,16 +149,18 @@ The proxy forwards the method, body, and end-to-end headers, drops hop-by-hop
 headers, rewrites `Host`, and adds `X-Forwarded-For` (appended to any
 client-supplied value), `X-Forwarded-Host`, `X-Forwarded-Proto`, and
 `X-Real-IP`. Groups with `forwarded_prefix` also get `X-Forwarded-Prefix`.
+HTTP/1.1 protocol upgrades, including WebSockets, are tunneled.
 
 ## Notes
 
-- HTTPS upstreams use the platform's native root certificates.
+- HTTPS upstreams use the platform's native root certificates. Enable
+  `allow_insecure_upstream` only for trusted networks: it disables upstream
+  certificate authentication across all groups.
 - For same-origin requests, `Origin` and `Referer` are rewritten to the
-  upstream origin so upstream CSRF checks keep working. Cross-origin values
-  are forwarded unchanged, so the upstream still rejects them. A default port
-  on `Host` (`:443` or `:80`) does not prevent same-origin detection, but a
-  different scheme does (an `http://host` origin is not accepted by an HTTPS
-  listener).
+  upstream origin for apps that validate them against `Host`. Cross-origin
+  values are not substituted; the upstream still decides whether to accept
+  the request. Same-origin checks ignore default ports (`:443` or `:80`)
+  but require the same scheme.
 - `X-Forwarded-For` appends the client address to any value the client sent. If
   rpanel is directly exposed to untrusted clients and an upstream trusts that
   header for authorization, strip or ignore it upstream.
@@ -169,42 +181,33 @@ client-supplied value), `X-Forwarded-Host`, `X-Forwarded-Proto`, and
   the panel shows an error for that unit instead of failing the page.
 - Logging defaults to `info`. Set `RUST_LOG` (for example `RUST_LOG=debug`) to
   change the filter.
-- `preserve_origin: true` forwards `Origin` and `Referer` as the client sent
-  them. rpanel normally rewrites same-origin values to the upstream origin so
-  apps that compare them against `Host` accept the request; apps that instead
-  compare them against `X-Forwarded-Host` (reverse-proxy aware, e.g.
-  qBittorrent) reject that as cross-site and need this option. Default ports
-  are canonicalized out of both that header and `X-Forwarded-Host`, because
-  browsers omit `:443` while a `Host: example:443` would otherwise not match.
+- Use `preserve_origin: true` for reverse-proxy-aware apps that compare
+  `Origin` or `Referer` against `X-Forwarded-Host` (e.g. qBittorrent). Default
+  ports are removed from these headers so they compare consistently.
 - `cookie_namespace: true` renames the group's cookies to
   `rp_<prefix>_<name>` for the browser and restores them for the upstream.
   Every app served under one origin shares the browser's cookie jar, so two
   apps using `SID` (or a stale cookie left over from an earlier setup) shadow
   each other and can cause endless login redirects. Stale un-namespaced
-  cookies of the same name are dropped on the way upstream.
-- `rewrite: true` on a group makes rpanel do what nginx `sub_filter` and
-  `proxy_redirect` do for upstreams that do not support a base path. It
-  prefixes root-absolute URLs in HTML attribute values (`href="/x"`,
-  `src="/x"`, `action`, `poster`) and in CSS `url(/x)`, and rewrites
-  `Location` redirects that point at the upstream root. `href="/"` becomes the
-  group's prefix root, while protocol-relative URLs (`//cdn.example/x`) are
-  left alone. Responses are only rewritten when they are `text/html`,
-  `application/xhtml+xml`, or `text/css`; JavaScript and JSON are never
-  touched. Requests to that group drop `Accept-Encoding` so bodies arrive
-  uncompressed, and responses larger than 4 MiB, or that take longer than 2
-  seconds to arrive, are streamed through unmodified. Within HTML, only quoted
-  attribute values and CSS `url()` are rewritten; bare quoted strings are left
-  alone, because touching every quoted `"/` corrupts regex literals in
-  vendored libraries (qBittorrent's MooTools broke this way), and paths built
-  in JavaScript are better handled by the app's own base-path setting.
+  cookies of the same name are dropped on the way upstream. This avoids
+  naming conflicts; it is not a security boundary between apps.
+- Use `rewrite: true` for upstreams without a base-path setting. It rewrites
+  root-relative `Location` redirects and absolute redirects to the same
+  upstream. In uncompressed UTF-8 `200 OK` HTML, XHTML, and CSS responses, it
+  prefixes root-absolute URLs in quoted `href`, `src`, `action`, and `poster`
+  attributes, and in CSS `url()` values in stylesheets, `<style>` elements,
+  and inline styles. Protocol-relative URLs (`//cdn.example/x`), JavaScript,
+  and JSON are left alone. To make uncompressed responses more likely, the
+  proxy removes the request's `Accept-Encoding` header. Bodies larger than
+  4 MiB or that take longer than 2 seconds to buffer are streamed unmodified.
 - The server shuts down gracefully on Ctrl-C or SIGTERM.
 
 ## Tests
 
 ```sh
-cargo test
+cargo test --all-targets --locked
 ```
 
 The test suite covers config parsing and validation, path matching and
-rewriting, network rate calculations, panel rendering, and an end-to-end proxy
-test against a local upstream.
+rewriting, network calculations and state migration, panel rendering, and
+end-to-end proxy behavior against local upstreams.

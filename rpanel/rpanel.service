@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h
-ExecStart=%h/.cargo/bin/rpanel --config %h/.config/rpanel.yaml
+ExecStart=":%h/.cargo/bin/rpanel" --config "%E/rpanel.yaml"
 Restart=on-failure
 RestartSec=5
 UMask=0077

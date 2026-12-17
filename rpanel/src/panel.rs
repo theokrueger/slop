@@ -217,7 +217,11 @@ fn render_network(html: &mut String, stats: &Snapshot) {
 fn render_services(html: &mut String, services: &[ServiceStatus]) {
     html.push_str(r#"<section class="card"><h2>Services</h2><ul class="services">"#);
     for service in services {
-        let (class, label) = if service.error.is_some() {
+        let error = service
+            .error
+            .as_deref()
+            .filter(|error| !error.trim().is_empty());
+        let (class, label) = if error.is_some() {
             ("bad", "error")
         } else {
             match service.state.as_str() {
@@ -227,8 +231,7 @@ fn render_services(html: &mut String, services: &[ServiceStatus]) {
                 other => ("idle", other),
             }
         };
-        let detail = if let Some(error) = service.error.as_deref().filter(|error| !error.is_empty())
-        {
+        let detail = if let Some(error) = error {
             error.to_owned()
         } else if service.sub_state.is_empty() {
             service.description.clone()
@@ -269,6 +272,11 @@ fn format_bytes(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    // Promote values that would otherwise round to 1024 of the current unit.
+    if unit > 0 && unit < UNITS.len() - 1 && value.round() >= 1024.0 {
         value /= 1024.0;
         unit += 1;
     }
@@ -479,6 +487,16 @@ mod tests {
     }
 
     #[test]
+    fn promotes_byte_values_that_round_to_the_next_unit() {
+        let mib = 1024 * 1024;
+        assert_eq!(format_bytes(mib - 513), "1023 KiB");
+        assert_eq!(format_bytes(mib - 512), "1.0 MiB");
+        assert_eq!(format_bytes(mib - 1), "1.0 MiB");
+        assert_eq!(format_bytes(mib), "1.0 MiB");
+        assert_eq!(format_bytes((1 << 60) - 1), "1024 PiB");
+    }
+
+    #[test]
     fn renders_links_and_status() {
         let html = render(&config(), &status(), &stats());
         assert!(html.contains(r#"href="/tary""#));
@@ -493,6 +511,32 @@ mod tests {
         assert!(html.contains("10 MiB"));
         assert!(html.contains("running · Tary service"));
         assert!(html.contains(r#"http-equiv="refresh" content="10""#));
+    }
+
+    #[test]
+    fn renders_status_without_refresh_when_disabled() {
+        let mut config = config();
+        config.refresh_seconds = 0;
+        let html = render(&config, &status(), &stats());
+        assert!(html.contains("<h2>Uptime</h2>"));
+        assert!(html.contains("<h2>Memory</h2>"));
+        assert!(!html.contains(r#"http-equiv="refresh""#));
+    }
+
+    #[test]
+    fn treats_empty_service_errors_as_absent() {
+        let mut status = status();
+        let expected = render(&config(), &status, &stats());
+        for error in ["", "  "] {
+            status.services[0].error = Some(error.into());
+            assert_eq!(render(&config(), &status, &stats()), expected);
+        }
+
+        status.services[0].error = Some("systemd load state: not-found".into());
+        let html = render(&config(), &status, &stats());
+        assert!(html.contains(r#"<span class="badge bad">error</span>"#));
+        assert!(html.contains("systemd load state: not-found"));
+        assert!(!html.contains("running · Tary service"));
     }
 
     #[test]

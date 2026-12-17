@@ -3,7 +3,8 @@
 //! The display at 0x3C shares I²C0 with the two TLC59116s. It shows the
 //! performance values a player cannot infer from a slider's position: BPM,
 //! master volume, cutoff, resonance, VCO tune, pulse width and LFO rate. The
-//! frame is sampled at 5 Hz; changed frames are sent in FIFO-sized chunks.
+//! bottom line shows temporary control and save feedback. The frame is sampled
+//! at 5 Hz; changed frames are sent in FIFO-sized chunks.
 //!
 //! The driver only writes; the SSD1306 is never read back. The RAM layout is
 //! 8 pages of 128 bytes, bit 0 of each byte at the top of the page.
@@ -15,7 +16,7 @@
 use crate::output::OutputState;
 use crate::panel_i2c::{Delay, FIFO_DEPTH, PanelClient, PanelWrite};
 use crate::params::ParamId;
-use crate::state::State;
+use crate::state::{PanelNotice, State};
 
 pub(crate) const ADDR: u8 = 0x3C;
 const WIDTH: usize = 128;
@@ -75,7 +76,7 @@ impl Ssd1306 {
         if matches!(self.phase, DisplayPhase::Data(_)) {
             return false;
         }
-        let frame = Frame::render(state, out);
+        let frame = Frame::render(state.bank.global.bpm, out, state.panel_notice());
         if self.frame.0 != frame.0 {
             self.frame = frame;
             if matches!(self.phase, DisplayPhase::Idle) {
@@ -132,9 +133,9 @@ impl Ssd1306 {
 struct Frame([u8; FRAME_LEN]);
 
 impl Frame {
-    fn render(state: &State, out: &OutputState) -> Self {
+    fn render(bpm: f32, out: &OutputState, notice: Option<PanelNotice>) -> Self {
         let mut frame = Self([0; FRAME_LEN]);
-        let bpm = state.bank.global.bpm.max(0.0) as u32;
+        let bpm = bpm.max(0.0) as u32;
         let master = (out.master_volume * 100.0).clamp(0.0, 100.0) as u32;
         let cutoff = out.patch.mapped(ParamId::Cutoff);
         let resonance = (out.patch.mapped(ParamId::Resonance) * 100.0).clamp(0.0, 100.0) as u32;
@@ -157,7 +158,35 @@ impl Frame {
         frame.draw_line(0, 40, &line[..len]);
         let (line, len) = line_with_lfo("LFO", lfo, &mut value);
         frame.draw_line(0, 48, &line[..len]);
+        if let Some(notice) = notice {
+            frame.draw_notice(notice, &mut value);
+        }
         frame
+    }
+
+    fn draw_notice(&mut self, notice: PanelNotice, value: &mut [u8; 10]) {
+        let line;
+        let len;
+        let text: &[u8] = match notice {
+            PanelNotice::ArpMode(mode) => match mode {
+                1 => b"ARP MODE DOWN",
+                2 => b"ARP MODE UP/DOWN",
+                3 => b"ARP MODE RANDOM",
+                _ => b"ARP MODE UP",
+            },
+            PanelNotice::ArpOctaves(octaves) => {
+                (line, len) = line_with_u32("ARP OCTAVES", u32::from(octaves), value);
+                &line[..len]
+            }
+            PanelNotice::KeyTranspose(semitones) => {
+                (line, len) = line_with_signed("KEY TRANSPOSE", i32::from(semitones), value);
+                &line[..len]
+            }
+            PanelNotice::Saving => b"SAVING",
+            PanelNotice::Saved => b"SAVED",
+            PanelNotice::SaveFailed => b"SAVE FAILED",
+        };
+        self.draw_line(0, 56, text);
     }
 
     fn draw_line(&mut self, x: usize, y: usize, text: &[u8]) {
@@ -259,13 +288,17 @@ fn line_with_cutoff(label: &str, hz: f32, buf: &mut [u8; 10]) -> ([u8; 21], usiz
     (line, n)
 }
 
-fn line_with_tune(label: &str, cents: i32, buf: &mut [u8; 10]) -> ([u8; 21], usize) {
+fn line_with_signed(label: &str, value: i32, buf: &mut [u8; 10]) -> ([u8; 21], usize) {
     let (mut line, mut len) = line_start(label.as_bytes());
-    line[len] = if cents >= 0 { b'+' } else { b'-' };
+    line[len] = if value >= 0 { b'+' } else { b'-' };
     len += 1;
-    let a = push_u32(buf, cents.unsigned_abs());
+    let a = push_u32(buf, value.unsigned_abs());
     line[len..len + a].copy_from_slice(&buf[..a]);
-    len += a;
+    (line, len + a)
+}
+
+fn line_with_tune(label: &str, cents: i32, buf: &mut [u8; 10]) -> ([u8; 21], usize) {
+    let (mut line, len) = line_with_signed(label, cents, buf);
     line[len] = b'C';
     (line, len + 1)
 }
@@ -284,8 +317,7 @@ fn line_with_lfo(label: &str, hz: f32, buf: &mut [u8; 10]) -> ([u8; 21], usize) 
     (line, len + 1)
 }
 
-/// 5x7 column font, LSB at the top. Only the characters used by the status
-/// lines are present; anything else is drawn as a space.
+/// 5x7 column font, LSB at the top. Unsupported characters are drawn as spaces.
 fn glyph(ch: u8) -> [u8; 5] {
     match ch {
         b'0' => [0x3E, 0x51, 0x49, 0x45, 0x3E],
@@ -328,6 +360,7 @@ fn glyph(ch: u8) -> [u8; 5] {
         b'+' => [0x08, 0x08, 0x3E, 0x08, 0x08],
         b'-' => [0x08, 0x08, 0x08, 0x08, 0x08],
         b'.' => [0x00, 0x60, 0x60, 0x00, 0x00],
+        b'/' => [0x20, 0x10, 0x08, 0x04, 0x02],
         _ => [0; 5],
     }
 }
@@ -340,6 +373,36 @@ mod tests {
     fn glyphs_have_five_columns() {
         for ch in b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ%+-. " {
             assert_eq!(glyph(*ch).len(), 5);
+        }
+    }
+
+    #[test]
+    fn panel_notices_render_only_on_the_last_line() {
+        let out = OutputState::default();
+        let baseline = Frame::render(120.0, &out, None);
+        let last_page = 7 * WIDTH;
+        assert_eq!(baseline.0[last_page..], [0; WIDTH]);
+
+        let cases: [(PanelNotice, &[u8]); 10] = [
+            (PanelNotice::ArpMode(0), b"ARP MODE UP"),
+            (PanelNotice::ArpMode(1), b"ARP MODE DOWN"),
+            (PanelNotice::ArpMode(2), b"ARP MODE UP/DOWN"),
+            (PanelNotice::ArpMode(3), b"ARP MODE RANDOM"),
+            (PanelNotice::ArpOctaves(4), b"ARP OCTAVES 4"),
+            (PanelNotice::KeyTranspose(11), b"KEY TRANSPOSE +11"),
+            (PanelNotice::KeyTranspose(-12), b"KEY TRANSPOSE -12"),
+            (PanelNotice::Saving, b"SAVING"),
+            (PanelNotice::Saved, b"SAVED"),
+            (PanelNotice::SaveFailed, b"SAVE FAILED"),
+        ];
+        for (notice, text) in cases {
+            assert!(text.len() * 6 <= WIDTH);
+            assert!(text.iter().all(|&ch| ch == b' ' || glyph(ch) != [0; 5]));
+            let mut expected = Frame([0; FRAME_LEN]);
+            expected.draw_line(0, 0, text);
+            let frame = Frame::render(120.0, &out, Some(notice));
+            assert_eq!(frame.0[..last_page], baseline.0[..last_page]);
+            assert_eq!(frame.0[last_page..], expected.0[..WIDTH]);
         }
     }
 

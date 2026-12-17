@@ -29,6 +29,8 @@ pub const PAGE_STEPS: usize = 16;
 const STEP_CURRENT: u8 = 255;
 /// Brightness of a step that holds the focused key.
 const STEP_FOCUSED: u8 = 70;
+/// Brightness of a step that holds another note.
+const STEP_OCCUPIED: u8 = 30;
 
 /// First populated transport channel (`PLAY`).
 pub const CH_PLAY: usize = 10;
@@ -51,19 +53,20 @@ pub struct Indicators {
     pub transpose: i8,
 }
 
-/// The step row: the focused key's steps, and the step being played.
+/// The step row: occupied steps, with the focused key and playhead brighter.
 pub fn steps(sequence: &Sequence, focus: u8, current: usize, playing: bool) -> Bank {
     let mut bank = [0; PAGE_STEPS];
     let loop_len = sequence.loop_len();
     for (slot, lamp) in bank.iter_mut().enumerate() {
-        let holds_focus = sequence.get(slot).note == focus && slot < loop_len;
-        let is_current = slot == current && playing;
-        *lamp = if is_current {
+        let step = sequence.get(slot);
+        *lamp = if playing && slot == current {
             STEP_CURRENT
-        } else if holds_focus {
+        } else if slot >= loop_len || step.is_rest() {
+            0
+        } else if step.note == focus {
             STEP_FOCUSED
         } else {
-            0
+            STEP_OCCUPIED
         };
     }
     bank
@@ -93,7 +96,6 @@ const _: () = assert!(PAGE_STEPS == 16);
 mod tests {
     use super::*;
     use crate::input::key_midi;
-    use crate::sequence::Step;
 
     const EVERYTHING_ON: Indicators = Indicators {
         playing: true,
@@ -139,22 +141,33 @@ mod tests {
     }
 
     #[test]
-    fn step_lamps_show_the_focused_key_and_the_current_step() {
+    fn step_lamps_distinguish_focused_notes_other_notes_and_rests() {
         let mut sequence = Sequence::new();
         let focus = key_midi(2);
         sequence.set_note(0, focus);
-        sequence.set_note(1, key_midi(3)); // same row, other key
-        sequence.set(2, Step::rest());
-
-        let playing = steps(&sequence, focus, 1, true);
-        assert_eq!(playing[0], STEP_FOCUSED, "focused key, not current");
-        assert_eq!(playing[1], STEP_CURRENT, "current step wins over focus");
-        assert_eq!(playing[2], 0, "rest");
-        assert_eq!(&playing[3..], &[0; PAGE_STEPS - 3]);
+        sequence.set_note(1, key_midi(3));
 
         let stopped = steps(&sequence, focus, 1, false);
         assert_eq!(stopped[0], STEP_FOCUSED);
-        assert_eq!(stopped[1], 0, "nothing is current while stopped");
+        assert_eq!(stopped[1], STEP_OCCUPIED, "playhead is off while stopped");
+        assert_eq!(&stopped[2..], &[0; PAGE_STEPS - 2], "rests");
+        assert!(stopped[0] > stopped[1] && stopped[1] > stopped[2]);
+    }
+
+    #[test]
+    fn playhead_is_full_on_focused_notes_other_notes_and_rests() {
+        let mut sequence = Sequence::new();
+        let focus = key_midi(2);
+        sequence.set_note(0, focus);
+        sequence.set_note(1, key_midi(3));
+
+        for current in 0..3 {
+            let mut expected = [0; PAGE_STEPS];
+            expected[0] = STEP_FOCUSED;
+            expected[1] = STEP_OCCUPIED;
+            expected[current] = FULL;
+            assert_eq!(steps(&sequence, focus, current, true), expected);
+        }
     }
 
     #[test]
@@ -164,9 +177,10 @@ mod tests {
         sequence.length = 2;
         sequence.set_note(1, focus);
         sequence.set_note(2, focus); // outside the loop
+        sequence.set_note(3, key_midi(3)); // outside the loop, other key
 
         let bank = steps(&sequence, focus, 0, false);
         assert_eq!(bank[1], STEP_FOCUSED);
-        assert_eq!(bank[2], 0);
+        assert_eq!(&bank[2..], &[0; PAGE_STEPS - 2]);
     }
 }

@@ -140,6 +140,12 @@ impl KeyEventMsg {
     pub fn to_bytes(&self) -> Vec<u8> {
         match &self.code {
             KeyCodeMsg::Char(c) => char_bytes(*c, &self.modifiers),
+            KeyCodeMsg::Enter if self.modifiers.shift => {
+                // Legacy terminal input cannot represent Shift+Enter. Use the
+                // CSI u form understood by programs that request enhanced
+                // keys; plain and Alt+Enter retain their traditional bytes.
+                format!("\x1b[13;{}u", modifiers_param(&self.modifiers)).into_bytes()
+            }
             KeyCodeMsg::Enter => with_alt(vec![b'\r'], &self.modifiers),
             KeyCodeMsg::Tab => {
                 let bytes = if self.modifiers.shift {
@@ -441,6 +447,20 @@ mod tests {
             },
         );
         assert_eq!(key.to_bytes(), b"\x1b[1;5A".to_vec());
+    }
+
+    #[test]
+    fn shifted_enter_uses_csi_u_without_changing_plain_enter() {
+        let shifted = KeyEventMsg::new(
+            KeyCodeMsg::Enter,
+            KeyModifiers {
+                control: false,
+                alt: false,
+                shift: true,
+            },
+        );
+        assert_eq!(shifted.to_bytes(), b"\x1b[13;2u");
+        assert_eq!(key(KeyCodeMsg::Enter).to_bytes(), b"\r");
     }
 
     #[test]

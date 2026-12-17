@@ -11,8 +11,6 @@ use ratatui::buffer::Buffer;
 
 use uuid::Uuid;
 
-use crate::memory::DocSummary;
-use crate::memory::ops::ArchivedSummary;
 use crate::session::pane::LinePos;
 use crate::session::{PaneId, ProjectId, ProjectSummary, View};
 
@@ -24,7 +22,6 @@ pub enum Mode {
     Normal,
     Projects,
     PathPicker,
-    Memory,
     Help,
     Prompt,
 }
@@ -34,7 +31,7 @@ impl Mode {
     pub fn is_fullscreen(self) -> bool {
         matches!(
             self,
-            Mode::Projects | Mode::PathPicker | Mode::Memory | Mode::Help | Mode::Prompt
+            Mode::Projects | Mode::PathPicker | Mode::Help | Mode::Prompt
         )
     }
 }
@@ -259,42 +256,19 @@ pub enum PendingAction {
     ArchiveProject(ProjectId),
     RestoreProject(Uuid),
     DeleteProject(Uuid),
-    ArchiveMemory(String),
-    RestoreMemory(String),
-    DeleteMemory(String),
     DeleteDirectory(PathBuf),
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct MemoryPanel {
-    pub selected: usize,
-    pub scroll: u16,
-    pub docs: Vec<DocSummary>,
-    pub archived_docs: Vec<ArchivedSummary>,
-    pub archived: bool,
-    pub filter: String,
-    pub filter_editing: bool,
-    pub pending: Option<Pending>,
-    pub preview: Option<String>,
-    pub preview_slug: Option<String>,
-    pub preview_title: String,
-    pub warning: Option<String>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
     NewProjectName,
     NewDirectory,
-    NewMemory,
     RenameProject,
-    RenameMemory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptTarget {
     Project(ProjectId),
-    Memory(String),
     NewProjectDir(PathBuf),
     NewDirectory(PathBuf),
 }
@@ -415,7 +389,6 @@ pub struct UiState {
     pub view: View,
     pub switcher: ProjectSwitcher,
     pub path_picker: Option<PathPicker>,
-    pub memory: MemoryPanel,
     pub prompt: Option<Prompt>,
     pub help_scroll: u16,
     pub stack: Vec<Mode>,
@@ -434,7 +407,6 @@ impl UiState {
             view: View::default(),
             switcher: ProjectSwitcher::default(),
             path_picker: None,
-            memory: MemoryPanel::default(),
             prompt: None,
             help_scroll: 0,
             stack: vec![Mode::Normal],
@@ -486,10 +458,6 @@ impl UiState {
                 self.switcher.filter_editing = false;
                 self.switcher.pending = None;
             }
-            Mode::Memory => {
-                self.memory.filter_editing = false;
-                self.memory.pending = None;
-            }
             Mode::Help => self.help_scroll = 0,
             Mode::Prompt => self.prompt = None,
             Mode::PathPicker => self.path_picker = None,
@@ -512,8 +480,6 @@ impl UiState {
         self.help_scroll = 0;
         self.switcher.filter_editing = false;
         self.switcher.pending = None;
-        self.memory.filter_editing = false;
-        self.memory.pending = None;
     }
 
     pub fn start_projects(&mut self, active_index: Option<usize>, count: usize) {
@@ -527,14 +493,6 @@ impl UiState {
         }
         self.switcher = project_switcher(active_index, count);
         self.push_screen(Mode::Projects);
-    }
-
-    pub fn open_memory(&mut self) {
-        if self.mode == Mode::Memory {
-            return;
-        }
-        self.memory = MemoryPanel::default();
-        self.push_screen(Mode::Memory);
     }
 
     pub fn open_path_picker(&mut self, picker: PathPicker) {
@@ -554,62 +512,6 @@ impl UiState {
     pub fn open_prompt(&mut self, prompt: Prompt) {
         self.prompt = Some(prompt);
         self.push_screen(Mode::Prompt);
-    }
-
-    pub fn set_memory_docs(&mut self, docs: Vec<DocSummary>, warning: Option<String>) {
-        self.memory.docs = docs;
-        self.memory.warning = warning;
-        self.memory.selected = self
-            .memory
-            .selected
-            .min(self.memory.docs.len().saturating_sub(1));
-        self.memory.error = None;
-        if self.memory.docs.is_empty() {
-            self.memory.preview = None;
-            self.memory.preview_slug = None;
-            self.memory.preview_title.clear();
-        }
-    }
-
-    pub fn set_memory_preview(&mut self, slug: &str, title: String, body: String) {
-        if self.memory.preview_slug.as_deref() != Some(slug) {
-            self.memory.scroll = 0;
-        }
-        self.memory.preview_slug = Some(slug.to_owned());
-        self.memory.preview_title = title;
-        self.memory.preview = Some(body);
-    }
-
-    pub fn set_memory_error(&mut self, message: impl Into<String>) {
-        if self.mode == Mode::Prompt {
-            self.pop_screen();
-        }
-        self.memory.error = Some(message.into());
-        self.memory.preview = None;
-        self.memory.preview_slug = None;
-        self.memory.scroll = 0;
-    }
-
-    pub fn visible_docs(&self) -> Vec<&DocSummary> {
-        self.memory
-            .docs
-            .iter()
-            .filter(|doc| doc_visible(doc, &self.memory.filter))
-            .collect()
-    }
-
-    pub fn visible_archived_docs(&self) -> Vec<&ArchivedSummary> {
-        self.memory
-            .archived_docs
-            .iter()
-            .filter(|doc| archived_doc_visible(doc, &self.memory.filter))
-            .collect()
-    }
-
-    pub fn selected_memory_slug(&self) -> Option<String> {
-        self.visible_docs()
-            .get(self.memory.selected)
-            .map(|doc| doc.slug.clone())
     }
 }
 
@@ -634,22 +536,6 @@ pub fn project_visible(project: &ProjectSummary, filter: &str) -> bool {
 
 pub fn archived_project_visible(project: &ArchivedProjectItem, filter: &str) -> bool {
     filter_matches(filter, &[&project.name, &project.cwd.to_string_lossy()])
-}
-
-pub fn doc_visible(doc: &DocSummary, filter: &str) -> bool {
-    filter_matches(
-        filter,
-        &[
-            &doc.title,
-            &doc.slug,
-            doc.kind.as_str(),
-            &doc.tags.join(" "),
-        ],
-    )
-}
-
-pub fn archived_doc_visible(doc: &ArchivedSummary, filter: &str) -> bool {
-    filter_matches(filter, &[&doc.title, &doc.slug, doc.kind.as_str()])
 }
 
 #[derive(Debug, Clone)]
@@ -677,15 +563,5 @@ mod tests {
         prompt.end();
         prompt.backspace();
         assert_eq!(prompt.text(), "tmx");
-    }
-
-    #[test]
-    fn memory_selection_clamps() {
-        let mut ui = UiState::new(PathBuf::from("/tmp"));
-        ui.open_memory();
-        ui.memory.selected = 5;
-        ui.set_memory_docs(Vec::new(), None);
-        assert_eq!(ui.memory.selected, 0);
-        assert!(ui.selected_memory_slug().is_none());
     }
 }

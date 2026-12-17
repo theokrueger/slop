@@ -28,9 +28,8 @@
 //! * **Sync** — the top-left 3.5 mm jack is buffered to GP21 (clock) and GP22
 //!   (reset). One clock edge is one step; a reset edge returns to step 0.
 //!
-//! This backend debounces buttons but does not map notes: it reports one [`PanelState`] per poll
-//! and latches the performance switches from their buttons, exactly like
-//! the simulator's `SimInput`. All musical logic lives in [`crate::state`].
+//! This backend reports one debounced [`PanelState`] per poll. Tap/hold
+//! recognition, performance latches and note mapping live in [`crate::state`].
 
 use fugit::HertzU32;
 use rp235x_hal as hal;
@@ -40,9 +39,7 @@ use hal::gpio::bank0::{Gpio26, Gpio27, Gpio28};
 use hal::gpio::{FunctionSio, Pin, PullNone, SioInput};
 use hal::pac;
 
-use super::{
-    ButtonId, KnobId, KnobReading, KnobState, PacopiInput, PanelState, SwitchId, SwitchState,
-};
+use super::{ButtonId, KnobId, KnobReading, KnobState, PacopiInput, PanelState, SwitchId};
 use crate::params::PARAM_COUNT;
 
 /// ADC pin on GP26 (mux bank A).
@@ -69,12 +66,6 @@ pub struct MatrixPins {
     /// same pin. Bank C is tied enabled on the board.
     pub enable: u8,
 }
-
-/// Performance buttons that latch a switch when pressed.
-const LATCHES: [(ButtonId, SwitchId); 2] = [
-    (ButtonId::Arp, SwitchId::ArpEnabled),
-    (ButtonId::Hold, SwitchId::Hold),
-];
 
 /// Read the whole SIO bank-0 input register.
 #[inline(always)]
@@ -154,7 +145,6 @@ pub struct Rp2350Input {
     stable: u64,
     /// Debounce counters, one per button.
     counters: [u8; ButtonId::COUNT],
-    switches: SwitchState,
     knobs: KnobState,
     /// Bender push, read from auxiliary mux channel C2.
     bend_push: bool,
@@ -182,7 +172,6 @@ impl Rp2350Input {
             cycles_per_us: sys_freq.to_Hz().div_ceil(1_000_000),
             stable: 0,
             counters: [0; ButtonId::COUNT],
-            switches: SwitchState::EMPTY,
             knobs: KnobState::new(),
             bend_push: false,
             mux_cursor: 0,
@@ -224,16 +213,6 @@ impl Rp2350Input {
                 self.stable |= 1u64 << index;
             } else if *counter == 0 {
                 self.stable &= !(1u64 << index);
-            }
-        }
-    }
-
-    /// Latch performance buttons on their rising edge so holding one does not
-    /// repeatedly toggle its switch.
-    fn latch_switches(&mut self, rising: u64) {
-        for (button, switch) in LATCHES {
-            if rising & button.bit() != 0 {
-                self.switches.toggle(switch);
             }
         }
     }
@@ -344,15 +323,11 @@ impl Rp2350Input {
 
 impl PacopiInput for Rp2350Input {
     fn poll(&mut self) -> PanelState {
-        let previous = self.stable;
         self.scan_matrix();
-        let rising = self.stable & !previous;
-        self.latch_switches(rising);
         self.scan_knobs();
 
         let mut panel = PanelState::new();
         panel.buttons = super::ButtonState::from_bits(self.stable);
-        panel.switches = self.switches;
         panel.switches.set_on(SwitchId::BendLfo, self.bend_push);
         panel.knobs = self.knobs;
         panel

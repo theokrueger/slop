@@ -8,8 +8,8 @@
 //! Two details make the virtual panel behave like the real one:
 //!
 //! * Momentary performance buttons (ARP and HOLD) are latched into the
-//!   corresponding [`SwitchId`] on the rising edge, exactly as the hardware
-//!   backend does.
+//!   corresponding [`SwitchId`] on the rising edge. The browser exposes their
+//!   long-press settings separately in the performance dock.
 //! * [`SimInput::sync_patch`] moves every virtual pot to a recalled patch, which
 //!   is what the real panel cannot do — hence the soft-takeover logic in
 //!   [`crate::state`].
@@ -50,7 +50,7 @@ impl SimInput {
 
     /// Drive one panel button (`true` = held down).
     ///
-    /// Performance buttons latch only on a press edge, matching the hardware.
+    /// Virtual performance buttons latch only on a press edge.
     pub fn set_button(&mut self, button: ButtonId, pressed: bool) {
         let was = self.panel.buttons.is_pressed(button);
         self.panel.buttons.set_pressed(button, pressed);

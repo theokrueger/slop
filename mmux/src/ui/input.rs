@@ -25,7 +25,7 @@ pub enum Action {
     /// Walk the focused pane's history by this many pages: positive for older
     /// lines, negative back towards the live screen.
     ScrollPane(i8),
-    /// Write the kill buffer (the last copied selection) into the focused pane.
+    /// Write the kill buffer (the last drag selection) into the focused pane.
     PasteKillBuffer,
     CloseClient,
     ClosePane,
@@ -70,18 +70,7 @@ pub enum Action {
         id: ProjectId,
         name: String,
     },
-    CreateMemory(String),
-    ArchiveMemory(String),
-    RestoreMemory(String),
-    DeleteMemory(String),
     LoadArchives,
-    LoadMemory,
-    ReadMemory(String),
-    EditMemory(String),
-    RenameMemory {
-        slug: String,
-        title: String,
-    },
 }
 
 pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Action {
@@ -92,11 +81,8 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
         return handle_prefix(ui, session, key);
     }
     // The prefix is global to pane views and full-screen text screens.
-    if matches!(
-        ui.mode,
-        Mode::Normal | Mode::Projects | Mode::PathPicker | Mode::Memory
-    ) && !ui.switcher.filter_editing
-        && !ui.memory.filter_editing
+    if matches!(ui.mode, Mode::Normal | Mode::Projects | Mode::PathPicker)
+        && !ui.switcher.filter_editing
         && is_control(key, 'v')
     {
         ui.prefix = true;
@@ -112,7 +98,6 @@ pub fn handle_key(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Act
         Mode::Normal => handle_normal(key),
         Mode::Projects => handle_projects(ui, session, key),
         Mode::PathPicker => handle_path_picker(ui, key),
-        Mode::Memory => handle_memory(ui, key),
         Mode::Help => handle_help(ui, key),
         Mode::Prompt => handle_prompt(ui, key),
     }
@@ -149,11 +134,6 @@ fn handle_prefix(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Acti
     if is_control(key, 't') || is_plain_char(key, 't') {
         show_projects(ui, session);
         return Action::None;
-    }
-    // C-m is Enter on a terminal.
-    if is_control(key, 'm') || is_plain_char(key, 'm') || matches!(key.code, KeyCodeMsg::Enter) {
-        ui.open_memory();
-        return Action::LoadMemory;
     }
     if is_control(key, 'd') {
         return Action::CloseClient;
@@ -311,107 +291,6 @@ fn handle_projects(ui: &mut UiState, session: &Session, key: &KeyEventMsg) -> Ac
     Action::None
 }
 
-fn handle_memory(ui: &mut UiState, key: &KeyEventMsg) -> Action {
-    if let Some(action) = handle_pending(&mut ui.memory.pending, key, |action| match action {
-        PendingAction::ArchiveMemory(slug) => Action::ArchiveMemory(slug),
-        PendingAction::RestoreMemory(id) => Action::RestoreMemory(id),
-        PendingAction::DeleteMemory(id) => Action::DeleteMemory(id),
-        _ => Action::None,
-    }) {
-        return action;
-    }
-
-    if ui.memory.filter_editing {
-        if !edit_filter(
-            &mut ui.memory.filter,
-            &mut ui.memory.filter_editing,
-            &mut ui.memory.selected,
-            key,
-        ) {
-            return Action::None;
-        }
-        if ui.memory.archived {
-            return Action::None;
-        }
-        return ui
-            .selected_memory_slug()
-            .map_or(Action::None, Action::ReadMemory);
-    }
-
-    if is_control(key, 'g') || matches!(key.code, KeyCodeMsg::Esc) {
-        ui.pop_screen();
-        return Action::None;
-    }
-    if is_control(key, 's') {
-        ui.memory.filter_editing = true;
-        return Action::None;
-    }
-    if is_control(key, 'b') {
-        ui.memory.archived = !ui.memory.archived;
-        ui.memory.selected = 0;
-        return Action::LoadArchives;
-    }
-    if is_control(key, 'n') || is_plain_char(key, 'n') {
-        ui.open_prompt(Prompt::new(PromptKind::NewMemory, "new memory title: ", ""));
-        return Action::None;
-    }
-
-    let count = visible_memory_count(ui);
-    if count == 0 {
-        ui.memory.selected = 0;
-        return Action::None;
-    }
-    ui.memory.selected = ui.memory.selected.min(count - 1);
-
-    if is_control(key, 'd') {
-        let pending = pending_memory_delete(ui);
-        ui.memory.pending = pending;
-        return Action::None;
-    }
-
-    if is_control(key, 'r') {
-        if !ui.memory.archived {
-            let prompt = pending_memory_rename(ui);
-            if let Some(prompt) = prompt {
-                ui.open_prompt(prompt);
-            }
-        }
-        return Action::None;
-    }
-
-    if is_control(key, 'u') {
-        ui.memory.scroll = ui.memory.scroll.saturating_sub(PAGE_STEP as u16);
-        return Action::None;
-    }
-    if is_control(key, 'f') {
-        ui.memory.scroll = ui.memory.scroll.saturating_add(PAGE_STEP as u16);
-        return Action::None;
-    }
-
-    if let Some(delta) = selection_delta(key) {
-        move_selection(&mut ui.memory.selected, delta, count - 1);
-        if !ui.memory.archived
-            && let Some(slug) = ui.selected_memory_slug()
-        {
-            ui.memory.scroll = 0;
-            return Action::ReadMemory(slug);
-        }
-        return Action::None;
-    }
-    if matches!(key.code, KeyCodeMsg::Enter) {
-        if ui.memory.archived {
-            let pending = pending_memory_restore(ui);
-            ui.memory.pending = pending;
-            return Action::None;
-        }
-        if let Some(slug) = ui.selected_memory_slug() {
-            ui.memory.scroll = 0;
-            return Action::EditMemory(slug);
-        }
-    }
-    Action::None
-}
-
 fn handle_help(ui: &mut UiState, key: &KeyEventMsg) -> Action {
     if is_control(key, 'g')
         || is_control(key, 'h')
@@ -499,16 +378,8 @@ fn handle_prompt(ui: &mut UiState, key: &KeyEventMsg) -> Action {
                         Action::None
                     }
                 },
-                PromptKind::NewMemory => Action::CreateMemory(value),
                 PromptKind::RenameProject => match target {
                     Some(PromptTarget::Project(id)) => Action::RenameProject { id, name: value },
-                    _ => {
-                        ui.pop_screen();
-                        Action::None
-                    }
-                },
-                PromptKind::RenameMemory => match target {
-                    Some(PromptTarget::Memory(slug)) => Action::RenameMemory { slug, title: value },
                     _ => {
                         ui.pop_screen();
                         Action::None
@@ -717,56 +588,6 @@ fn edit_filter(
     false
 }
 
-/// Number of rows the memory list shows for the current mode.
-fn visible_memory_count(ui: &UiState) -> usize {
-    if ui.memory.archived {
-        ui.visible_archived_docs().len()
-    } else {
-        ui.visible_docs().len()
-    }
-}
-
-/// Archive (live) or delete (archived) confirmation for the highlighted row.
-fn pending_memory_delete(ui: &UiState) -> Option<Pending> {
-    if ui.memory.archived {
-        let archived = ui.visible_archived_docs();
-        let doc = archived.get(ui.memory.selected)?;
-        Some(Pending {
-            action: PendingAction::DeleteMemory(doc.id.clone()),
-            label: doc.title.clone(),
-        })
-    } else {
-        let live = ui.visible_docs();
-        let doc = live.get(ui.memory.selected)?;
-        Some(Pending {
-            action: PendingAction::ArchiveMemory(doc.slug.clone()),
-            label: doc.title.clone(),
-        })
-    }
-}
-
-/// Restore confirmation for the highlighted archived row.
-fn pending_memory_restore(ui: &UiState) -> Option<Pending> {
-    let archived = ui.visible_archived_docs();
-    let doc = archived.get(ui.memory.selected)?;
-    Some(Pending {
-        action: PendingAction::RestoreMemory(doc.id.clone()),
-        label: doc.title.clone(),
-    })
-}
-
-/// Rename prompt for the highlighted live row.
-fn pending_memory_rename(ui: &UiState) -> Option<Prompt> {
-    let live = ui.visible_docs();
-    let doc = live.get(ui.memory.selected)?;
-    Some(Prompt::rename(
-        PromptKind::RenameMemory,
-        PromptTarget::Memory(doc.slug.clone()),
-        "rename memory: ",
-        doc.title.clone(),
-    ))
-}
-
 fn default_dir(ui: &UiState, session: &Session) -> String {
     session
         .view_project(&session.resolve(&ui.view))
@@ -847,18 +668,6 @@ mod tests {
         KeyEventMsg::plain(code)
     }
 
-    fn doc(slug: &str, title: &str) -> crate::memory::DocSummary {
-        crate::memory::DocSummary {
-            slug: slug.into(),
-            title: title.into(),
-            kind: crate::memory::DocKind::Note,
-            tags: Vec::new(),
-            created: "2026-01-01T00:00:00Z".into(),
-            updated: "2026-01-01T00:00:00Z".into(),
-            author: "user".into(),
-        }
-    }
-
     #[test]
     fn c_v_is_a_prefix_and_c_v_c_v_forwards_c_v() {
         let (dir, session, mut ui) = session();
@@ -926,29 +735,6 @@ mod tests {
                 .name,
             "web"
         );
-        drop(dir);
-    }
-
-    #[test]
-    fn c_r_renames_the_selected_memory() {
-        let (dir, session, mut ui) = session();
-        ui.open_memory();
-        ui.memory.docs.push(doc("note", "Note"));
-        handle_key(&mut ui, &session, &ctrl('r'));
-        assert_eq!(ui.mode, Mode::Prompt);
-        assert_eq!(ui.prompt.as_ref().unwrap().kind, PromptKind::RenameMemory);
-        assert_eq!(ui.prompt.as_ref().unwrap().text(), "Note");
-        assert_eq!(
-            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
-            Action::RenameMemory {
-                slug: "note".into(),
-                title: "Note".into(),
-            }
-        );
-        ui.pop_screen();
-        assert_eq!(ui.mode, Mode::Memory);
-        ui.memory.archived = true;
-        assert_eq!(handle_key(&mut ui, &session, &ctrl('r')), Action::None);
         drop(dir);
     }
 
@@ -1054,7 +840,7 @@ mod tests {
             handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
             Action::CommitSelector {
                 pane,
-                integration: PaneIntegration::Emacs,
+                integration: PaneIntegration::Qw,
             }
         );
         assert_eq!(
@@ -1182,65 +968,6 @@ mod tests {
         let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('y')));
         assert!(matches!(action, Action::DeleteProject(_)));
 
-        ui.mode = Mode::Memory;
-        ui.memory.archived = true;
-        ui.memory
-            .archived_docs
-            .push(crate::memory::ops::ArchivedSummary {
-                id: "1".into(),
-                slug: "old".into(),
-                title: "Old".into(),
-                kind: crate::memory::DocKind::Note,
-                archived_at: "2026-11-16T00:00:00Z".into(),
-            });
-        ui.memory.selected = 0;
-        handle_key(&mut ui, &session, &ctrl('d'));
-        assert!(matches!(
-            ui.memory.pending.as_ref().map(|pending| &pending.action),
-            Some(PendingAction::DeleteMemory(_))
-        ));
-        let action = handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('y')));
-        assert!(matches!(action, Action::DeleteMemory(_)));
-        drop(dir);
-    }
-
-    #[test]
-    fn memory_binding_accepts_enter_control_m_and_plain_m() {
-        let (dir, session, mut ui) = session();
-        for key in [
-            plain(KeyCodeMsg::Enter),
-            ctrl('m'),
-            plain(KeyCodeMsg::Char('m')),
-        ] {
-            handle_key(&mut ui, &session, &ctrl('v'));
-            assert_eq!(handle_key(&mut ui, &session, &key), Action::LoadMemory);
-            assert_eq!(ui.mode, Mode::Memory);
-            ui.pop_screen();
-        }
-        drop(dir);
-    }
-
-    #[test]
-    fn memory_prompt_pops_back_to_the_memory_panel() {
-        let (dir, session, mut ui) = session();
-        ui.open_memory();
-        handle_key(&mut ui, &session, &ctrl('n'));
-        assert_eq!(ui.mode, Mode::Prompt);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Esc));
-        assert_eq!(ui.mode, Mode::Memory);
-        assert!(ui.prompt.is_none());
-        drop(dir);
-    }
-
-    #[test]
-    fn enter_edits_the_selected_memory() {
-        let (dir, session, mut ui) = session();
-        ui.open_memory();
-        ui.memory.docs.push(doc("note", "Note"));
-        assert_eq!(
-            handle_key(&mut ui, &session, &plain(KeyCodeMsg::Enter)),
-            Action::EditMemory("note".into())
-        );
         drop(dir);
     }
 
@@ -1337,20 +1064,6 @@ mod tests {
         assert_eq!(ui.switcher.selected, 1);
 
         ui.pop_screen();
-        ui.open_memory();
-        for index in 0..2 {
-            ui.memory
-                .docs
-                .push(doc(&format!("note-{index}"), &format!("Note {index}")));
-        }
-        ui.memory.selected = 0;
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j')));
-        assert_eq!(ui.memory.selected, 0);
-        ui.memory.selected = 1;
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k')));
-        assert_eq!(ui.memory.selected, 1);
-
-        ui.pop_screen();
         ui.open_help();
         ui.help_scroll = 0;
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('j')));
@@ -1358,34 +1071,6 @@ mod tests {
         ui.help_scroll = 1;
         handle_key(&mut ui, &session, &plain(KeyCodeMsg::Char('k')));
         assert_eq!(ui.help_scroll, 1);
-        drop(dir);
-    }
-
-    #[test]
-    fn page_keys_move_the_memory_list_and_ctrl_scrolls_the_preview() {
-        let (dir, session, mut ui) = session();
-        ui.open_memory();
-        for index in 0..12 {
-            ui.memory
-                .docs
-                .push(doc(&format!("note-{index}"), &format!("Note {index}")));
-        }
-        ui.memory.selected = 0;
-        assert!(matches!(
-            handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown)),
-            Action::ReadMemory(_)
-        ));
-        assert_eq!(ui.memory.selected, PAGE_STEP);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageDown));
-        assert_eq!(ui.memory.selected, 11);
-        handle_key(&mut ui, &session, &plain(KeyCodeMsg::PageUp));
-        assert_eq!(ui.memory.selected, 1);
-
-        ui.memory.scroll = 20;
-        assert_eq!(handle_key(&mut ui, &session, &ctrl('u')), Action::None);
-        assert_eq!(ui.memory.scroll, 10);
-        assert_eq!(handle_key(&mut ui, &session, &ctrl('f')), Action::None);
-        assert_eq!(ui.memory.scroll, 20);
         drop(dir);
     }
 

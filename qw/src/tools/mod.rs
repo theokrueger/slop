@@ -53,11 +53,18 @@ pub fn specs() -> Vec<ToolSpec> {
     TOOLS
         .iter()
         .map(|tool| ToolSpec {
-            name: tool.name(),
-            description: tool.description(),
+            name: tool.name().into(),
+            description: tool.description().into(),
             parameters: tool.parameters(),
         })
         .collect()
+}
+
+/// Built-in tools plus the tools of connected, enabled MCP servers.
+pub fn specs_for(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
+    let mut specifications = specs();
+    specifications.extend(crate::mcp::tool_specs(data_dir, cwd));
+    specifications
 }
 
 pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
@@ -202,6 +209,9 @@ fn execute_inner(
 ) -> ToolResult {
     match find(&call.name) {
         Some(tool) => tool.execute(call, environment, cancelled, on_output),
+        None if call.name.starts_with("mcp__") => {
+            crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
+        }
         None => ToolResult {
             output: format!("Unknown tool: {}", call.name),
             is_error: true,

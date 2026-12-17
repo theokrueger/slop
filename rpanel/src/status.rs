@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::Duration};
 
 use futures_util::future::join_all;
 use sysinfo::{Disks, System};
-use tokio::process::Command;
+use tokio::{process::Command, sync::Semaphore};
 
 use crate::config::{Service, StatusConfig};
 
@@ -40,33 +40,72 @@ pub struct ServiceStatus {
     pub error: Option<String>,
 }
 
+impl ServiceStatus {
+    fn new(service: &Service) -> Self {
+        Self {
+            name: service.name().to_owned(),
+            user: service.user(),
+            state: "unknown".into(),
+            sub_state: String::new(),
+            description: String::new(),
+            error: None,
+        }
+    }
+}
+
 pub async fn collect(config: &StatusConfig) -> SystemStatus {
-    let mut status = SystemStatus::default();
+    let uptime = config.uptime.then(System::uptime);
+    let ((storage, ram), services) = tokio::join!(
+        collect_storage_and_ram(config.storage, config.ram),
+        join_all(config.status.iter().map(service_status)),
+    );
+    SystemStatus {
+        storage,
+        ram,
+        uptime,
+        services,
+    }
+}
 
-    if config.storage {
-        status.storage = storage();
+async fn collect_storage_and_ram(
+    storage_enabled: bool,
+    ram_enabled: bool,
+) -> (Vec<StorageInfo>, Option<RamInfo>) {
+    if !storage_enabled && !ram_enabled {
+        return (Vec::new(), None);
     }
 
-    if config.ram {
-        let mut system = System::new();
-        system.refresh_memory();
-        status.ram = Some(RamInfo {
-            used: system.used_memory(),
-            total: system.total_memory(),
-            swap_used: system.used_swap(),
-            swap_total: system.total_swap(),
+    // A slow mounted filesystem must not queue a new blocking probe for
+    // every panel request. Running probes keep their permit even if the
+    // request that started them is cancelled.
+    static PROBE: Semaphore = Semaphore::const_new(1);
+    let Ok(permit) = PROBE.try_acquire() else {
+        return (Vec::new(), None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let storage = if storage_enabled {
+            storage()
+        } else {
+            Vec::new()
+        };
+        let ram = ram_enabled.then(|| {
+            let mut system = System::new();
+            system.refresh_memory();
+            RamInfo {
+                used: system.used_memory(),
+                total: system.total_memory(),
+                swap_used: system.used_swap(),
+                swap_total: system.total_swap(),
+            }
         });
-    }
-
-    if config.uptime {
-        status.uptime = Some(System::uptime());
-    }
-
-    if !config.status.is_empty() {
-        status.services = join_all(config.status.iter().map(service_status)).await;
-    }
-
-    status
+        (storage, ram)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "collecting storage and memory status");
+        (Vec::new(), None)
+    })
 }
 
 fn storage() -> Vec<StorageInfo> {
@@ -118,24 +157,17 @@ fn is_virtual(fs: &str) -> bool {
 }
 
 async fn service_status(service: &Service) -> ServiceStatus {
-    let name = service.name().to_owned();
-    let user = service.user();
-    let mut status = ServiceStatus {
-        name,
-        user,
-        state: "unknown".into(),
-        sub_state: String::new(),
-        description: String::new(),
-        error: None,
-    };
+    let mut status = ServiceStatus::new(service);
 
     let mut command = Command::new("systemctl");
-    if user {
+    if status.user {
         command.arg("--user");
     }
     command
         .args([
             "show",
+            "-p",
+            "LoadState",
             "-p",
             "ActiveState",
             "-p",
@@ -148,20 +180,17 @@ async fn service_status(service: &Service) -> ServiceStatus {
         .kill_on_drop(true);
 
     match tokio::time::timeout(Duration::from_secs(2), command.output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let (state, sub_state, description) =
-                parse_show(&String::from_utf8_lossy(&output.stdout));
-            status.state = state;
-            status.sub_state = sub_state;
-            status.description = description;
-        }
         Ok(Ok(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            status.error = Some(if stderr.trim().is_empty() {
-                format!("systemctl exited with {}", output.status)
-            } else {
-                stderr.trim().to_owned()
-            });
+            parse_show(&String::from_utf8_lossy(&output.stdout), &mut status);
+            if !output.status.success() && status.error.is_none() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr = stderr.trim();
+                status.error = Some(if stderr.is_empty() {
+                    format!("systemctl exited with {}", output.status)
+                } else {
+                    stderr.to_owned()
+                });
+            }
         }
         Ok(Err(error)) => status.error = Some(error.to_string()),
         Err(_) => status.error = Some("systemctl timed out".into()),
@@ -170,63 +199,68 @@ async fn service_status(service: &Service) -> ServiceStatus {
     status
 }
 
-fn parse_show(stdout: &str) -> (String, String, String) {
-    let mut state = None;
-    let mut sub_state = None;
-    let mut description = None;
-
+fn parse_show(stdout: &str, status: &mut ServiceStatus) {
+    let mut load_state = "";
     for line in stdout.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim().to_owned();
+        let value = value.trim();
         match key.trim() {
-            "ActiveState" => state = Some(value),
-            "SubState" => sub_state = Some(value),
-            "Description" => description = Some(value),
+            "LoadState" => load_state = value,
+            "ActiveState" => status.state = if value.is_empty() { "unknown" } else { value }.into(),
+            "SubState" => status.sub_state = value.into(),
+            "Description" => status.description = value.into(),
             _ => {}
         }
     }
 
-    let state = state
-        .filter(|state| !state.is_empty())
-        .unwrap_or_else(|| "unknown".into());
-    (
-        state,
-        sub_state.unwrap_or_default(),
-        description.unwrap_or_default(),
-    )
+    if !matches!(load_state, "" | "loaded") {
+        status.error = Some(format!("systemd load state: {load_state}"));
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
-    #[test]
-    fn parses_systemctl_show_output() {
-        // systemctl does not guarantee property ordering, so parse by key.
-        let (state, sub, description) =
-            parse_show("Description=My service\nActiveState=active\nSubState=running\n");
-        assert_eq!(state, "active");
-        assert_eq!(sub, "running");
-        assert_eq!(description, "My service");
+    fn parsed_status(stdout: &str) -> ServiceStatus {
+        let mut status = ServiceStatus::new(&Service::System("example.service".into()));
+        parse_show(stdout, &mut status);
+        status
     }
 
     #[test]
     fn parses_systemctl_output_in_any_order() {
-        let (state, sub, description) =
-            parse_show("SubState=running\nActiveState=active\nDescription=My = service\n");
-        assert_eq!(state, "active");
-        assert_eq!(sub, "running");
-        assert_eq!(description, "My = service");
+        let status = parsed_status(
+            "SubState=running\nActiveState=active\nDescription=My = service\nLoadState=loaded\n",
+        );
+        assert_eq!(status.state, "active");
+        assert_eq!(status.sub_state, "running");
+        assert_eq!(status.description, "My = service");
+        assert!(status.error.is_none());
+    }
+
+    #[test]
+    fn reports_missing_unit_as_load_error() {
+        let status = parsed_status("LoadState=not-found\nActiveState=inactive\nSubState=dead\n");
+        assert_eq!(status.state, "inactive");
+        assert_eq!(status.sub_state, "dead");
+        assert_eq!(
+            status.error.as_deref(),
+            Some("systemd load state: not-found")
+        );
     }
 
     #[test]
     fn handles_empty_systemctl_output() {
-        let (state, sub, description) = parse_show("");
-        assert_eq!(state, "unknown");
-        assert!(sub.is_empty());
-        assert!(description.is_empty());
+        let status = parsed_status("");
+        assert_eq!(status.state, "unknown");
+        assert!(status.sub_state.is_empty());
+        assert!(status.description.is_empty());
+        assert!(status.error.is_none());
     }
 
     #[test]
@@ -237,8 +271,8 @@ mod tests {
         assert!(!is_virtual("btrfs"));
     }
 
-    #[tokio::test]
-    async fn disabled_status_collects_nothing() {
+    #[test]
+    fn disabled_status_collects_nothing() {
         let config = StatusConfig {
             storage: false,
             ram: false,
@@ -246,10 +280,26 @@ mod tests {
             network: false,
             status: Vec::new(),
         };
-        let status = collect(&config).await;
+        let status = collect(&config)
+            .now_or_never()
+            .expect("disabled collection should finish without a Tokio runtime");
         assert!(status.storage.is_empty());
         assert!(status.ram.is_none());
         assert!(status.uptime.is_none());
         assert!(status.services.is_empty());
+    }
+
+    #[tokio::test]
+    async fn collects_ram_when_storage_is_disabled() {
+        let config = StatusConfig {
+            storage: false,
+            ram: true,
+            uptime: false,
+            network: false,
+            status: Vec::new(),
+        };
+        let status = collect(&config).await;
+        assert!(status.storage.is_empty());
+        assert!(status.ram.is_some());
     }
 }

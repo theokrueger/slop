@@ -5,9 +5,11 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, Request},
     http::{HeaderMap, Method, StatusCode, header},
+    response::IntoResponse,
     routing::any,
 };
 use futures_util::stream;
+use hyper_util::rt::TokioIo;
 use rpanel::{
     app::router,
     config::Config,
@@ -15,6 +17,7 @@ use rpanel::{
     route::build_routes,
     state::{AppState, PanelState, build_client},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 async fn upstream() -> String {
@@ -50,6 +53,10 @@ async fn upstream() -> String {
         )
     }));
 
+    serve(app).await
+}
+
+async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -58,18 +65,21 @@ async fn upstream() -> String {
     addr.to_string()
 }
 
-fn state(config: Config) -> Arc<AppState> {
+fn app(config: Config) -> Router {
     let routes = Arc::new(build_routes(&config.groups));
-    Arc::new(AppState {
+    let client = build_client(config.server.allow_insecure_upstream).unwrap();
+    let panel = config.panel.enable.then(|| {
+        Arc::new(PanelState {
+            config: config.panel.clone(),
+            network: Arc::new(NetworkHistory::new(Duration::from_secs(60))),
+        })
+    });
+    router(Arc::new(AppState {
         config: Arc::new(config),
         routes,
-        client: build_client(false).unwrap(),
-        panel: None,
-    })
-}
-
-fn app(state: Arc<AppState>) -> Router {
-    router(state)
+        client,
+        panel,
+    }))
 }
 
 #[test]
@@ -100,12 +110,13 @@ groups:
         .uri("/api/hello?x=1")
         .header("host", "example.test")
         .header("x-test", "yes")
+        .header("x-forwarded-prefix", "/unrelated")
         .body(Body::from("hi"))
         .unwrap();
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1234))));
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.headers()["x-upstream"], "yes");
@@ -117,7 +128,7 @@ groups:
     assert!(text.contains("proto=http"), "{text}");
     assert!(text.contains("xff=192.0.2.1"), "{text}");
     assert!(text.contains("real=192.0.2.1"), "{text}");
-    assert!(text.contains("xfh=example.test"), "{text}");
+    assert!(text.contains("xfh=example.test xfp= origin="), "{text}");
     assert!(text.contains("body=hi"), "{text}");
 }
 
@@ -142,7 +153,7 @@ groups:
         .header("host", "example.test")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::CREATED);
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -176,7 +187,7 @@ groups:
             .unwrap()
     };
 
-    let same = app(state(config.clone()))
+    let same = app(config.clone())
         .oneshot(request_with("http://example.test"))
         .await
         .unwrap();
@@ -188,7 +199,7 @@ groups:
         "{text}"
     );
 
-    let cross = app(state(config))
+    let cross = app(config)
         .oneshot(request_with("http://evil.test"))
         .await
         .unwrap();
@@ -199,11 +210,12 @@ groups:
 }
 
 #[tokio::test]
-async fn exact_route_wins_over_catch_all_without_redirect() {
+async fn exact_route_wins_over_its_wildcard_and_the_catch_all() {
     let host = upstream().await;
     let config = Config::parse(&format!(
         r#"
 server: {{ allow_insecure: true }}
+panel: {{ enable: false }}
 groups:
   root:
     host: "{host}"
@@ -213,6 +225,7 @@ groups:
     host: "{host}"
     paths:
       "/health": "/health"
+      "/health/*": "/nested/*"
 "#
     ))
     .unwrap();
@@ -221,11 +234,18 @@ groups:
         .uri("/health")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let app = app(config);
+    let response = app.clone().oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::CREATED);
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("GET /health"));
+
+    let root = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let response = app.oneshot(root).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("GET /root/"));
 }
 
 #[tokio::test]
@@ -246,7 +266,7 @@ groups:
         .uri("/other")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
@@ -263,17 +283,7 @@ groups: {}
     )
     .unwrap();
 
-    let panel_state = Arc::new(PanelState {
-        config: config.panel.clone(),
-        network: Arc::new(NetworkHistory::new(Duration::from_secs(60))),
-    });
-    let state = Arc::new(AppState {
-        config: Arc::new(config),
-        routes: Arc::new(Vec::new()),
-        client: build_client(false).unwrap(),
-        panel: Some(panel_state),
-    });
-    let app = app(state);
+    let app = app(config);
 
     let request = Request::builder().uri("/").body(Body::empty()).unwrap();
     let response = app.oneshot(request).await.unwrap();
@@ -314,17 +324,14 @@ async fn upstream_absolute() -> String {
             [
                 (header::CONTENT_TYPE, "text/html"),
                 (header::LOCATION, "/login"),
+                (header::ACCEPT_RANGES, "bytes"),
+                (header::ETAG, r#""original""#),
             ],
             body,
         )
     }));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr.to_string()
+    serve(app).await
 }
 
 async fn proxy_html(rewrite: bool) -> (StatusCode, HeaderMap, String) {
@@ -347,7 +354,7 @@ groups:
         .header("accept-encoding", "gzip")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -360,6 +367,8 @@ async fn rewrites_absolute_urls_and_redirects() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::LOCATION], "/app/login");
+    assert!(!headers.contains_key(header::ACCEPT_RANGES));
+    assert!(!headers.contains_key(header::ETAG));
     assert!(body.contains(r#"href="/app/css/style.css""#), "{body}");
     // Script strings are never rewritten (that corrupts regex literals);
     // only markup attributes and CSS urls are.
@@ -378,6 +387,8 @@ async fn leaves_responses_alone_without_rewrite() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::LOCATION], "/login");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(headers[header::ETAG], r#""original""#);
     assert!(body.contains(r#"href="/css/style.css""#), "{body}");
     assert!(body.contains(r#"fetch("/api/v2/x")"#), "{body}");
     assert!(body.contains("encoding: gzip"), "{body}");
@@ -406,7 +417,7 @@ groups:
         .header("referer", "https://example.test/app/x")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -446,7 +457,7 @@ groups:
         .header("referer", "https://example.test:443/app/x")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -480,12 +491,7 @@ async fn upstream_cookies() -> String {
         )
     }));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr.to_string()
+    serve(app).await
 }
 
 #[tokio::test]
@@ -511,7 +517,7 @@ groups:
         .header("cookie", "SID=stale; other=1; rp_app_SID=fresh")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
 
     let cookies: Vec<_> = response
         .headers()
@@ -540,12 +546,7 @@ async fn upstream_chunked_html(chunks: Vec<Bytes>) -> String {
         }
     }));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr.to_string()
+    serve(app).await
 }
 
 #[tokio::test]
@@ -566,7 +567,7 @@ groups:
     .unwrap();
 
     let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -599,7 +600,7 @@ groups:
     .unwrap();
 
     let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
@@ -631,12 +632,7 @@ async fn upstream_head_and_get() -> String {
         }
     }));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr.to_string()
+    serve(app).await
 }
 
 #[tokio::test]
@@ -660,14 +656,14 @@ groups:
         .uri("/app/")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config.clone())).oneshot(request).await.unwrap();
+    let response = app(config.clone()).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "1024");
 
     // The equivalent GET is rewritten, so the HEAD assertion above proves the
     // body was deliberately skipped rather than never being a candidate.
     let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     let length = response.headers()[header::CONTENT_LENGTH]
         .to_str()
         .unwrap()
@@ -691,12 +687,7 @@ async fn upstream_javascript() -> String {
         )
     }));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr.to_string()
+    serve(app).await
 }
 
 #[tokio::test]
@@ -716,7 +707,7 @@ groups:
     .unwrap();
 
     let request = Request::builder().uri("/app/").body(Body::empty()).unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     // Redirects are rewritten regardless of the body type.
     assert_eq!(response.headers()[header::LOCATION], "/app/login");
@@ -743,7 +734,96 @@ groups:
         .uri("/app?x=1")
         .body(Body::empty())
         .unwrap();
-    let response = app(state(config)).oneshot(request).await.unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(response.headers()[header::LOCATION], "/app/?x=1");
+}
+
+#[tokio::test]
+async fn relays_an_http1_upgrade_and_tunnels_data_both_ways() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let upstream = Router::new().fallback(any(|mut request: Request| async move {
+            assert_eq!(request.headers()[header::CONNECTION], "upgrade");
+            assert_eq!(request.headers()[header::UPGRADE], "echo-test");
+            assert!(!request.headers().contains_key("x-hop"));
+            let upgraded = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let mut io = TokioIo::new(upgraded.await.unwrap());
+                let mut message = [0; 4];
+                io.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"ping");
+                io.write_all(b"pong").await.unwrap();
+            });
+            (
+                StatusCode::SWITCHING_PROTOCOLS,
+                [
+                    (header::CONNECTION, "upgrade, x-hop"),
+                    (header::UPGRADE, "echo-test"),
+                    (header::HeaderName::from_static("x-hop"), "not forwarded"),
+                ],
+            )
+                .into_response()
+        }));
+        let upstream = serve(upstream).await;
+        let config = Config::parse(&format!(
+            r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{upstream}"
+    paths: {{ "/app/*": "/*" }}
+"#
+        ))
+        .unwrap();
+        let proxy = serve(app(config)).await;
+        let request = Request::builder()
+            .uri(format!("http://{proxy}/app/"))
+            .header(header::CONNECTION, "upgrade, x-hop")
+            .header(header::UPGRADE, "echo-test")
+            .header("x-hop", "not forwarded")
+            .body(Body::empty())
+            .unwrap();
+        let mut response = build_client(false).unwrap().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(response.headers()[header::CONNECTION], "upgrade");
+        assert_eq!(response.headers()[header::UPGRADE], "echo-test");
+        assert!(!response.headers().contains_key("x-hop"));
+
+        let mut io = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+        io.write_all(b"ping").await.unwrap();
+        let mut reply = [0; 4];
+        io.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+    })
+    .await
+    .expect("upgrade and echo should complete");
+}
+
+#[tokio::test]
+async fn rejects_an_incomplete_upgrade_response() {
+    let upstream = serve(Router::new().fallback(any(|| async {
+        (
+            StatusCode::SWITCHING_PROTOCOLS,
+            [(header::UPGRADE, "echo-test")],
+        )
+    })))
+    .await;
+    let config = Config::parse(&format!(
+        r#"
+server: {{ allow_insecure: true }}
+groups:
+  app:
+    host: "{upstream}"
+    paths: {{ "/app/*": "/*" }}
+"#
+    ))
+    .unwrap();
+    let request = Request::builder()
+        .uri("/app/")
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "echo-test")
+        .body(Body::empty())
+        .unwrap();
+    let response = app(config).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }

@@ -6,12 +6,11 @@ use std::sync::OnceLock;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Widget, Wrap};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, StatefulWidget, Widget};
 
 use crate::integrations::PaneIntegration;
-use crate::memory::DocKind;
 use crate::session::{PaneId, Project, Session};
-use crate::theme::{ACCENT, FOCUS_BORDER};
+use crate::theme::{self, ACCENT, FOCUS_BORDER, Palette};
 use crate::ui::{Mode, Rendered, Selection, UiState, help};
 
 const INACTIVE_BORDER: Color = Color::Rgb(0x65, 0x7b, 0x83);
@@ -61,13 +60,7 @@ fn short_hostname() -> String {
     }
 }
 
-pub fn render(
-    session: &Session,
-    ui: &UiState,
-    screen: Rect,
-    memories: usize,
-    integration_warning: Option<&str>,
-) -> Rendered {
+pub fn render(session: &Session, ui: &UiState, screen: Rect) -> Rendered {
     let mut buffer = Buffer::empty(screen);
     if screen.height == 0 || screen.width == 0 {
         return Rendered {
@@ -88,16 +81,6 @@ pub fn render(
                 render_path_picker(ui, screen_content, &mut buffer);
                 None
             }
-            Mode::Memory => {
-                render_memory(
-                    ui,
-                    session,
-                    screen_content,
-                    &mut buffer,
-                    integration_warning,
-                );
-                None
-            }
             Mode::Help => {
                 render_help(ui, screen_content, &mut buffer);
                 None
@@ -106,7 +89,7 @@ pub fn render(
             Mode::Normal => None,
         };
         if let Some(status) = screen_status {
-            render_status(ui, session, memories, status, &mut buffer);
+            render_status(ui, session, status, &mut buffer);
         }
         return Rendered { buffer, cursor };
     }
@@ -123,6 +106,13 @@ pub fn render(
                 .project_content_area(project.id)
                 .unwrap_or(screen_content);
             let mut panes = Buffer::empty(geometry);
+            let palette = theme::palette(session.appearance());
+            panes.set_style(
+                geometry,
+                Style::default()
+                    .fg(rgb(palette.foreground))
+                    .bg(rgb(palette.background)),
+            );
             render_project(
                 project,
                 session,
@@ -132,6 +122,7 @@ pub fn render(
                 &mut cursor,
                 ui.mode,
                 ui.selection,
+                &palette,
             );
             // Cells and the cursor both cross from the project's layout to this
             // client's terminal through one mapping, so neither can land on a
@@ -148,7 +139,7 @@ pub fn render(
         cursor = None;
     }
     if let Some(status) = screen_status {
-        render_status(ui, session, memories, status, &mut buffer);
+        render_status(ui, session, status, &mut buffer);
     }
 
     Rendered { buffer, cursor }
@@ -231,12 +222,13 @@ fn render_project(
     cursor: &mut Option<(u16, u16)>,
     mode: Mode,
     selection: Option<Selection>,
+    palette: &Palette,
 ) {
     let rects = project.visible_geometry(area);
     for (pane_id, rect) in &rects {
         if let Some(pane) = project.panes.get(pane_id) {
             let highlight = selection.filter(|selection| selection.pane == *pane_id);
-            render_pane(pane, *rect, buffer, highlight);
+            render_pane(pane, *rect, buffer, highlight, palette);
             if mode == Mode::Normal && focus == Some(*pane_id) {
                 *cursor = pane_cursor(pane, *rect);
             }
@@ -346,7 +338,7 @@ fn draw_pane_borders(
             // in the background color so the line disappears into the fill.
             // Its arrows are the exception, painted bright so they read.
             let style = match (color == FOCUS_BORDER, arrow.is_some()) {
-                (false, _) => Style::default().fg(color),
+                (false, _) => Style::default().fg(color).bg(Color::Reset),
                 (true, true) => Style::default().fg(STATUS_FG).bg(FOCUS_BORDER),
                 (true, false) => Style::default().fg(FOCUS_BORDER).bg(FOCUS_BORDER),
             };
@@ -419,6 +411,7 @@ fn render_pane(
     area: Rect,
     buffer: &mut Buffer,
     selection: Option<Selection>,
+    palette: &Palette,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -446,7 +439,7 @@ fn render_pane(
                     continue;
                 }
                 let symbol = cell.contents();
-                let mut style = cell_style(cell);
+                let mut style = cell_style(cell, palette);
                 if highlighted.is_some_and(|(from, to)| col >= from && col < to) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
@@ -505,10 +498,16 @@ fn pane_cursor(pane: &crate::session::pane::Pane, area: Rect) -> Option<(u16, u1
     })
 }
 
-fn cell_style(cell: &vt100::Cell) -> Style {
-    let mut style = Style::default()
-        .fg(vt_color(cell.fgcolor()))
-        .bg(vt_color(cell.bgcolor()));
+fn cell_style(cell: &vt100::Cell, palette: &Palette) -> Style {
+    let foreground = match cell.fgcolor() {
+        vt100::Color::Default => rgb(palette.foreground),
+        color => vt_color(color, palette),
+    };
+    let background = match cell.bgcolor() {
+        vt100::Color::Default => rgb(palette.background),
+        color => vt_color(color, palette),
+    };
+    let mut style = Style::default().fg(foreground).bg(background);
     let mut modifiers = Modifier::empty();
     if cell.bold() {
         modifiers.insert(Modifier::BOLD);
@@ -526,12 +525,21 @@ fn cell_style(cell: &vt100::Cell) -> Style {
     style
 }
 
-fn vt_color(color: vt100::Color) -> Color {
+fn vt_color(color: vt100::Color, palette: &Palette) -> Color {
     match color {
         vt100::Color::Default => Color::Reset,
-        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Idx(index) => palette
+            .ansi
+            .get(usize::from(index))
+            .copied()
+            .map(rgb)
+            .unwrap_or(Color::Indexed(index)),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
+}
+
+fn rgb(color: theme::Rgb) -> Color {
+    Color::Rgb(color.r, color.g, color.b)
 }
 
 fn render_message(buffer: &mut Buffer, area: Rect, text: &str) {
@@ -546,13 +554,7 @@ fn render_message(buffer: &mut Buffer, area: Rect, text: &str) {
     );
 }
 
-fn render_status(
-    ui: &UiState,
-    session: &Session,
-    memories: usize,
-    area: Rect,
-    buffer: &mut Buffer,
-) {
+fn render_status(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buffer) {
     let style = Style::default().fg(STATUS_FG).bg(ACCENT);
     for x in area.x..area.x + area.width {
         if let Some(cell) = buffer.cell_mut((x, area.y)) {
@@ -567,8 +569,7 @@ fn render_status(
         .map(|project| project.name.as_str())
         .unwrap_or("projects");
     let active = active_label(ui, session);
-    let noun = if memories == 1 { "memory" } else { "memories" };
-    let left = format!("{}{project}  [{active}]  {memories} {noun}", brand());
+    let left = format!("{}{project}  [{active}]", brand());
     let left = truncate(&left, area.width as usize);
     buffer.set_stringn(area.x, area.y, &left, area.width as usize, style);
 
@@ -623,14 +624,11 @@ fn active_label(ui: &UiState, session: &Session) -> String {
     match ui.mode {
         Mode::Projects => "projects".to_owned(),
         Mode::PathPicker => "project path".to_owned(),
-        Mode::Memory => "memories".to_owned(),
         Mode::Help => "help".to_owned(),
         Mode::Prompt => match ui.prompt.as_ref().map(|prompt| prompt.kind) {
             Some(crate::ui::PromptKind::NewProjectName) => "project name",
             Some(crate::ui::PromptKind::NewDirectory) => "new directory",
-            Some(crate::ui::PromptKind::NewMemory) => "new memory",
             Some(crate::ui::PromptKind::RenameProject) => "rename project",
-            Some(crate::ui::PromptKind::RenameMemory) => "rename memory",
             None => "prompt",
         }
         .to_owned(),
@@ -716,18 +714,6 @@ fn render_selectable_list(
     );
 }
 
-/// Fill `area` with vertical separator glyphs; a one-column area is a line.
-fn draw_separator(area: Rect, color: Color, buffer: &mut Buffer) {
-    for y in area.y..area.y.saturating_add(area.height) {
-        for x in area.x..area.x.saturating_add(area.width) {
-            if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_symbol("|");
-                cell.set_style(Style::default().fg(color));
-            }
-        }
-    }
-}
-
 fn screen_header(base: &str, archived: bool, filter: &str, editing: bool) -> String {
     let mut header = base.to_owned();
     if archived {
@@ -746,9 +732,9 @@ fn screen_header(base: &str, archived: bool, filter: &str, editing: bool) -> Str
 fn pending_footer(pending: &crate::ui::Pending) -> String {
     use crate::ui::PendingAction;
     let verb = match pending.action {
-        PendingAction::ArchiveProject(_) | PendingAction::ArchiveMemory(_) => "archive",
-        PendingAction::RestoreProject(_) | PendingAction::RestoreMemory(_) => "restore",
-        PendingAction::DeleteProject(_) | PendingAction::DeleteMemory(_) => "delete permanently",
+        PendingAction::ArchiveProject(_) => "archive",
+        PendingAction::RestoreProject(_) => "restore",
+        PendingAction::DeleteProject(_) => "delete permanently",
         PendingAction::DeleteDirectory(_) => "delete",
     };
     format!("{verb} \"{}\"? (y/n) | C-g cancel", pending.label)
@@ -880,136 +866,6 @@ fn render_projects(ui: &UiState, session: &Session, area: Rect, buffer: &mut Buf
     render_footer(buffer, chunks[2], &footer, false);
 }
 
-fn render_memory(
-    ui: &UiState,
-    session: &Session,
-    area: Rect,
-    buffer: &mut Buffer,
-    integration_warning: Option<&str>,
-) {
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .split(area);
-    let project = session
-        .active_project()
-        .map(|project| project.name.as_str())
-        .unwrap_or("no project");
-    let header = screen_header(
-        &format!("memory: {project}"),
-        ui.memory.archived,
-        &ui.memory.filter,
-        ui.memory.filter_editing,
-    );
-    render_header(buffer, chunks[0], &header);
-
-    let columns = Layout::horizontal([
-        Constraint::Percentage(38),
-        Constraint::Length(1),
-        Constraint::Percentage(61),
-    ])
-    .split(chunks[1]);
-    let list_chunks =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(columns[0]);
-    render_footer(
-        buffer,
-        list_chunks[0],
-        if ui.memory.archived {
-            "archived documents"
-        } else {
-            "documents"
-        },
-        false,
-    );
-    render_memory_list(ui, list_chunks[1], buffer);
-
-    draw_separator(columns[1], Color::DarkGray, buffer);
-
-    let preview_chunks =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(columns[2]);
-    let preview_title = if ui.memory.archived {
-        "archived"
-    } else if ui.memory.preview_title.is_empty() {
-        "preview"
-    } else {
-        &ui.memory.preview_title
-    };
-    render_footer(buffer, preview_chunks[0], preview_title, false);
-    render_memory_preview(ui, preview_chunks[1], buffer);
-
-    let footer = if let Some(pending) = &ui.memory.pending {
-        pending_footer(pending)
-    } else if ui.memory.filter_editing {
-        "filter: type | Enter apply | C-g cancel".to_owned()
-    } else if let Some(error) = &ui.memory.error {
-        format!("{error} | C-g close")
-    } else if let Some(warning) = integration_warning.or(ui.memory.warning.as_deref()) {
-        warning.to_owned()
-    } else if ui.memory.archived {
-        "Enter restore | C-d delete | C-s filter | C-b back".to_owned()
-    } else {
-        "Enter edit | C-r rename | C-n new | C-s filter | C-d archive | C-b archives".to_owned()
-    };
-    render_footer(buffer, chunks[2], &footer, ui.memory.error.is_some());
-}
-
-fn render_memory_list(ui: &UiState, area: Rect, buffer: &mut Buffer) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let items: Vec<ListItem> = if ui.memory.archived {
-        ui.visible_archived_docs()
-            .iter()
-            .map(|doc| ListItem::new(doc_row(&doc.archived_at, doc.kind, &doc.title)))
-            .collect()
-    } else {
-        ui.visible_docs()
-            .iter()
-            .map(|doc| ListItem::new(doc_row(&doc.updated, doc.kind, &doc.title)))
-            .collect()
-    };
-    if items.is_empty() {
-        render_empty(buffer, area, "none!");
-        return;
-    }
-    render_selectable_list(items, Some(ui.memory.selected), area, buffer);
-}
-
-fn doc_row(date: &str, kind: DocKind, title: &str) -> String {
-    format!(" {} [{}] {}", date.get(0..10).unwrap_or(date), kind, title)
-}
-
-fn render_memory_preview(ui: &UiState, area: Rect, buffer: &mut Buffer) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    if ui.memory.archived {
-        let docs = ui.visible_archived_docs();
-        let body = docs
-            .get(ui.memory.selected)
-            .map(|doc| {
-                format!(
-                    "{}\n[{}]\narchived {}\n\nEnter to restore.",
-                    doc.title, doc.kind, doc.archived_at
-                )
-            })
-            .unwrap_or_default();
-        Paragraph::new(body)
-            .style(Style::default().fg(Color::Gray))
-            .wrap(Wrap { trim: false })
-            .render(area, buffer);
-        return;
-    }
-    let body = ui.memory.preview.as_deref().unwrap_or_default();
-    Paragraph::new(body)
-        .style(Style::default().fg(Color::Gray))
-        .wrap(Wrap { trim: false })
-        .scroll((ui.memory.scroll, 0))
-        .render(area, buffer);
-}
-
 fn render_help(ui: &UiState, area: Rect, buffer: &mut Buffer) {
     let chunks = Layout::vertical([
         Constraint::Length(1),
@@ -1101,7 +957,7 @@ fn render_prompt(ui: &UiState, area: Rect, buffer: &mut Buffer) -> Option<(u16, 
     );
     let x = (input.x + 2 + (cursor - start) as u16).min(input.x + input.width.saturating_sub(1));
     let verb = match prompt.kind {
-        crate::ui::PromptKind::RenameProject | crate::ui::PromptKind::RenameMemory => "rename",
+        crate::ui::PromptKind::RenameProject => "rename",
         _ => "create",
     };
     render_footer(
@@ -1160,7 +1016,7 @@ mod tests {
     fn renders_the_status_bar_and_empty_state() {
         let (dir, session) = session();
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains(brand()), "{text}");
         assert!(text.contains("api"), "{text}");
@@ -1181,7 +1037,7 @@ mod tests {
         assert!(session.toggle_monocle());
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.set_status("ready");
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         let last = text.lines().last().unwrap_or_default().trim_end();
         assert!(last.contains("ready"), "{text}");
@@ -1195,7 +1051,7 @@ mod tests {
         let (dir, session) = session();
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.mode = Mode::Projects;
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains("projects"), "{text}");
         assert!(text.contains("C-n new"), "{text}");
@@ -1210,31 +1066,6 @@ mod tests {
         assert_eq!(rendered.buffer[(0, 1)].bg, ACCENT);
         // The pane empty state is not underneath the panel.
         assert!(!text.contains("No panes"), "{text}");
-        drop(dir);
-    }
-
-    #[test]
-    fn renders_the_memory_panel() {
-        let (dir, session) = session();
-        let mut ui = UiState::new(dir.path().to_path_buf());
-        ui.mode = Mode::Memory;
-        ui.memory.docs.push(crate::memory::DocSummary {
-            slug: "restart-policy".into(),
-            title: "Restart policy".into(),
-            kind: crate::memory::DocKind::Decision,
-            tags: vec!["session".into()],
-            created: "2026-11-16T00:00:00Z".into(),
-            updated: "2026-11-16T00:00:00Z".into(),
-            author: "user".into(),
-        });
-        ui.memory.preview = Some("panes are relaunched".into());
-        ui.memory.preview_title = "Restart policy [decision]".into();
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
-        let text = text(&rendered.buffer);
-        assert!(text.contains("documents"), "{text}");
-        assert!(text.contains("[memories]"), "{text}");
-        assert!(text.contains("Restart policy"), "{text}");
-        assert!(text.contains("panes are relaunched"), "{text}");
         drop(dir);
     }
 
@@ -1256,7 +1087,7 @@ mod tests {
             .unwrap();
 
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let buffer = &rendered.buffer;
 
         // Left and right columns meet at x=39. The upper pair is inactive;
@@ -1303,7 +1134,7 @@ mod tests {
         session.focus_direction(Direction::Up, Rect::new(0, 0, 80, 23));
 
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let buffer = &rendered.buffer;
 
         // The focused upper-right pane's separators are solid bands: glyph and
@@ -1346,7 +1177,7 @@ mod tests {
         session.focus_direction(Direction::Left, Rect::new(0, 0, 80, 23));
 
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let buffer = &rendered.buffer;
 
         // An even split looks the same on both sides, so the focused left
@@ -1385,7 +1216,7 @@ mod tests {
             .unwrap();
 
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let buffer = &rendered.buffer;
 
         // The focused bottom-left pane's top-right corner sits at the crossing
@@ -1415,11 +1246,12 @@ mod tests {
             )
             .unwrap();
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains("open pane"), "{text}");
         assert!(text.contains("bash"), "{text}");
         assert!(text.contains("pi"), "{text}");
+        assert!(text.contains("qw"), "{text}");
         assert!(text.contains("emacs"), "{text}");
         assert!(text.contains("Enter open"), "{text}");
         assert!(text.contains("[pane 0]"), "{text}");
@@ -1427,23 +1259,6 @@ mod tests {
         // The selector is pane content; the status bar still spans the screen.
         assert!(text.lines().last().unwrap_or_default().contains(brand()));
         session.shutdown();
-        drop(dir);
-    }
-
-    #[test]
-    fn renders_the_rename_prompt_label() {
-        let (dir, session) = session();
-        let mut ui = UiState::new(dir.path().to_path_buf());
-        ui.open_prompt(crate::ui::Prompt::rename(
-            crate::ui::PromptKind::RenameMemory,
-            crate::ui::PromptTarget::Memory("note".into()),
-            "rename memory: ",
-            "Note",
-        ));
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
-        let text = text(&rendered.buffer);
-        assert!(text.contains("[rename memory]"), "{text}");
-        assert!(text.contains("rename memory:"), "{text}");
         drop(dir);
     }
 
@@ -1456,7 +1271,7 @@ mod tests {
             .split_focused(Direction::Right, PaneIntegration::Bash)
             .unwrap();
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains("[pane 1]"), "{text}");
         session.shutdown();
@@ -1471,7 +1286,7 @@ mod tests {
             dir.path().to_path_buf(),
             vec![dir.path().join("child")],
         ));
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains("new project:"), "{text}");
         assert!(
@@ -1490,7 +1305,7 @@ mod tests {
         let (dir, session) = session();
         let mut ui = UiState::new(dir.path().to_path_buf());
         ui.open_help();
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 60), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 60));
         let text = text(&rendered.buffer);
         assert_eq!(text.lines().next().unwrap_or_default().trim_end(), "help");
         assert!(rendered.buffer[(0, 0)].modifier.contains(Modifier::BOLD));
@@ -1504,7 +1319,6 @@ mod tests {
         assert!(text.contains("C-g to cancel mmux actions"), "{text}");
         assert!(text.contains("h/C-h"), "{text}");
         assert!(text.contains("<arrows>     select pane"), "{text}");
-        assert!(text.contains("new memory"), "{text}");
         assert!(text.contains("archived list"), "{text}");
         assert!(text.contains("[help]"), "{text}");
         assert!(!text.contains("No panes"), "{text}");
@@ -1521,7 +1335,7 @@ mod tests {
             "project name: ",
             "api",
         ));
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let (x, y) = rendered.cursor.unwrap();
         assert!(x < 80 && y < 24);
         drop(dir);
@@ -1538,7 +1352,7 @@ mod tests {
         session.resize_project(project);
         let ui = UiState::new(dir.path().to_path_buf());
         let screen = Rect::new(0, 0, 60, 20);
-        let rendered = render(&session, &ui, screen, 0, None);
+        let rendered = render(&session, &ui, screen);
         assert_eq!(rendered.buffer.area, screen);
         assert_eq!(rendered.buffer[(0, 19)].bg, ACCENT);
         assert_ne!(rendered.buffer[(0, 0)].bg, ACCENT);
@@ -1546,12 +1360,34 @@ mod tests {
         // A client larger than the project pads instead of stretching panes.
         session.set_project_view_size(project, (10, 30));
         session.resize_project(project);
-        let rendered = render(&session, &ui, screen, 0, None);
+        let rendered = render(&session, &ui, screen);
         assert_eq!(rendered.buffer[(0, 19)].bg, ACCENT);
         assert_eq!(rendered.buffer[(50, 5)].symbol(), " ");
 
         session.shutdown();
         drop(dir);
+    }
+
+    #[test]
+    fn pane_colors_match_the_reported_palette() {
+        let parser = vt100::Parser::new(std::num::NonZeroU16::MIN, std::num::NonZeroU16::MIN, 0);
+        let cell = parser.screen().cell(0, 0).unwrap();
+        for appearance in [
+            crate::theme::Appearance::Dark,
+            crate::theme::Appearance::Light,
+        ] {
+            let palette = theme::palette(appearance);
+            let style = cell_style(cell, &palette);
+            assert_eq!(style.fg, Some(rgb(palette.foreground)));
+            assert_eq!(style.bg, Some(rgb(palette.background)));
+        }
+
+        let mut parser =
+            vt100::Parser::new(std::num::NonZeroU16::MIN, std::num::NonZeroU16::MIN, 0);
+        parser.process(b"\x1b[31mX");
+        let cell = parser.screen().cell(0, 0).unwrap();
+        let palette = theme::palette(crate::theme::Appearance::Dark);
+        assert_eq!(cell_style(cell, &palette).fg, Some(rgb(palette.ansi[1])));
     }
 
     #[test]
@@ -1574,7 +1410,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         let ui = UiState::new(dir.path().to_path_buf());
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let text = text(&rendered.buffer);
         assert!(text.contains("PANE_MARKER"), "{text}");
         session.shutdown();
@@ -1627,7 +1463,7 @@ mod tests {
             anchor: selected(line, 1),
             focus: selected(line, 5),
         });
-        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let rendered = render(&session, &ui, Rect::new(0, 0, 80, 24));
         let reversed = |x: u16, y: u16| {
             rendered.buffer[(x, y)]
                 .modifier
@@ -1646,7 +1482,7 @@ mod tests {
 
         // Without a selection nothing is reversed.
         ui.selection = None;
-        let plain = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let plain = render(&session, &ui, Rect::new(0, 0, 80, 24));
         assert!(!plain.buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
 
         session.shutdown();
@@ -1720,11 +1556,11 @@ mod tests {
         );
 
         let ui = UiState::new(dir.path().to_path_buf());
-        let live = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let live = render(&session, &ui, Rect::new(0, 0, 80, 24));
         assert!(live.cursor.is_some(), "the live screen owns the cursor");
 
         assert!(pane.scroll_history(5));
-        let scrolled = render(&session, &ui, Rect::new(0, 0, 80, 24), 0, None);
+        let scrolled = render(&session, &ui, Rect::new(0, 0, 80, 24));
         // The cursor belongs to the live screen, which is out of view.
         assert_eq!(scrolled.cursor, None);
         let text = text(&scrolled.buffer);
@@ -1739,7 +1575,7 @@ mod tests {
         let (dir, session) = session();
         let ui = UiState::new(dir.path().to_path_buf());
         for (w, h) in [(1, 1), (2, 3), (10, 5), (0, 0)] {
-            let _ = render(&session, &ui, Rect::new(0, 0, w, h), 0, None);
+            let _ = render(&session, &ui, Rect::new(0, 0, w, h));
         }
         drop(dir);
     }

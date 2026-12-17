@@ -49,9 +49,8 @@ download the current bank as **BANK.BIN**.
   non-resonant high-pass filters.
 - ADSR/VCA, LFO, portamento, pitch/filter bending, transpose and master volume.
 - Up/down/up-down/random arpeggiator with hold and a 1–4 octave range.
-- A 16-step focused-key sequencer with rests, ties, editable length/gate and
-  a global 40–240 BPM control. The bank format preserves accent flags, but
-  playback does not currently apply them.
+- A 16-step sequencer with notes, rests and a global 40–240 BPM control.
+  The bank format preserves accent flags, but playback does not apply them.
 - One CRC-protected patch/sequence bank. The simulator uses `pacopi.bank` by
   default; firmware keeps an A/B pair in the top 8 KiB of flash.
 - 32 keys (F2–C5), 26 slide pots, six mode selectors, a two-axis thumbstick,
@@ -59,8 +58,44 @@ download the current bank as **BANK.BIN**.
 - A top-left **1-pulse-per-step clock/reset input**; the sequencer falls back
   to its internal BPM one second after the external clock stops.
 
-Hold **ARP**, **HOLD**, or **TRANSPOSE** for 0.6 seconds on the hardware panel
-to cycle arpeggiator mode, octave range, or key transpose respectively.
+### Play and edit on hardware
+
+Start with **MASTER VOL** low, play a key, and bring the level up. To arpeggiate,
+tap **ARP** and play a chord; tap **HOLD** to keep it playing after you let go.
+
+| Button | Tap (acts on release) | Hold for 0.6 seconds |
+| --- | --- | --- |
+| **ARP** | Toggle the arpeggiator | Cycle Up, Down, Up/Down, Random |
+| **HOLD** | Toggle the key latch | Cycle the arpeggiator range from 1 to 4 octaves |
+| **TRANSPOSE** | Cycle Low, Mid, High (−1, 0, +1 octave) | Advance key transpose by one semitone (0–11, then wraps) |
+
+A long press shows the new setting on the OLED and does not also perform the
+short action, even when you release the button.
+
+To write a pattern, play and release a key to make it the focused note, then
+press the step buttons where you want it. Press a step again with that same
+note focused to make it a rest. Focus a different key and press an occupied
+step to replace its note. The step LEDs are dim for other notes, brighter for
+the focused note, and dark for rests except when the brightest LED marks the
+playhead. Steps outside the loop stay dark and are not editable on the
+hardware. **PLAY** starts or stops the loop; **CLEAR** erases all step notes.
+**CLEAR** and **LOAD** drop any active sequencer gate so the note releases
+normally.
+
+Press **SAVE** and wait for **SAVED** on the OLED: it appears only after the
+flash write is verified. Audio briefly mutes during the write. If the OLED
+shows **SAVE FAILED**, **LOAD** still recalls the previous saved bank.
+At power-on and after **LOAD**, a continuous patch slider leaves the recalled
+value alone until you move it to or across that value; it then takes control.
+The six mode selectors, **MASTER VOL** and **BPM** always follow their physical
+positions, even after **LOAD**. The simulator can recall the saved positions
+of its virtual controls instead.
+
+The hardware step buttons enter notes and rests. In the browser, open
+**SIMULATOR · SEQUENCE, EXTRAS & OUTPUT** for **LEN** and **GATE**. Ties are
+edited only through the simulator API. For example, with notes in the first
+two steps, `/control?seq.1.tie.1=1` ties the second step to the first (step
+indices start at zero).
 
 ## Architecture
 
@@ -130,11 +165,10 @@ python3 hw/gen_pcb.py --check
 kicad-cli pcb drc --severity-all hw/kicad/pacopi.kicad_pcb
 ```
 
-The firmware uses the Pico 2's rated 150 MHz clock. SAVE briefly mutes audio
-while the flash is busy. Software tests and DRC do not replace board
-measurements. See [firmware acceptance](docs/FIRMWARE_VALIDATION.md) for
-USB diagnostics and the timing, audio, I²C, sync and flash checks to run on a
-built board.
+The firmware uses the Pico 2's rated 150 MHz clock. Software tests and DRC do
+not replace board measurements. See
+[firmware acceptance](docs/FIRMWARE_VALIDATION.md) for USB diagnostics and
+the timing, audio, I²C, sync and flash checks to run on a built board.
 
 ## Ordering
 

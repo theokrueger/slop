@@ -11,8 +11,7 @@ pub struct Route {
     pub group: String,
     pub host: String,
     pub https: bool,
-    from: String,
-    to: String,
+    target: String,
     prefix: String,
     wildcard: bool,
     forwarded_prefix: bool,
@@ -23,11 +22,16 @@ pub struct Route {
 
 impl Route {
     pub fn new(group: &str, config: &Group, from: &str, to: &str) -> Self {
-        let wildcard = from.ends_with('*');
+        let wildcard = from.ends_with("/*");
         let prefix = if wildcard {
-            from.strip_suffix('*').unwrap_or(from).to_owned()
+            &from[..from.len() - 1]
         } else {
-            from.to_owned()
+            from
+        };
+        let target = if wildcard {
+            to.strip_suffix('*').unwrap_or(to)
+        } else {
+            to
         };
         let cookie_prefix = config.cookie_namespace.then(|| {
             let slug: String = prefix
@@ -47,9 +51,8 @@ impl Route {
             group: group.to_owned(),
             host: config.host.clone(),
             https: config.https,
-            from: from.to_owned(),
-            to: to.to_owned(),
-            prefix,
+            target: target.to_owned(),
+            prefix: prefix.to_owned(),
             wildcard,
             forwarded_prefix: config.forwarded_prefix,
             rewrite: config.rewrite,
@@ -96,34 +99,25 @@ impl Route {
             return None;
         }
         let prefix = self.prefix.trim_end_matches('/');
-        (!prefix.is_empty() && prefix != "/").then_some(prefix)
+        (!prefix.is_empty()).then_some(prefix)
     }
 
     /// Returns the wildcard capture for `path`, or `Some("")` for an exact match.
     pub fn capture<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.wildcard {
             path.strip_prefix(&self.prefix)
-        } else if path == self.from {
+        } else if path == self.prefix {
             Some("")
         } else {
             None
         }
     }
 
-    fn upstream_path(&self, capture: &str) -> String {
-        if self.wildcard {
-            self.to.replace('*', capture)
-        } else {
-            self.to.clone()
-        }
-    }
-
     pub fn upstream_uri(&self, path: &str, query: Option<&str>) -> Option<Uri> {
         let capture = self.capture(path)?;
-        let path = self.upstream_path(capture);
         let path_and_query = match query {
-            Some(query) if !query.is_empty() => format!("{path}?{query}"),
-            _ => path,
+            Some(query) => format!("{}{capture}?{query}", self.target),
+            None => format!("{}{capture}", self.target),
         };
         Uri::builder()
             .scheme(if self.https { "https" } else { "http" })

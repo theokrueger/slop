@@ -84,7 +84,9 @@ fn main() -> Result<()> {
     if cli.resume {
         app.open_session_picker(false);
     }
-    qw::runtime::run(&mut app, &theme, &config.general.editor)
+    let result = qw::runtime::run(&mut app, &theme, &config.general.editor);
+    qw::mcp::shutdown();
+    result
 }
 
 fn project_directory() -> String {

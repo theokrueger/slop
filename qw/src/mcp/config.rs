@@ -1,0 +1,1246 @@
+//! MCP server configuration and `mcp.json` persistence.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use super::naming::mcp_namespace;
+
+pub const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
+const PROJECT_DIR: &str = ".qw";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Exposure {
+    #[default]
+    Codemode,
+    Deferred,
+    Direct,
+    Hidden,
+}
+
+impl Exposure {
+    pub const ALL: [Self; 4] = [Self::Codemode, Self::Deferred, Self::Direct, Self::Hidden];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "codemode" | "codemode-deferred" => Some(Self::Codemode),
+            "deferred" => Some(Self::Deferred),
+            "direct" => Some(Self::Direct),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codemode => "codemode",
+            Self::Deferred => "deferred",
+            Self::Direct => "direct",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Codemode => Self::Deferred,
+            Self::Deferred => Self::Direct,
+            Self::Direct => Self::Hidden,
+            Self::Hidden => Self::Codemode,
+        }
+    }
+
+    /// Whether qw declares this tool to the model.
+    ///
+    /// qw has no codemode or tool_search tool, so every exposure except
+    /// `hidden` is declared directly. The other values are kept so existing
+    /// pi configurations keep their meaning and can be managed from `/mcp`.
+    pub fn is_reachable(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProtocolMode {
+    #[default]
+    Auto,
+    Stateless,
+}
+
+impl ProtocolMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "2026-07-28" => Some(Self::Stateless),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stateless => "2026-07-28",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClientRegistration {
+    #[default]
+    Auto,
+    Dcr,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OAuthConfig {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub callback_port: Option<u16>,
+    pub callback_url: Option<String>,
+    pub scope: Option<String>,
+    pub client_name: Option<String>,
+    pub client_registration: ClientRegistration,
+    pub auth_server_metadata_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportConfig {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+        auth_provider: Option<String>,
+        oauth: Option<OAuthConfig>,
+    },
+}
+
+impl TransportConfig {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Stdio { command, args, .. } => {
+                if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                }
+            }
+            Self::Http { url, .. } => url.clone(),
+        }
+    }
+
+    pub fn is_http(&self) -> bool {
+        matches!(self, Self::Http { .. })
+    }
+
+    /// HTTP servers authenticate with OAuth unless a header or provider auth
+    /// supplies credentials instead.
+    pub fn uses_oauth(&self) -> bool {
+        match self {
+            Self::Http {
+                headers,
+                auth_provider,
+                ..
+            } => {
+                auth_provider.is_none()
+                    && !headers
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case("authorization"))
+            }
+            Self::Stdio { .. } => false,
+        }
+    }
+
+    pub fn oauth_settings(&self) -> Option<OAuthConfig> {
+        if !self.uses_oauth() {
+            return None;
+        }
+        match self {
+            Self::Http { oauth, .. } => Some(oauth.clone().unwrap_or_default()),
+            Self::Stdio { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub name: String,
+    pub transport: TransportConfig,
+    pub enabled: bool,
+    pub description: Option<String>,
+    pub timeout: Duration,
+    pub protocol: ProtocolMode,
+    pub exposure: Exposure,
+    /// Per-tool exposure overrides in file order. Exact names win over
+    /// patterns, and earlier patterns win over later ones.
+    pub tool_exposure: Vec<(String, Exposure)>,
+    /// The `mcp.json` that defines or overrides this server.
+    pub source_path: PathBuf,
+    /// Whether `source_path` is a project override entry that only sets
+    /// `enabled`, `exposure`, and `toolExposure`.
+    pub override_only: bool,
+}
+
+impl ServerConfig {
+    pub fn effective_exposure(&self, tool_name: &str) -> Exposure {
+        if let Some((_, exposure)) = self.tool_exposure.iter().find(|(key, _)| key == tool_name) {
+            return *exposure;
+        }
+        for (pattern, exposure) in &self.tool_exposure {
+            if pattern.contains('*') && glob_match(pattern, tool_name) {
+                return *exposure;
+            }
+        }
+        self.exposure
+    }
+
+    pub fn uses_oauth(&self) -> bool {
+        self.transport.uses_oauth()
+    }
+
+    pub fn summary(&self, instructions: Option<&str>) -> String {
+        let text = self
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| instructions.map(str::trim))
+            .unwrap_or_default();
+        text.lines().next().unwrap_or_default().trim().to_owned()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadedConfig {
+    pub servers: Vec<ServerConfig>,
+    pub errors: Vec<String>,
+}
+
+pub fn user_config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("mcp.json")
+}
+
+pub fn project_config_path(cwd: &Path) -> PathBuf {
+    cwd.join(PROJECT_DIR).join("mcp.json")
+}
+
+pub fn load_config(data_dir: &Path, cwd: &Path) -> LoadedConfig {
+    let mut loaded = LoadedConfig::default();
+    read_file(&user_config_path(data_dir), false, &mut loaded);
+    read_file(&project_config_path(cwd), true, &mut loaded);
+    loaded
+}
+
+fn read_file(path: &Path, project: bool, loaded: &mut LoadedConfig) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            loaded.errors.push(format!("{}: {error}", path.display()));
+            return;
+        }
+    };
+    let Some(object) = parsed.as_object() else {
+        loaded
+            .errors
+            .push(format!("{}: expected a JSON object", path.display()));
+        return;
+    };
+    let Some(servers_value) = object.get("mcpServers") else {
+        return;
+    };
+    let Some(servers) = servers_value.as_object() else {
+        loaded.errors.push(format!(
+            "{}: expected an \"mcpServers\" object",
+            path.display()
+        ));
+        return;
+    };
+
+    for (name, raw) in servers {
+        if project && is_override(raw) {
+            match merge_override(path, name, raw, loaded) {
+                Ok(()) => {}
+                Err(error) => loaded.errors.push(format!("{}: {error}", path.display())),
+            }
+            continue;
+        }
+        match validate_server(name, raw, path, project) {
+            Ok(server) => {
+                if let Some(clash) = loaded.servers.iter().find(|other| {
+                    other.name != *name && mcp_namespace(&other.name) == mcp_namespace(name)
+                }) {
+                    loaded.errors.push(format!(
+                        "{}: server \"{name}\" conflicts with \"{}\"",
+                        path.display(),
+                        clash.name
+                    ));
+                    continue;
+                }
+                loaded.servers.retain(|server| server.name != *name);
+                loaded.servers.push(server);
+            }
+            Err(error) => loaded.errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+}
+
+fn is_override(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    !object.contains_key("command") && !object.contains_key("url") && !object.contains_key("type")
+}
+
+fn merge_override(
+    path: &Path,
+    name: &str,
+    raw: &Value,
+    loaded: &mut LoadedConfig,
+) -> std::result::Result<(), String> {
+    let Some(object) = raw.as_object() else {
+        return Err(format!("server \"{name}\" must be an object"));
+    };
+    const ALLOWED: [&str; 3] = ["enabled", "exposure", "toolExposure"];
+    if let Some(extra) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
+        return Err(format!(
+            "server \"{name}\": an override can only set enabled, exposure, toolExposure (found \"{extra}\")"
+        ));
+    }
+    let Some(base) = loaded.servers.iter().find(|server| server.name == name) else {
+        return Err(format!(
+            "server \"{name}\" needs \"command\" or \"url\", or a global server to override"
+        ));
+    };
+    let mut merged = base.clone();
+    if let Some(enabled) = object.get("enabled") {
+        merged.enabled = parse_bool(enabled, name, "enabled")?;
+    }
+    if let Some(exposure) = object.get("exposure") {
+        merged.exposure = parse_exposure(exposure, name, "exposure")?;
+    }
+    if let Some(tool_exposure) = object.get("toolExposure") {
+        merged.tool_exposure = parse_tool_exposure(tool_exposure, name)?;
+    }
+    merged.source_path = path.to_owned();
+    merged.override_only = true;
+    loaded.servers.retain(|server| server.name != name);
+    loaded.servers.push(merged);
+    Ok(())
+}
+
+fn validate_server(
+    name: &str,
+    raw: &Value,
+    path: &Path,
+    project: bool,
+) -> std::result::Result<ServerConfig, String> {
+    if !is_valid_server_name(name) {
+        return Err(format!(
+            "invalid server name \"{name}\" (use letters, digits, \"_\" and \"-\")"
+        ));
+    }
+    let Some(object) = raw.as_object() else {
+        return Err(format!("server \"{name}\" must be an object"));
+    };
+
+    let enabled = match object.get("enabled") {
+        Some(value) => parse_bool(value, name, "enabled")?,
+        None => true,
+    };
+    let description = match object.get("description") {
+        Some(Value::String(description)) => Some(description.clone()),
+        Some(_) => return Err(format!("server \"{name}\": description must be a string")),
+        None => None,
+    };
+    let timeout = match object.get("timeout") {
+        Some(value) => {
+            let seconds = value
+                .as_f64()
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .ok_or_else(|| {
+                    format!("server \"{name}\": timeout must be a positive number of seconds")
+                })?;
+            Duration::from_secs_f64(seconds)
+        }
+        None => Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS),
+    };
+    let protocol = match object.get("protocol") {
+        Some(Value::String(value)) => ProtocolMode::parse(value).ok_or_else(|| {
+            format!("server \"{name}\": protocol must be \"auto\" or \"2026-07-28\"")
+        })?,
+        Some(_) => return Err(format!("server \"{name}\": protocol must be a string")),
+        None => ProtocolMode::default(),
+    };
+    let exposure = match object.get("exposure") {
+        Some(value) => parse_exposure(value, name, "exposure")?,
+        None => Exposure::default(),
+    };
+    let tool_exposure = match object.get("toolExposure") {
+        Some(value) => parse_tool_exposure(value, name)?,
+        None => Vec::new(),
+    };
+
+    let kind = object.get("type").and_then(Value::as_str);
+    if kind == Some("sse") {
+        return Err(format!(
+            "server \"{name}\": legacy SSE transport is not supported; use the streamable HTTP URL"
+        ));
+    }
+    if let Some(kind) = kind
+        && !matches!(kind, "stdio" | "http" | "streamable-http")
+    {
+        return Err(format!(
+            "server \"{name}\": type must be \"stdio\", \"http\", or \"streamable-http\""
+        ));
+    }
+
+    let url = object.get("url");
+    let command = object.get("command");
+    let transport = if let Some(Value::String(url)) = url
+        && matches!(kind, None | Some("http") | Some("streamable-http"))
+    {
+        if !valid_http_url(url) {
+            return Err(format!(
+                "server \"{name}\": url must be an http or https URL"
+            ));
+        }
+        let headers = match object.get("headers") {
+            Some(value) => parse_string_map(value, name, "headers")?,
+            None => BTreeMap::new(),
+        };
+        let auth_provider = match object.get("auth") {
+            Some(Value::Object(auth)) => {
+                if project {
+                    return Err(format!(
+                        "server \"{name}\": auth is only allowed in the user-level mcp.json"
+                    ));
+                }
+                match auth.get("provider").and_then(Value::as_str) {
+                    Some(provider) if !provider.is_empty() => Some(provider.to_owned()),
+                    _ => {
+                        return Err(format!(
+                            "server \"{name}\": auth.provider must be a provider name"
+                        ));
+                    }
+                }
+            }
+            Some(_) => return Err(format!("server \"{name}\": auth must be an object")),
+            None => None,
+        };
+        let oauth = match object.get("oauth") {
+            Some(value) => Some(parse_oauth(value, name)?),
+            None => None,
+        };
+        TransportConfig::Http {
+            url: url.clone(),
+            headers,
+            auth_provider,
+            oauth,
+        }
+    } else if let Some(Value::String(command)) = command
+        && matches!(kind, None | Some("stdio"))
+    {
+        if command.is_empty() {
+            return Err(format!("server \"{name}\": command must not be empty"));
+        }
+        let args = match object.get("args") {
+            Some(value) => {
+                let Some(array) = value.as_array() else {
+                    return Err(format!(
+                        "server \"{name}\": args must be an array of strings"
+                    ));
+                };
+                let mut args = Vec::with_capacity(array.len());
+                for arg in array {
+                    let Some(arg) = arg.as_str() else {
+                        return Err(format!(
+                            "server \"{name}\": args must be an array of strings"
+                        ));
+                    };
+                    args.push(arg.to_owned());
+                }
+                args
+            }
+            None => Vec::new(),
+        };
+        let env = match object.get("env") {
+            Some(value) => parse_string_map(value, name, "env")?,
+            None => BTreeMap::new(),
+        };
+        let cwd = match object.get("cwd") {
+            Some(Value::String(cwd)) => Some(cwd.clone()),
+            Some(_) => return Err(format!("server \"{name}\": cwd must be a string")),
+            None => None,
+        };
+        TransportConfig::Stdio {
+            command: command.clone(),
+            args,
+            env,
+            cwd,
+        }
+    } else {
+        return Err(format!(
+            "server \"{name}\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+        ));
+    };
+
+    Ok(ServerConfig {
+        name: name.to_owned(),
+        transport,
+        enabled,
+        description,
+        timeout,
+        protocol,
+        exposure,
+        tool_exposure,
+        source_path: path.to_owned(),
+        override_only: false,
+    })
+}
+
+fn parse_oauth(value: &Value, name: &str) -> std::result::Result<OAuthConfig, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!("server \"{name}\": oauth must be an object"));
+    };
+    let optional_string = |field: &str| -> std::result::Result<Option<String>, String> {
+        match object.get(field) {
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("server \"{name}\": oauth.{field} must be a string")),
+            None => Ok(None),
+        }
+    };
+    let client_id = optional_string("clientId")?;
+    let client_secret = optional_string("clientSecret")?;
+    let callback_url = optional_string("callbackUrl")?;
+    let scope = optional_string("scope")?;
+    let client_name = optional_string("clientName")?;
+    if client_name
+        .as_ref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(format!(
+            "server \"{name}\": oauth.clientName must be a non-empty string"
+        ));
+    }
+    let auth_server_metadata_url = optional_string("authServerMetadataUrl")?;
+    if let Some(url) = &auth_server_metadata_url
+        && !is_https_or_loopback(url)
+    {
+        return Err(format!(
+            "server \"{name}\": oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]"
+        ));
+    }
+    let client_registration = match object.get("clientRegistration") {
+        Some(Value::String(value)) => match value.as_str() {
+            "auto" => ClientRegistration::Auto,
+            "dcr" => ClientRegistration::Dcr,
+            "cimd" => {
+                return Err(format!(
+                    "server \"{name}\": oauth.clientRegistration \"cimd\" is not supported by qw; use \"auto\" or \"dcr\""
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "server \"{name}\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\" (got \"{other}\")"
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(format!(
+                "server \"{name}\": oauth.clientRegistration must be a string"
+            ));
+        }
+        None => ClientRegistration::Auto,
+    };
+    let callback_port = match object.get("callbackPort") {
+        Some(value) => {
+            let Some(port) = value.as_u64().filter(|port| (1..=65535).contains(port)) else {
+                return Err(format!(
+                    "server \"{name}\": oauth.callbackPort must be a port number"
+                ));
+            };
+            Some(port as u16)
+        }
+        None => None,
+    };
+    if let Some(url) = &callback_url {
+        let Some((origin, path, port, query)) = parse_loopback_http_url(url) else {
+            return Err(format!(
+                "server \"{name}\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+            ));
+        };
+        let _ = (origin, path);
+        if query {
+            return Err(format!(
+                "server \"{name}\": oauth.callbackUrl must not have a query or fragment"
+            ));
+        }
+        if let (Some(url_port), Some(port)) = (port, callback_port)
+            && url_port != port
+        {
+            return Err(format!(
+                "server \"{name}\": oauth.callbackUrl and oauth.callbackPort name different ports"
+            ));
+        }
+    }
+    Ok(OAuthConfig {
+        client_id,
+        client_secret,
+        callback_port,
+        callback_url,
+        scope,
+        client_name,
+        client_registration,
+        auth_server_metadata_url,
+    })
+}
+
+fn is_https_or_loopback(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+        ),
+        _ => false,
+    }
+}
+
+/// Validate a loopback HTTP redirect URI. Returns `(host, path, port, has_query_or_fragment)`.
+fn parse_loopback_http_url(value: &str) -> Option<(String, String, Option<u16>, bool)> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        return None;
+    }
+    if url.username() != "" || url.password().is_some() {
+        return None;
+    }
+    Some((
+        host.to_owned(),
+        url.path().to_owned(),
+        url.port(),
+        url.query().is_some() || url.fragment().is_some(),
+    ))
+}
+
+fn parse_bool(value: &Value, name: &str, field: &str) -> std::result::Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("server \"{name}\": {field} must be a boolean"))
+}
+
+fn parse_exposure(value: &Value, name: &str, field: &str) -> std::result::Result<Exposure, String> {
+    let Some(text) = value.as_str() else {
+        return Err(format!("server \"{name}\": {field} must be a string"));
+    };
+    Exposure::parse(text).ok_or_else(|| {
+        format!(
+            "server \"{name}\": {field} must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+        )
+    })
+}
+
+fn parse_tool_exposure(
+    value: &Value,
+    name: &str,
+) -> std::result::Result<Vec<(String, Exposure)>, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "server \"{name}\": toolExposure must map tool names to exposures"
+        ));
+    };
+    let mut overrides = Vec::with_capacity(object.len());
+    for (tool, exposure) in object {
+        overrides.push((
+            tool.clone(),
+            parse_exposure(exposure, name, &format!("toolExposure \"{tool}\""))?,
+        ));
+    }
+    Ok(overrides)
+}
+
+fn parse_string_map(
+    value: &Value,
+    name: &str,
+    field: &str,
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "server \"{name}\": {field} must map names to strings"
+        ));
+    };
+    let mut map = BTreeMap::new();
+    for (key, value) in object {
+        let Some(value) = value.as_str() else {
+            return Err(format!(
+                "server \"{name}\": {field} must map names to strings"
+            ));
+        };
+        map.insert(key.clone(), value.to_owned());
+    }
+    Ok(map)
+}
+
+pub fn is_valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+}
+
+fn valid_http_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && url
+            .chars()
+            .all(|character| !character.is_whitespace() && !character.is_control())
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts = pattern.split('*').collect::<Vec<_>>();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut remaining = text;
+    if let Some(first) = parts.first()
+        && !first.is_empty()
+    {
+        let Some(rest) = remaining.strip_prefix(first) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    for part in &parts[1..parts.len() - 1] {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(index) = remaining.find(part) else {
+            return false;
+        };
+        remaining = &remaining[index + part.len()..];
+    }
+    if let Some(last) = parts.last()
+        && !last.is_empty()
+    {
+        return remaining.ends_with(last);
+    }
+    true
+}
+
+/// Change a server's enabled state in the `mcp.json` that defines or overrides
+/// it, keeping unrelated content.
+pub fn set_server_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> Result<()> {
+    let config = find_server(data_dir, cwd, name)?;
+    edit_server(
+        &config.source_path,
+        name,
+        config.override_only,
+        |entry, keep_defaults| {
+            if enabled && !keep_defaults {
+                entry.remove("enabled");
+            } else {
+                entry.insert("enabled".into(), Value::Bool(enabled));
+            }
+        },
+    )
+}
+
+/// Change a server's exposure in the `mcp.json` that defines or overrides it.
+pub fn set_server_exposure(
+    data_dir: &Path,
+    cwd: &Path,
+    name: &str,
+    exposure: Exposure,
+) -> Result<()> {
+    let config = find_server(data_dir, cwd, name)?;
+    edit_server(
+        &config.source_path,
+        name,
+        config.override_only,
+        |entry, keep_defaults| {
+            if exposure == Exposure::Codemode && !keep_defaults {
+                entry.remove("exposure");
+            } else {
+                entry.insert("exposure".into(), Value::String(exposure.as_str().into()));
+            }
+        },
+    )
+}
+
+pub fn find_server(data_dir: &Path, cwd: &Path, name: &str) -> Result<ServerConfig> {
+    load_config(data_dir, cwd)
+        .servers
+        .into_iter()
+        .find(|server| server.name == name)
+        .with_context(|| format!("{name} is not a configured MCP server"))
+}
+
+fn edit_server(
+    path: &Path,
+    name: &str,
+    override_only: bool,
+    edit: impl FnOnce(&mut Map<String, Value>, bool),
+) -> Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let original = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut parsed = if original.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str::<Value>(original)
+            .with_context(|| format!("failed to parse {}", path.display()))?
+    };
+    let object = parsed
+        .as_object_mut()
+        .with_context(|| format!("{}: expected a JSON object", path.display()))?;
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("{}: expected an \"mcpServers\" object", path.display()))?;
+    let entry = servers
+        .get_mut(name)
+        .with_context(|| format!("{} does not define MCP server \"{name}\"", path.display()))?
+        .as_object_mut()
+        .with_context(|| format!("{}: server \"{name}\" must be an object", path.display()))?;
+    edit(entry, override_only);
+    let indent = detect_indent(original).unwrap_or_else(|| "  ".to_owned());
+    write_json(path, &parsed, &indent)
+}
+
+fn detect_indent(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.len() == line.len() {
+            return None;
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        Some(indent.to_owned())
+    })
+}
+
+fn write_json(path: &Path, value: &Value, indent: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("configuration path must have a parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    let mut buffer = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+    let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
+    value.serialize(&mut serializer)?;
+    buffer.push(b'\n');
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+    temporary
+        .write_all(&buffer)
+        .and_then(|()| temporary.as_file().sync_all())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to replace {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// A config value may reference environment variables (`${NAME}`, `$NAME`) or
+/// run a shell command when it starts with `!`. `$$` and `$!` are literal.
+pub fn resolve_config_value(
+    value: &str,
+    env: &BTreeMap<String, String>,
+) -> std::result::Result<String, String> {
+    if let Some(command) = value.strip_prefix('!') {
+        return execute_config_command(command);
+    }
+    let mut resolved = String::new();
+    let mut index = 0;
+    let bytes = value.as_bytes();
+    while index < bytes.len() {
+        let Some(dollar_offset) = value[index..].find('$') else {
+            resolved.push_str(&value[index..]);
+            break;
+        };
+        let dollar = index + dollar_offset;
+        resolved.push_str(&value[index..dollar]);
+        let next = value.as_bytes().get(dollar + 1).copied().map(char::from);
+        match next {
+            Some('$') | Some('!') => {
+                resolved.push(next.unwrap());
+                index = dollar + 2;
+            }
+            Some('{') => {
+                let Some(end_offset) = value[dollar + 2..].find('}') else {
+                    resolved.push('$');
+                    index = dollar + 1;
+                    continue;
+                };
+                let name = &value[dollar + 2..dollar + 2 + end_offset];
+                if !is_env_name(name) {
+                    resolved.push_str(&value[dollar..dollar + 2 + end_offset + 1]);
+                    index = dollar + 2 + end_offset + 1;
+                    continue;
+                }
+                resolved.push_str(&lookup_env(name, env)?);
+                index = dollar + 2 + end_offset + 1;
+            }
+            Some(character) if character.is_ascii_alphabetic() || character == '_' => {
+                let rest = &value[dollar + 1..];
+                let length = rest
+                    .find(|character: char| {
+                        !(character.is_ascii_alphanumeric() || character == '_')
+                    })
+                    .unwrap_or(rest.len());
+                let name = &rest[..length];
+                resolved.push_str(&lookup_env(name, env)?);
+                index = dollar + 1 + length;
+            }
+            _ => {
+                resolved.push('$');
+                index = dollar + 1;
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn lookup_env(name: &str, env: &BTreeMap<String, String>) -> std::result::Result<String, String> {
+    if let Some(value) = env.get(name) {
+        return Ok(value.clone());
+    }
+    std::env::var(name).map_err(|_| format!("environment variable {name} is not set"))
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn execute_config_command(command: &str) -> std::result::Result<String, String> {
+    let shell = if Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "sh"
+    };
+    let output = std::process::Command::new(shell)
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("failed to run config command: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("config command failed: {command}"));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if text.is_empty() {
+        Err(format!("config command produced no output: {command}"))
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn expand_home(value: &str) -> PathBuf {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_owned());
+    if value == "~" {
+        return home.unwrap_or_else(|| PathBuf::from(value));
+    }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn loads_user_and_project_configs_and_merges_overrides() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{
+  "mcpServers": {
+    "docs": { "url": "https://example.com/mcp", "description": "Docs" },
+    "fs": { "command": "npx", "args": ["-y", "server"] }
+  }
+}"#,
+        );
+        write(
+            &project_config_path(&cwd),
+            r#"{
+  "mcpServers": {
+    "docs": { "enabled": false, "exposure": "direct" }
+  }
+}"#,
+        );
+
+        let loaded = load_config(&data, &cwd);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let docs = loaded.servers.iter().find(|s| s.name == "docs").unwrap();
+        assert!(!docs.enabled);
+        assert_eq!(docs.exposure, Exposure::Direct);
+        assert_eq!(docs.source_path, project_config_path(&cwd));
+        assert!(docs.override_only);
+        assert!(matches!(docs.transport, TransportConfig::Http { .. }));
+        let fs = loaded.servers.iter().find(|s| s.name == "fs").unwrap();
+        assert_eq!(fs.source_path, user_config_path(&data));
+        assert!(!fs.override_only);
+    }
+
+    #[test]
+    fn rejects_invalid_entries_without_skipping_valid_ones() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{
+  "mcpServers": {
+    "bad name": { "command": "x" },
+    "sse": { "type": "sse", "url": "https://example.com/sse" },
+    "ok": { "command": "server", "args": [] }
+  }
+}"#,
+        );
+        let loaded = load_config(&data, &cwd);
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.servers[0].name, "ok");
+        assert_eq!(loaded.errors.len(), 2);
+    }
+
+    #[test]
+    fn rejects_names_that_share_a_namespace() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{"mcpServers":{"a-b":{"command":"x"},"a_b":{"command":"y"}}}"#,
+        );
+        let loaded = load_config(&data, &cwd);
+        assert_eq!(loaded.servers.len(), 1);
+        assert!(
+            loaded
+                .errors
+                .iter()
+                .any(|error| error.contains("conflicts"))
+        );
+    }
+
+    #[test]
+    fn effective_exposure_prefers_exact_names_then_patterns() {
+        let mut server = ServerConfig {
+            name: "exa".into(),
+            transport: TransportConfig::Http {
+                url: "https://example.com/mcp".into(),
+                headers: BTreeMap::new(),
+                auth_provider: None,
+                oauth: None,
+            },
+            enabled: true,
+            description: None,
+            timeout: Duration::from_secs(60),
+            protocol: ProtocolMode::Auto,
+            exposure: Exposure::Codemode,
+            tool_exposure: vec![
+                ("get_*".into(), Exposure::Hidden),
+                ("web_*".into(), Exposure::Direct),
+                ("search_code".into(), Exposure::Direct),
+            ],
+            source_path: PathBuf::from("mcp.json"),
+            override_only: false,
+        };
+        assert_eq!(server.effective_exposure("search_code"), Exposure::Direct);
+        assert_eq!(server.effective_exposure("web_fetch"), Exposure::Direct);
+        assert_eq!(server.effective_exposure("get_page"), Exposure::Hidden);
+        assert_eq!(server.effective_exposure("other"), Exposure::Codemode);
+        server.exposure = Exposure::Deferred;
+        assert_eq!(server.effective_exposure("other"), Exposure::Deferred);
+    }
+
+    #[test]
+    fn updates_enabled_and_exposure_preserving_other_content() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        write(
+            &path,
+            r#"{
+    "extra": true,
+    "mcpServers": {
+        "docs": {
+            "url": "https://example.com/mcp",
+            "headers": { "X-Test": "1" }
+        }
+    }
+}
+"#,
+        );
+        set_server_enabled(&data, &cwd, "docs", false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["mcpServers"]["docs"]["enabled"], false);
+        assert_eq!(value["mcpServers"]["docs"]["headers"]["X-Test"], "1");
+        assert_eq!(value["extra"], true);
+
+        set_server_exposure(&data, &cwd, "docs", Exposure::Direct).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["mcpServers"]["docs"]["exposure"], "direct");
+
+        set_server_enabled(&data, &cwd, "docs", true).unwrap();
+        set_server_exposure(&data, &cwd, "docs", Exposure::Codemode).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value["mcpServers"]["docs"].get("enabled").is_none());
+        assert!(value["mcpServers"]["docs"].get("exposure").is_none());
+    }
+
+    #[test]
+    fn expands_config_value_templates_and_rejects_missing_variables() {
+        let mut env = BTreeMap::new();
+        env.insert("API_KEY".into(), "secret".into());
+        assert_eq!(
+            resolve_config_value("Bearer ${API_KEY}", &env).unwrap(),
+            "Bearer secret"
+        );
+        assert_eq!(
+            resolve_config_value("$$literal $!bang", &env).unwrap(),
+            "$literal !bang"
+        );
+        env.insert("OTHER".into(), "value".into());
+        assert_eq!(
+            resolve_config_value("$OTHER-${API_KEY}", &env).unwrap(),
+            "value-secret"
+        );
+        assert!(resolve_config_value("${MISSING}", &env).is_err());
+    }
+
+    #[test]
+    fn config_value_can_run_a_command() {
+        assert_eq!(
+            resolve_config_value("!printf 'token'", &BTreeMap::new()).unwrap(),
+            "token"
+        );
+    }
+
+    #[test]
+    fn parses_protocol_and_oauth_settings() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{
+  "mcpServers": {
+    "stateless": { "url": "https://example.com/mcp", "protocol": "2026-07-28" },
+    "oauth": {
+      "url": "https://example.com/mcp",
+      "oauth": {
+        "clientId": "client",
+        "clientSecret": "${SECRET}",
+        "callbackPort": 8765,
+        "scope": "read write",
+        "clientName": "qw-test",
+        "clientRegistration": "dcr",
+        "authServerMetadataUrl": "https://auth.example.com/.well-known/openid-configuration"
+      }
+    },
+    "authed": { "url": "https://example.com/mcp", "headers": { "authorization": "Bearer x" } },
+    "bad-protocol": { "url": "https://example.com/mcp", "protocol": "1.0" },
+    "cimd": { "url": "https://example.com/mcp", "oauth": { "clientRegistration": "cimd" } }
+  }
+}"#,
+        );
+        let loaded = load_config(&data, &cwd);
+        let stateless = loaded
+            .servers
+            .iter()
+            .find(|server| server.name == "stateless")
+            .unwrap();
+        assert_eq!(stateless.protocol, ProtocolMode::Stateless);
+        assert!(stateless.uses_oauth());
+        let oauth = loaded
+            .servers
+            .iter()
+            .find(|server| server.name == "oauth")
+            .unwrap();
+        let settings = oauth.transport.oauth_settings().unwrap();
+        assert_eq!(settings.client_id.as_deref(), Some("client"));
+        assert_eq!(settings.callback_port, Some(8765));
+        assert_eq!(settings.scope.as_deref(), Some("read write"));
+        assert_eq!(settings.client_registration, ClientRegistration::Dcr);
+        assert_eq!(
+            settings.auth_server_metadata_url.as_deref(),
+            Some("https://auth.example.com/.well-known/openid-configuration")
+        );
+        let authed = loaded
+            .servers
+            .iter()
+            .find(|server| server.name == "authed")
+            .unwrap();
+        assert!(!authed.uses_oauth());
+        assert!(
+            loaded
+                .errors
+                .iter()
+                .any(|error| error.contains("bad-protocol"))
+        );
+        assert!(loaded.errors.iter().any(|error| error.contains("cimd")));
+    }
+
+    #[test]
+    fn validates_oauth_loopback_callback_settings() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{"mcpServers":{
+                "bad-host":{"url":"https://example.com/mcp","oauth":{"callbackUrl":"http://example.com/callback"}},
+                "bad-query":{"url":"https://example.com/mcp","oauth":{"callbackUrl":"http://127.0.0.1/callback?x=1"}},
+                "bad-meta":{"url":"https://example.com/mcp","oauth":{"authServerMetadataUrl":"http://example.com/meta"}},
+                "bad-port":{"url":"https://example.com/mcp","oauth":{"callbackUrl":"http://127.0.0.1:8000/callback","callbackPort":8001}},
+                "ok":{"url":"https://example.com/mcp","oauth":{"callbackUrl":"http://localhost:8000/callback","callbackPort":8000}}
+            }}"#,
+        );
+        let loaded = load_config(&data, &cwd);
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.errors.len(), 4);
+    }
+}

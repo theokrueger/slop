@@ -81,6 +81,7 @@
     font-size: 9px; letter-spacing: .08em; color: #8e908b; text-transform: uppercase;
   }
   .stat b { color: var(--cream); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #oSave { min-height: 1.2em; min-width: 12ch; text-align: right; }
   .btn {
     appearance: none; border: 1px solid #4a4c52; border-radius: 6px;
     background: linear-gradient(180deg, #34363b, #26282c);
@@ -586,7 +587,9 @@
     <button class="power" id="audioBtn" type="button" aria-pressed="false">
       <span class="led"></span><span id="audioLabel">AUDIO OFF</span>
     </button>
-    <div class="stat"><b id="oClock">–</b><span id="oStatus">connecting…</span></div>
+    <div class="stat">
+      <b id="oClock">–</b><span id="oStatus">connecting…</span><span id="oSave" role="status"></span>
+    </div>
   </header>
 
   <main class="stage" id="stage">
@@ -648,15 +651,17 @@
 "use strict";
 
 // ---------------------------------------------------------------------------
-// transport: serialize control requests; coalesce only continuous knob motion
+// transport: serialize control requests; coalesce only continuous controls
 // ---------------------------------------------------------------------------
-const pendingKnobs = new Map();
+const pendingContinuous = new Map();
 const localChanges = new Map();
 const LOCAL_GRACE_MS = 350;
 let controlTail = Promise.resolve();
 let queuedControls = 0;
-let knobFramePending = false;
+let continuousFramePending = false;
 let lastTicks = -1;
+let sessionGeneration = 0;
+const retiredSessions = new Set();
 let statusOk = false;
 
 function localChange(control, value) {
@@ -668,26 +673,25 @@ function localChange(control, value) {
 function locallyFresh(control) {
   return (localChanges.get(control)?.until ?? 0) > performance.now();
 }
-function queueKnob(name, value) {
-  const control = `knob.${name}`;
-  pendingKnobs.set(control, localChange(control, value));
-  scheduleKnobs();
+function queueContinuous(control, value) {
+  pendingContinuous.set(control, localChange(control, value));
+  scheduleContinuous();
 }
-function scheduleKnobs() {
-  if (queuedControls || knobFramePending || !pendingKnobs.size) return;
-  knobFramePending = true;
+function scheduleContinuous() {
+  if (queuedControls || continuousFramePending || !pendingContinuous.size) return;
+  continuousFramePending = true;
   requestAnimationFrame(() => {
-    knobFramePending = false;
-    if (!queuedControls) flushKnobs();
+    continuousFramePending = false;
+    if (!queuedControls) flushContinuous();
   });
 }
-function flushKnobs() {
-  if (!pendingKnobs.size) return;
-  enqueueControls([...pendingKnobs.values()]);
-  pendingKnobs.clear();
+function flushContinuous() {
+  if (!pendingContinuous.size) return;
+  enqueueControls([...pendingContinuous.values()]);
+  pendingContinuous.clear();
 }
 function queueControl(control, value) {
-  flushKnobs(); // Do not let later knob motion replace values before this edit.
+  flushContinuous(); // Later motion must not replace values before this edit.
   // The server samples input after applying the query. Keep edges and step
   // edits in separate requests so each edit sees the preceding edges.
   return enqueueControls([localChange(control, value)]);
@@ -698,15 +702,16 @@ function enqueueControls(changes) {
   queuedControls++;
   controlTail = controlTail.then(async () => {
     try {
+      const generation = sessionGeneration;
       const r = await fetch("/control?" + params);
-      apply(await r.json());
+      apply(await r.json(), generation);
     } catch {
       setStatus(false);
     } finally {
       const until = performance.now() + LOCAL_GRACE_MS;
       for (const change of changes) change.until = until;
       queuedControls--;
-      scheduleKnobs();
+      scheduleContinuous();
     }
   });
   return controlTail;
@@ -725,9 +730,9 @@ async function pulse(button) {
 }
 async function refresh() {
   try {
+    const generation = sessionGeneration;
     const r = await fetch("/state");
-    apply(await r.json());
-    setStatus(true);
+    apply(await r.json(), generation);
   } catch { setStatus(false); }
 }
 
@@ -902,7 +907,7 @@ function makePot(board, p, spec) {
     setVisual();
     if (send) {
       if (detents) queueControl(`knob.${spec.name}`, norm);
-      else queueKnob(spec.name, norm);
+      else queueContinuous(`knob.${spec.name}`, norm);
     }
     readout();
   };
@@ -1160,8 +1165,8 @@ function makeBender(board, b) {
     pad.style.setProperty("--jy", y);
   };
   const send = () => {
-    queueKnob("bend-x", x);
-    queueKnob("bend-y", y);
+    queueContinuous("knob.bend-x", x);
+    queueContinuous("knob.bend-y", y);
     showReadout(`BENDER · X ${(x * 2 - 1).toFixed(2)} · Y ${(y * 2 - 1).toFixed(2)}`);
   };
   const fromEvent = (e) => {
@@ -1505,7 +1510,7 @@ function buildSim(panel) {
   const len = document.querySelector("#seqLen");
   len.addEventListener("change", () => queueControl("seq.1.length", len.value));
   const gate = document.querySelector("#seqGate");
-  gate.addEventListener("input", () => queueControl("seq.1.gate", gate.value));
+  gate.addEventListener("input", () => queueContinuous("seq.1.gate", gate.value));
   document.querySelector("#seqClear").addEventListener("click", () => pulse("seq-clear"));
   document.querySelector("#panic").addEventListener("click", () => queueControl("panic", 1));
 
@@ -1801,9 +1806,8 @@ function renderSeq(state) {
   const len = document.querySelector("#seqLen");
   const gate = document.querySelector("#seqGate");
   if (len && document.activeElement !== len) len.value = seq.length;
-  if (gate && document.activeElement !== gate) gate.value = seq.gate;
+  if (gate && !locallyFresh("seq.1.gate")) gate.value = seq.gate;
   const playStep = state.output?.step?.[0] ?? -1;
-  const focusMidi = 41 + focus;
   for (let i = 0; i < 16; i++) {
     const cell = seqCells.get(i);
     const step = seq.steps[i];
@@ -1820,12 +1824,24 @@ function renderSeq(state) {
     if (step.t) cell.classList.add("tie");
     if (state.playing && playStep === i) cell.classList.add("play");
 
-    setLed(stepLeds[i], state.playing && playStep === i ? 1
-      : (step.n === focusMidi && i < seq.length) ? 70 / 255 : 0);
+    setLed(stepLeds[i], (state.step_lamps?.[i] ?? 0) / 255);
   }
 }
 
-function apply(state) {
+function apply(state, generation = sessionGeneration) {
+  if (retiredSessions.has(state.session_id)) return;
+  if (!local.state || state.session_id !== local.state.session_id) {
+    // A late response from a poll that started before the last transition
+    // must not switch sessions back, even if we never saw that session's ID.
+    if (generation !== sessionGeneration) return;
+    if (local.state) retiredSessions.add(local.state.session_id);
+    sessionGeneration++;
+    lastTicks = -1;
+    for (const [control, change] of localChanges) {
+      // Drop old feedback grace periods, but keep edits still in the queue.
+      if (change.until !== Infinity) localChanges.delete(control);
+    }
+  }
   setStatus(true);
   if (state.ticks < lastTicks) return;
   lastTicks = state.ticks;
@@ -1834,6 +1850,12 @@ function apply(state) {
   document.querySelector("#oClock").textContent = `${(state.global?.bpm ?? 120).toFixed(0)} BPM`;
   document.querySelector("#oStatus").textContent = statusOk ? "connected" : "disconnected";
   document.querySelector("#oStatus").className = statusOk ? "status-ok" : "status-bad";
+  const save = document.querySelector("#oSave");
+  const saveStatus = state.save_status || "";
+  if (save.textContent !== saveStatus) {
+    save.textContent = saveStatus;
+    save.className = saveStatus === "SAVE FAILED" ? "status-bad" : saveStatus === "SAVED" ? "status-ok" : "";
+  }
 
   for (const [name, c] of params) {
     if (locallyFresh(`knob.${name}`)) continue;
@@ -1950,7 +1972,7 @@ async function boot() {
     requestAnimationFrame(loop);
   });
   setInterval(() => {
-    if (queuedControls || pendingKnobs.size) return;
+    if (queuedControls || pendingContinuous.size) return;
     refresh();
   }, 100);
 }

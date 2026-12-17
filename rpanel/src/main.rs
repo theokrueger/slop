@@ -2,8 +2,9 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use clap::Parser;
+use tokio::net::TcpListener;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
@@ -22,7 +23,7 @@ struct Args {
     #[arg(short, long, value_name = "FILE", default_value_os_t = default_config_path())]
     config: PathBuf,
 
-    /// Validate the configuration and exit.
+    /// Validate configuration values and exit without loading TLS files.
     #[arg(long)]
     check: bool,
 }
@@ -76,10 +77,7 @@ async fn main() -> Result<()> {
     let client = build_client(config.server.allow_insecure_upstream)?;
     let network = Arc::new(network_history(&config));
 
-    if config.panel.enable && config.panel.status.network {
-        spawn_sampler(network.clone(), SAMPLE_INTERVAL);
-    }
-
+    let sample_network = config.panel.enable && config.panel.status.network;
     let panel_state = config.panel.enable.then(|| {
         Arc::new(PanelState {
             config: config.panel.clone(),
@@ -104,12 +102,7 @@ async fn main() -> Result<()> {
     let app = router(state);
     let handle = axum_server::Handle::<SocketAddr>::new();
     spawn_shutdown(handle.clone());
-    serve(addr, tls, app, handle).await?;
-
-    // Persist the last few samples collected before shutting down.
-    save(&network);
-
-    Ok(())
+    serve(addr, tls, app, handle, network, sample_network).await
 }
 
 fn default_config_path() -> PathBuf {
@@ -172,16 +165,17 @@ fn init_logging(server: &ServerConfig) -> Result<Option<WorkerGuard>> {
 }
 
 async fn resolve_addr(server: &ServerConfig) -> Result<SocketAddr> {
-    let addrs: Vec<_> = tokio::net::lookup_host((server.host.as_str(), server.port))
+    let mut addrs = tokio::net::lookup_host((server.host.as_str(), server.port))
         .await
-        .with_context(|| format!("resolving {}:{}", server.host, server.port))?
-        .collect();
-    addrs
-        .iter()
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| addrs.first())
-        .copied()
-        .with_context(|| format!("no address found for {}:{}", server.host, server.port))
+        .with_context(|| format!("resolving {}:{}", server.host, server.port))?;
+    let first = addrs
+        .next()
+        .with_context(|| format!("no address found for {}:{}", server.host, server.port))?;
+    Ok(if first.is_ipv4() {
+        first
+    } else {
+        addrs.find(SocketAddr::is_ipv4).unwrap_or(first)
+    })
 }
 
 async fn serve(
@@ -189,23 +183,38 @@ async fn serve(
     tls: Option<RustlsConfig>,
     app: Router,
     handle: axum_server::Handle<SocketAddr>,
+    network: Arc<NetworkHistory>,
+    sample_network: bool,
 ) -> Result<()> {
+    // Don't sample or save if another process already owns the listen socket.
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    let server = axum_server::Server::from_listener(listener).handle(handle);
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
-    match tls {
+    let sampler = sample_network.then(|| spawn_sampler(network.clone(), SAMPLE_INTERVAL));
+    let result = match tls {
         Some(tls) => {
-            axum_server::tls_rustls::bind_rustls(addr, tls)
-                .handle(handle)
+            server
+                .acceptor(RustlsAcceptor::new(tls))
                 .serve(service)
-                .await?;
+                .await
         }
-        None => {
-            axum_server::bind(addr)
-                .handle(handle)
-                .serve(service)
-                .await?;
+        None => server.serve(service).await,
+    };
+
+    // Finish stopping the sampler before publishing the final snapshot.
+    if let Some(sampler) = sampler {
+        sampler.abort();
+        if let Err(err) = sampler.await
+            && !err.is_cancelled()
+        {
+            tracing::warn!(%err, "network sampler stopped unexpectedly");
         }
     }
-    Ok(())
+    save(&network);
+
+    result.map_err(Into::into)
 }
 
 fn spawn_shutdown(handle: axum_server::Handle<SocketAddr>) {
@@ -230,4 +239,32 @@ async fn shutdown_signal() {
     }
 
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_bind_does_not_replace_an_existing_history() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path =
+            std::env::temp_dir().join(format!("rpanel-bind-error-{}.yaml", std::process::id()));
+        let state = "version: 1\nlifetime: {rx: 10, tx: 20}\n";
+        std::fs::write(&path, state).unwrap();
+        let network = Arc::new(NetworkHistory::with_state(RETENTION, path.clone()));
+
+        let result = serve(
+            listener.local_addr().unwrap(),
+            None,
+            Router::new(),
+            axum_server::Handle::new(),
+            network,
+            true,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("binding"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -14,8 +14,6 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::fsutil::expand_tilde;
-use crate::integrations;
-use crate::memory::Memory;
 use crate::persistence;
 use crate::protocol::{ClientMessage, ServerMessage, read_message, write_message};
 use crate::server::Server;
@@ -23,8 +21,10 @@ use crate::session::{Session, SessionConfig};
 
 /// `$XDG_RUNTIME_DIR/mmux.sock`, or a per-user file under the temp directory.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("mmux.sock");
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && runtime.is_absolute()
+    {
+        return runtime.join("mmux.sock");
     }
     std::env::temp_dir().join(format!(
         "mmux-{}.sock",
@@ -65,11 +65,11 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     // Bind before restoring panes: this fails fast if another daemon owns the
     // socket, and lets a client connect while a large session is starting.
-    let listener = bind_socket(&socket).await?;
-    let socket_identity = fs::metadata(&socket).ok().map(|metadata| metadata.ino());
+    let (listener, _socket_path) = bind_socket(&socket).await?;
 
     let workspace_root = expand_path(&config.workspace.root);
-    let mut identity_env = BTreeMap::new();
+    let mut identity_env =
+        BTreeMap::from([("MMUX_SOCKET".into(), socket.to_string_lossy().into_owned())]);
     if let Some(path) = config_path.as_ref() {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         identity_env.insert("MMUX_CONFIG".into(), path.to_string_lossy().into_owned());
@@ -96,41 +96,44 @@ pub async fn run(
         tracing::info!(restored, "restored projects");
     }
 
-    let memory = Memory::from_config(&config.memory, state_dir.as_deref()).map(Arc::new);
-    if memory.is_none() && config.memory.enabled {
-        tracing::warn!("project memory is enabled but no state directory is available");
-    }
-
-    for status in integrations::check_all(&config) {
-        if let Some(message) = status.readiness.message() {
-            tracing::warn!(integration = status.name, "{message}");
-            if let Some(advice) = status.readiness.advice() {
-                tracing::info!("{advice}");
-            }
-        }
-    }
-
     tracing::info!(
         socket = %socket.display(),
         state = ?state_dir.as_ref().map(|dir| dir.display().to_string()),
         "mmux daemon started"
     );
 
-    let server = Server::new(session, Arc::new(config), workspace_root, memory);
-    let result = server.run(listener, session_rx).await;
-    if let Some(identity) = socket_identity {
-        remove_socket_if_owned(&socket, identity);
-    }
-    result
+    let server = Server::new(session, workspace_root);
+    server.run(listener, session_rx).await
 }
 
-/// Only remove the socket we created. A replacement daemon may already have
-/// taken over the path while this one was shutting down.
-fn remove_socket_if_owned(socket: &Path, identity: u64) {
-    if let Ok(metadata) = fs::metadata(socket)
-        && metadata.ino() == identity
-    {
-        let _ = fs::remove_file(socket);
+/// Tracks the file created at bind, not just its name.
+struct SocketPath<'a> {
+    path: &'a Path,
+    dev: u64,
+    ino: u64,
+}
+
+impl<'a> SocketPath<'a> {
+    fn new(path: &'a Path, metadata: &fs::Metadata) -> Self {
+        Self {
+            path,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.file_type().is_socket() && metadata.dev() == self.dev && metadata.ino() == self.ino
+    }
+}
+
+impl Drop for SocketPath<'_> {
+    fn drop(&mut self) {
+        if let Ok(metadata) = fs::symlink_metadata(self.path)
+            && self.matches(&metadata)
+        {
+            let _ = fs::remove_file(self.path);
+        }
     }
 }
 
@@ -162,43 +165,59 @@ pub async fn probe(socket: &Path) -> bool {
     )
 }
 
-async fn bind_socket(socket: &Path) -> anyhow::Result<UnixListener> {
-    if let Some(parent) = socket.parent() {
+async fn bind_socket(socket: &Path) -> anyhow::Result<(UnixListener, SocketPath<'_>)> {
+    if let Some(parent) = socket.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    if socket.exists() {
-        // A shutting-down daemon may still accept connections, so probe before
-        // unlinking the socket.
-        for _ in 0..10 {
-            if probe(socket).await {
-                bail!(
-                    "another mmux daemon is already listening on {}",
-                    socket.display()
-                );
-            }
-            if UnixStream::connect(socket).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if UnixStream::connect(socket).await.is_ok() {
-            bail!(
-                "another process is listening on {} but did not answer",
-                socket.display()
-            );
-        }
-        fs::remove_file(socket)
-            .with_context(|| format!("removing stale socket {}", socket.display()))?;
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) => remove_stale_socket(socket, &metadata).await?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("checking {}", socket.display())),
     }
+
     let listener =
         UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting permissions on {}", socket.display()))?;
+    let metadata = fs::symlink_metadata(socket)
+        .with_context(|| format!("checking newly bound socket {}", socket.display()))?;
+    let path = SocketPath::new(socket, &metadata);
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on {}", socket.display()))?;
+    Ok((listener, path))
+}
+
+async fn remove_stale_socket(socket: &Path, metadata: &fs::Metadata) -> anyhow::Result<()> {
+    if !metadata.file_type().is_socket() {
+        bail!("refusing to replace non-socket path {}", socket.display());
     }
-    Ok(listener)
+
+    // A listening socket can be live even if the process doesn't speak mmux
+    // or hasn't started handling requests yet. Only a refused connection
+    // is evidence of a stale socket; a timeout is not.
+    match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(socket)).await {
+        Ok(Ok(_)) | Err(_) => bail!("a process is already listening on {}", socket.display()),
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => {}
+        Ok(Err(err)) => {
+            return Err(err).with_context(|| format!("connecting to {}", socket.display()));
+        }
+    }
+
+    let current = match fs::symlink_metadata(socket) {
+        Ok(current) => current,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("checking {}", socket.display())),
+    };
+    if metadata.dev() != current.dev()
+        || metadata.ino() != current.ino()
+        || !current.file_type().is_socket()
+    {
+        bail!("socket path {} changed while checking it", socket.display());
+    }
+    match fs::remove_file(socket) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("removing stale socket {}", socket.display())),
+    }
 }
 
 #[cfg(test)]
@@ -230,8 +249,48 @@ mod tests {
         drop(listener);
     }
 
+    #[tokio::test]
+    async fn bind_preserves_non_socket_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "keep this").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(bind_socket(&file).await.is_err());
+        assert!(bind_socket(&link).await.is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep this");
+        assert_eq!(fs::read_link(&link).unwrap(), file);
+    }
+
+    #[tokio::test]
+    async fn bind_preserves_live_sockets_and_reclaims_stale_ones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("mmux.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(bind_socket(&socket).await.is_err());
+        assert!(UnixStream::connect(&socket).await.is_ok());
+        drop(listener);
+
+        let (listener, bound) = bind_socket(&socket).await.unwrap();
+        assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        drop(listener);
+        drop(bound);
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn socket_cleanup_leaves_a_replacement_in_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("mmux.sock");
+        let (_listener, bound) = bind_socket(&socket).await.unwrap();
+        fs::rename(&socket, dir.path().join("old.sock")).unwrap();
+        let _replacement = UnixListener::bind(&socket).unwrap();
+        drop(bound);
+        assert!(UnixStream::connect(&socket).await.is_ok());
+    }
+
     #[test]
-    fn resolves_state_dir_from_environment() {
+    fn explicit_state_dir_takes_precedence() {
         // Do not mutate process env in parallel tests; just check precedence
         // for an explicit argument.
         let explicit = PathBuf::from("/tmp/mmux-state");

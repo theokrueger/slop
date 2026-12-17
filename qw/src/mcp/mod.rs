@@ -1,0 +1,1623 @@
+//! Model Context Protocol client, configuration, and `/mcp` management state.
+
+pub mod client;
+pub mod config;
+mod naming;
+pub mod oauth;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::Value;
+
+use self::client::{Client, RemoteTool};
+pub use self::config::{Exposure, find_server};
+use self::config::{
+    OAuthConfig, ServerConfig, TransportConfig, load_config, set_server_enabled,
+    set_server_exposure,
+};
+pub use self::oauth::{OAuthChallenge, OAuthRequiredError};
+use crate::providers::ToolSpec;
+use crate::tools::{ToolEnvironment, ToolResult};
+
+const MCP_OUTPUT_MAX_BYTES: usize = 20 * 1024;
+static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusState {
+    Disabled,
+    Disconnected,
+    Connecting,
+    Connected,
+    NeedsAuth(OAuthChallenge),
+    Failed(String),
+}
+
+impl StatusState {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Disabled => "disabled".into(),
+            Self::Disconnected => "not connected".into(),
+            Self::Connecting => "connecting…".into(),
+            Self::Connected => "connected".into(),
+            Self::NeedsAuth(_) => "needs sign-in".into(),
+            Self::Failed(error) => format!("failed: {}", error.lines().next().unwrap_or(error)),
+        }
+    }
+
+    pub fn attention_rank(&self, enabled: bool) -> u8 {
+        if !enabled {
+            return 5;
+        }
+        match self {
+            Self::NeedsAuth(_) => 0,
+            Self::Failed(_) => 1,
+            Self::Disconnected => 2,
+            Self::Connecting => 3,
+            Self::Connected => 4,
+            Self::Disabled => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolStatus {
+    pub name: String,
+    pub exposed_name: String,
+    pub description: String,
+    pub exposure: Exposure,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerStatus {
+    pub name: String,
+    pub enabled: bool,
+    pub source_path: std::path::PathBuf,
+    pub transport: String,
+    pub description: Option<String>,
+    pub exposure: Exposure,
+    pub oauth: bool,
+    pub state: StatusState,
+    pub instructions: Option<String>,
+    pub server_info: Option<String>,
+    pub tools: Vec<ToolStatus>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub servers: Vec<ServerStatus>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ServerMeta {
+    tools: Vec<RemoteTool>,
+    instructions: Option<String>,
+    server_info: Option<String>,
+}
+
+#[derive(Debug)]
+struct ConnectedServer {
+    client: Mutex<Client>,
+    meta: ServerMeta,
+}
+
+#[derive(Debug)]
+enum SlotState {
+    Connecting,
+    Connected(Arc<ConnectedServer>),
+    NeedsAuth(OAuthChallenge),
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct ServerSlot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl ServerSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Connecting),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Manager {
+    slots: HashMap<String, Arc<ServerSlot>>,
+}
+
+fn manager() -> &'static Mutex<Manager> {
+    static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
+    MANAGER.get_or_init(|| Mutex::new(Manager::default()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn server_key(server: &ServerConfig, cwd: &Path) -> String {
+    let transport = match &server.transport {
+        TransportConfig::Stdio {
+            command,
+            args,
+            env,
+            cwd: configured,
+        } => {
+            let env = env
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("\u{1e}");
+            let args = args.join("\u{1e}");
+            format!(
+                "stdio\u{1f}{command}\u{1f}{args}\u{1f}{env}\u{1f}{}",
+                configured.as_deref().unwrap_or_default()
+            )
+        }
+        TransportConfig::Http {
+            url,
+            headers,
+            auth_provider,
+            oauth,
+        } => {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("\u{1e}");
+            format!(
+                "http\u{1f}{url}\u{1f}{headers}\u{1f}{}\u{1f}{}",
+                auth_provider.as_deref().unwrap_or_default(),
+                oauth_key(oauth.as_ref())
+            )
+        }
+    };
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        server.name,
+        server.timeout.as_secs_f64(),
+        server.protocol.as_str(),
+        format_args!("{transport}\u{1f}{}", cwd.display())
+    )
+}
+
+fn oauth_key(oauth: Option<&OAuthConfig>) -> String {
+    let Some(oauth) = oauth else {
+        return String::new();
+    };
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        oauth.client_id.as_deref().unwrap_or_default(),
+        oauth.client_secret.as_deref().unwrap_or_default(),
+        oauth
+            .callback_port
+            .map(|port| port.to_string())
+            .unwrap_or_default(),
+        oauth.callback_url.as_deref().unwrap_or_default(),
+        oauth.scope.as_deref().unwrap_or_default(),
+        oauth.client_name.as_deref().unwrap_or_default(),
+        oauth
+            .auth_server_metadata_url
+            .as_deref()
+            .unwrap_or_default()
+    )
+}
+
+fn lookup_slot(key: &str) -> Option<Arc<ServerSlot>> {
+    let manager = lock(manager());
+    manager.slots.get(key).cloned()
+}
+
+fn connect_slot(
+    server: &ServerConfig,
+    cwd: &Path,
+    data_dir: &Path,
+) -> std::result::Result<Arc<ServerSlot>, String> {
+    let key = server_key(server, cwd);
+    let (slot, connector) = {
+        let mut manager = lock(manager());
+        match manager.slots.get(&key) {
+            Some(slot) => (Arc::clone(slot), false),
+            None => {
+                let slot = Arc::new(ServerSlot::new());
+                manager.slots.insert(key.clone(), Arc::clone(&slot));
+                (slot, true)
+            }
+        }
+    };
+    if connector {
+        let result = establish(server, cwd, data_dir);
+        let mut state = lock(&slot.state);
+        match result {
+            Ok(connected) => *state = SlotState::Connected(Arc::new(connected)),
+            Err(error) => {
+                *state = if let Some(required) = error.downcast_ref::<OAuthRequiredError>() {
+                    SlotState::NeedsAuth(required.challenge.clone())
+                } else {
+                    SlotState::Failed(format!("{error:#}"))
+                };
+            }
+        }
+        slot.ready.notify_all();
+    }
+    let mut state = lock(&slot.state);
+    loop {
+        match &*state {
+            SlotState::Connected(_) => return Ok(Arc::clone(&slot)),
+            SlotState::NeedsAuth(_) => return Err("MCP server requires sign-in".into()),
+            SlotState::Failed(error) => return Err(error.clone()),
+            SlotState::Connecting => {
+                state = slot
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+        }
+    }
+}
+
+fn establish(
+    server: &ServerConfig,
+    cwd: &Path,
+    data_dir: &Path,
+) -> anyhow::Result<ConnectedServer> {
+    let mut client = Client::connect(server, cwd, data_dir)?;
+    let tools = if client.has_tools_capability() {
+        client.list_tools(None)?
+    } else {
+        Vec::new()
+    };
+    let meta = ServerMeta {
+        tools,
+        instructions: client.instructions().map(str::to_owned),
+        server_info: client.server_info().map(str::to_owned),
+    };
+    Ok(ConnectedServer {
+        client: Mutex::new(client),
+        meta,
+    })
+}
+
+fn mark_needs_auth(slot: &Arc<ServerSlot>, challenge: OAuthChallenge) {
+    let mut state = lock(&slot.state);
+    *state = SlotState::NeedsAuth(challenge);
+    slot.ready.notify_all();
+}
+
+fn connected(slot: &Arc<ServerSlot>) -> Option<Arc<ConnectedServer>> {
+    let state = lock(&slot.state);
+    match &*state {
+        SlotState::Connected(connected) => Some(Arc::clone(connected)),
+        _ => None,
+    }
+}
+
+fn forget_server(name: &str) {
+    let prefix = format!("{name}\u{1f}");
+    let removed = {
+        let mut manager = lock(manager());
+        let keys = manager
+            .slots
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|key| manager.slots.remove(&key))
+            .collect::<Vec<_>>()
+    };
+    drop(removed);
+}
+
+fn forget_key(key: &str) {
+    let removed = {
+        let mut manager = lock(manager());
+        manager.slots.remove(key)
+    };
+    drop(removed);
+}
+
+/// Connect every enabled server in the background. Errors stay recorded on
+/// their server for `/mcp` to show.
+pub fn connect_all(data_dir: &Path, cwd: &Path) {
+    let loaded = load_config(data_dir, cwd);
+    std::thread::scope(|scope| {
+        for server in loaded.servers.iter().filter(|server| server.enabled) {
+            scope.spawn(move || {
+                let _ = connect_slot(server, cwd, data_dir);
+            });
+        }
+    });
+}
+
+/// Drop a server's connection and connect it again when enabled.
+pub fn reconnect(data_dir: &Path, cwd: &Path, name: &str) -> std::result::Result<(), String> {
+    let server = find_server(data_dir, cwd, name).map_err(|error| format!("{error:#}"))?;
+    forget_server(name);
+    if server.enabled {
+        connect_slot(&server, cwd, data_dir)?;
+    }
+    Ok(())
+}
+
+pub fn set_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
+    set_server_enabled(data_dir, cwd, name, enabled)?;
+    if !enabled {
+        forget_server(name);
+    }
+    Ok(())
+}
+
+pub fn set_exposure(
+    data_dir: &Path,
+    cwd: &Path,
+    name: &str,
+    exposure: Exposure,
+) -> anyhow::Result<()> {
+    set_server_exposure(data_dir, cwd, name, exposure)
+}
+
+pub fn cycle_exposure(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<Exposure> {
+    let server = find_server(data_dir, cwd, name)?;
+    let exposure = server.exposure.next();
+    set_server_exposure(data_dir, cwd, name, exposure)?;
+    Ok(exposure)
+}
+
+/// Remove stored OAuth credentials for a server.
+pub fn logout(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<bool> {
+    let server = find_server(data_dir, cwd, name)?;
+    let TransportConfig::Http { url, .. } = &server.transport else {
+        return Ok(false);
+    };
+    if !server.uses_oauth() {
+        return Ok(false);
+    }
+    let removed = self::oauth::remove_credentials(data_dir, name, url)?;
+    forget_server(name);
+    Ok(removed)
+}
+
+/// Snapshot of configured servers and their connections for the `/mcp` screen.
+pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
+    let loaded = load_config(data_dir, cwd);
+    let mut servers = Vec::with_capacity(loaded.servers.len());
+    for server in &loaded.servers {
+        let mut tools = Vec::new();
+        let mut state = StatusState::Disconnected;
+        let mut instructions = None;
+        let mut server_info = None;
+        if !server.enabled {
+            state = StatusState::Disabled;
+        } else {
+            let key = server_key(server, cwd);
+            if let Some(slot) = lookup_slot(&key) {
+                let guard = lock(&slot.state);
+                match &*guard {
+                    SlotState::Connecting => state = StatusState::Connecting,
+                    SlotState::NeedsAuth(challenge) => {
+                        state = StatusState::NeedsAuth(challenge.clone())
+                    }
+                    SlotState::Failed(error) => state = StatusState::Failed(error.clone()),
+                    SlotState::Connected(connected) => {
+                        state = StatusState::Connected;
+                        instructions = connected.meta.instructions.clone();
+                        server_info = connected.meta.server_info.clone();
+                        for tool in &connected.meta.tools {
+                            tools.push(ToolStatus {
+                                name: tool.name.clone(),
+                                exposed_name: tool.exposed_name.clone(),
+                                description: tool.description.clone(),
+                                exposure: server.effective_exposure(&tool.name),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        servers.push(ServerStatus {
+            name: server.name.clone(),
+            enabled: server.enabled,
+            source_path: server.source_path.clone(),
+            transport: server.transport.describe(),
+            description: server.description.clone(),
+            exposure: server.exposure,
+            oauth: server.uses_oauth(),
+            state,
+            instructions,
+            server_info,
+            tools,
+        });
+    }
+    Snapshot {
+        servers,
+        errors: loaded.errors,
+    }
+}
+
+/// Tool declarations for every enabled, reachable MCP tool.
+pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
+    let loaded = load_config(data_dir, cwd);
+    let enabled = loaded
+        .servers
+        .iter()
+        .filter(|server| server.enabled)
+        .collect::<Vec<_>>();
+    let slots = std::thread::scope(|scope| {
+        let handles = enabled
+            .iter()
+            .map(|server| scope.spawn(move || connect_slot(server, cwd, data_dir)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("MCP connection panicked".to_owned()))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut specs = Vec::new();
+    for (server, result) in enabled.into_iter().zip(slots) {
+        let Ok(slot) = result else {
+            continue;
+        };
+        let Some(connected) = connected(&slot) else {
+            continue;
+        };
+        for tool in &connected.meta.tools {
+            if !server.effective_exposure(&tool.name).is_reachable() {
+                continue;
+            }
+            let description = if tool.description.trim().is_empty() {
+                tool.name.clone()
+            } else {
+                tool.description.clone()
+            };
+            specs.push(ToolSpec {
+                name: tool.exposed_name.clone(),
+                description,
+                parameters: normalize_input_schema(&tool.input_schema),
+            });
+        }
+    }
+    specs
+}
+
+fn normalize_input_schema(schema: &Value) -> Value {
+    let mut object = schema.as_object().cloned().unwrap_or_default();
+    object.insert("type".into(), Value::String("object".into()));
+    if !object.get("properties").is_some_and(Value::is_object) {
+        object.insert("properties".into(), Value::Object(Default::default()));
+    }
+    Value::Object(object)
+}
+
+/// Execute one `mcp__<server>__<tool>` call.
+pub fn execute_tool(
+    exposed_name: &str,
+    arguments: &str,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> ToolResult {
+    let arguments = if arguments.trim().is_empty() {
+        Value::Object(Default::default())
+    } else {
+        match serde_json::from_str::<Value>(arguments) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                return ToolResult {
+                    output: format!("MCP tool {exposed_name}: invalid JSON arguments: {error}"),
+                    is_error: true,
+                };
+            }
+        }
+    };
+    let loaded = load_config(environment.data_dir, environment.cwd);
+    let mut target: Option<(ServerConfig, Arc<ServerSlot>, RemoteTool)> = None;
+
+    for server in loaded.servers.iter().filter(|server| server.enabled) {
+        let key = server_key(server, environment.cwd);
+        let Some(slot) = lookup_slot(&key) else {
+            continue;
+        };
+        let Some(connected) = connected(&slot) else {
+            continue;
+        };
+        if let Some(tool) = connected
+            .meta
+            .tools
+            .iter()
+            .find(|tool| tool.exposed_name == exposed_name)
+        {
+            target = Some((server.clone(), slot, tool.clone()));
+            break;
+        }
+    }
+    if target.is_none() {
+        for server in loaded.servers.iter().filter(|server| server.enabled) {
+            let Ok(slot) = connect_slot(server, environment.cwd, environment.data_dir) else {
+                continue;
+            };
+            let Some(connected) = connected(&slot) else {
+                continue;
+            };
+            if let Some(tool) = connected
+                .meta
+                .tools
+                .iter()
+                .find(|tool| tool.exposed_name == exposed_name)
+            {
+                target = Some((server.clone(), slot, tool.clone()));
+                break;
+            }
+        }
+    }
+    let Some((server, slot, tool)) = target else {
+        return ToolResult {
+            output: format!("Unknown MCP tool: {exposed_name}"),
+            is_error: true,
+        };
+    };
+    let Some(connected) = connected(&slot) else {
+        return ToolResult {
+            output: format!("MCP server {} is not connected", server.name),
+            is_error: true,
+        };
+    };
+    let result = {
+        let mut client = lock(&connected.client);
+        client.call_tool(&tool.name, arguments, cancelled)
+    };
+    match result {
+        Ok(result) => format_call_result(&result, environment.data_dir),
+        Err(error) => {
+            if let Some(required) = error.downcast_ref::<OAuthRequiredError>() {
+                mark_needs_auth(&slot, required.challenge.clone());
+                ToolResult {
+                    output: format!(
+                        "MCP server {} requires sign-in. Run /mcp to sign in.",
+                        server.name
+                    ),
+                    is_error: true,
+                }
+            } else {
+                let key = server_key(&server, environment.cwd);
+                // A dropped or timed-out connection is reconnected on a later turn.
+                forget_key(&key);
+                ToolResult {
+                    output: format!("MCP tool {exposed_name} failed: {error:#}"),
+                    is_error: true,
+                }
+            }
+        }
+    }
+}
+
+fn format_call_result(result: &Value, data_dir: &Path) -> ToolResult {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut pieces = Vec::new();
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        for block in content {
+            if let Some(text) = format_content_block(block, data_dir) {
+                pieces.push(text);
+            }
+        }
+    }
+    if pieces.is_empty()
+        && let Some(structured) = result.get("structuredContent")
+    {
+        pieces.push(
+            serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string()),
+        );
+    }
+    let output = pieces.join("\n");
+    let output = limit_output(output, data_dir);
+    ToolResult { output, is_error }
+}
+
+fn format_content_block(block: &Value, data_dir: &Path) -> Option<String> {
+    let kind = block.get("type").and_then(Value::as_str)?;
+    Some(match kind {
+        "text" => block
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "image" => format!(
+            "[image {} omitted]",
+            block
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown type")
+        ),
+        "audio" => format!(
+            "[audio {} omitted]",
+            block
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown type")
+        ),
+        "resource_link" => {
+            let uri = block.get("uri").and_then(Value::as_str).unwrap_or_default();
+            let name = block
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| block.get("name").and_then(Value::as_str))
+                .unwrap_or_default();
+            let details = [
+                block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                block.get("size").and_then(Value::as_u64).map(format_size),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let description = block
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|description| format!(": {description}"))
+                .unwrap_or_default();
+            let details = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join(", "))
+            };
+            format!("[Resource {uri} \"{name}\"{details}{description}]")
+        }
+        "resource" => {
+            let Some(resource) = block.get("resource") else {
+                return Some("[resource missing]".into());
+            };
+            let uri = resource
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mime = resource.get("mimeType").and_then(Value::as_str);
+            if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                text.to_owned()
+            } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                if mime.is_some_and(|mime| mime.starts_with("image/")) {
+                    format!("[image {uri} ({}) omitted]", mime.unwrap_or_default())
+                } else {
+                    match BASE64.decode(blob) {
+                        Ok(bytes) => {
+                            if mime.is_some_and(is_text_mime) {
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            } else {
+                                let path = save_binary(data_dir, &bytes, extension_of(uri));
+                                format!(
+                                    "[Binary resource {uri} ({}, {}) saved to {path}]",
+                                    mime.unwrap_or("unknown type"),
+                                    format_size(bytes.len() as u64),
+                                )
+                            }
+                        }
+                        Err(error) => {
+                            format!("[binary resource {uri} could not be decoded: {error}]")
+                        }
+                    }
+                }
+            } else {
+                format!("[binary resource {uri} omitted]")
+            }
+        }
+        other => format!("[unsupported MCP content {other}]"),
+    })
+}
+
+fn is_text_mime(mime: &str) -> bool {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn extension_of(uri: &str) -> &str {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let candidate = path.rsplit('/').next().unwrap_or(path);
+    if let Some(index) = candidate.rfind('.')
+        && candidate.len() - index - 1 <= 8
+        && candidate[index + 1..]
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    {
+        return &candidate[index..];
+    }
+    ".bin"
+}
+
+fn output_path(data_dir: &Path, extension: &str) -> std::path::PathBuf {
+    let counter = OUTPUT_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    data_dir.join("tool-output").join(format!(
+        "mcp-{}-{nanos}-{counter}{extension}",
+        std::process::id()
+    ))
+}
+
+fn save_output(data_dir: &Path, text: &str, extension: &str) -> Option<std::path::PathBuf> {
+    let path = output_path(data_dir, extension);
+    let parent = path.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let mut file = std::fs::File::create(&path).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
+fn save_binary(data_dir: &Path, bytes: &[u8], extension: &str) -> String {
+    let path = output_path(data_dir, extension);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(mut file) = std::fs::File::create(&path)
+        && file.write_all(bytes).is_ok()
+    {
+        return path.display().to_string();
+    }
+    "<could not save>".into()
+}
+
+fn limit_output(mut output: String, data_dir: &Path) -> String {
+    if output.len() <= MCP_OUTPUT_MAX_BYTES {
+        return output;
+    }
+    let total_bytes = output.len();
+    let half = MCP_OUTPUT_MAX_BYTES / 2;
+    let mut head_end = half;
+    while head_end > 0 && !output.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = output.len() - (MCP_OUTPUT_MAX_BYTES - half);
+    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let removed_chars = output[head_end..tail_start].chars().count();
+    let lines = output.split('\n').count() - usize::from(output.ends_with('\n'));
+    let path = save_output(data_dir, &output, ".txt");
+    let tail = output.split_off(tail_start);
+    output.truncate(head_end);
+    let where_text = path
+        .map(|path| {
+            format!(
+                "\n\n[Full output: {} (read it with offset/limit)]",
+                path.display()
+            )
+        })
+        .unwrap_or_else(|| "\n\n[Could not save the full output]".to_owned());
+    format!(
+        "Warning: truncated output (original token count: {})\nTotal output lines: {lines}\n\n{}…{} chars truncated…{}{}",
+        total_bytes.div_ceil(4),
+        output,
+        removed_chars,
+        tail,
+        where_text
+    )
+}
+
+/// Close every cached connection. Called when qw exits.
+pub fn shutdown() {
+    let removed = {
+        let mut manager = lock(manager());
+        manager
+            .slots
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect::<Vec<_>>()
+    };
+    drop(removed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    fn write_server_script(dir: &Path) -> PathBuf {
+        let path = dir.join("fake_mcp.py");
+        std::fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        response = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "1.0"},
+                "instructions": "Fake server instructions",
+            },
+        }
+        print(json.dumps(response), flush=True)
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        response = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo-text",
+                        "description": "Echo text back",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    },
+                    {
+                        "name": "sum",
+                        "description": "Add two numbers",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "number"},
+                                "b": {"type": "number"},
+                            },
+                        },
+                    },
+                ]
+            },
+        }
+        print(json.dumps(response), flush=True)
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name")
+        args = params.get("arguments", {})
+        if name == "echo-text":
+            result = {"content": [{"type": "text", "text": args.get("text", "")}]}
+        elif name == "sum":
+            result = {"content": [{"type": "text", "text": str(args.get("a", 0) + args.get("b", 0))}]}
+        else:
+            result = {"content": [{"type": "text", "text": "missing"}], "isError": True}
+        response = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+        print(json.dumps(response), flush=True)
+    elif "id" in msg:
+        response = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+        print(json.dumps(response), flush=True)
+"#,
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn connects_to_stdio_server_and_formats_tools() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let script = write_server_script(directory.path());
+        let config = json!({
+            "mcpServers": {
+                "fake": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()],
+                    "exposure": "direct"
+                }
+            }
+        });
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let before = snapshot(&data_dir, &cwd);
+        assert!(before.errors.is_empty(), "{:?}", before.errors);
+        assert_eq!(before.servers.len(), 1);
+        assert_eq!(before.servers[0].state, StatusState::Disconnected);
+
+        let specs = tool_specs(&data_dir, &cwd);
+        let names = specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"mcp__fake__echo_text"));
+        assert!(names.contains(&"mcp__fake__sum"));
+        let echo = specs
+            .iter()
+            .find(|spec| spec.name == "mcp__fake__echo_text")
+            .unwrap();
+        assert_eq!(echo.parameters["type"], "object");
+
+        let after = snapshot(&data_dir, &cwd);
+        assert_eq!(after.servers[0].state, StatusState::Connected);
+        assert_eq!(
+            after.servers[0].instructions.as_deref(),
+            Some("Fake server instructions")
+        );
+
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let result = execute_tool("mcp__fake__sum", r#"{"a": 2, "b": 3}"#, &environment, None);
+        assert_eq!(result.output, "5");
+        assert!(!result.is_error);
+
+        let result = execute_tool(
+            "mcp__fake__echo_text",
+            r#"{"text": "hello"}"#,
+            &environment,
+            None,
+        );
+        assert_eq!(result.output, "hello");
+
+        // Hidden tools are excluded from declarations but still listed in /mcp.
+        set_exposure(&data_dir, &cwd, "fake", Exposure::Hidden).unwrap();
+        assert!(tool_specs(&data_dir, &cwd).is_empty());
+        assert_eq!(snapshot(&data_dir, &cwd).servers[0].tools.len(), 2);
+
+        // Disabling removes the connection and hides the server in declarations.
+        set_enabled(&data_dir, &cwd, "fake", false).unwrap();
+        assert_eq!(
+            snapshot(&data_dir, &cwd).servers[0].state,
+            StatusState::Disabled
+        );
+    }
+
+    #[test]
+    fn http_server_supports_json_and_sse_responses() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let port_file = directory.path().join("port");
+        let script = directory.path().join("fake_http.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+session_id = "session-123"
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if self.path and self.headers.get("Mcp-Session-Id") is None and self.path:
+            self.send_header("Mcp-Session-Id", session_id)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        msg = json.loads(self.rfile.read(length) or b"{}")
+        method = msg.get("method")
+        if method == "initialize":
+            self.send_json({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake-http", "version": "1.0"},
+                },
+            })
+        elif method == "notifications/initialized":
+            body = b""
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif method == "tools/list":
+            self.send_json({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "tools": [{
+                        "name": "echo",
+                        "description": "Echo over HTTP",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                        },
+                    }]
+                },
+            })
+        elif method == "tools/call":
+            if self.headers.get("Mcp-Session-Id") != session_id:
+                body = b"missing session"
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            text = msg.get("params", {}).get("arguments", {}).get("text", "")
+            payload = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"content": [{"type": "text", "text": text}]},
+            })
+            body = ("event: message\ndata: " + payload + "\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_json({"jsonrpc": "2.0", "id": msg.get("id"), "result": {}})
+    def do_DELETE(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&port_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut port = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&port_file)
+                && let Ok(value) = text.trim().parse::<u16>()
+            {
+                port = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let port = port.expect("fake HTTP server did not start");
+
+        let config = json!({
+            "mcpServers": {
+                "web": {
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "exposure": "direct"
+                }
+            }
+        });
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let specs = tool_specs(&data_dir, &cwd);
+        assert!(specs.iter().any(|spec| spec.name == "mcp__web__echo"));
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let result = execute_tool(
+            "mcp__web__echo",
+            r#"{"text": "over http"}"#,
+            &environment,
+            None,
+        );
+        assert_eq!(result.output, "over http");
+        assert!(!result.is_error);
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn stateless_http_protocol_uses_discover_meta_input_requests_and_headers() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let port_file = directory.path().join("port");
+        let script = directory.path().join("fake_stateless.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+seen_initialize = False
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        global seen_initialize
+        length = int(self.headers.get("Content-Length", "0"))
+        msg = json.loads(self.rfile.read(length) or b"{}")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        meta = params.get("_meta") or {}
+        def ok(result):
+            self.send_json({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        if method == "initialize":
+            seen_initialize = True
+            self.send_json({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32601, "message": "initialize not supported"},
+            })
+            return
+        if method == "server/discover":
+            assert meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28", meta
+            ok({
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "instructions": "stateless instructions",
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "fake-stateless", "version": "1.0"}},
+            })
+            return
+        if method == "tools/list":
+            assert meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28", meta
+            assert self.headers.get("Mcp-Method") == "tools/list"
+            ok({"tools": [
+                {
+                    "name": "lookup",
+                    "description": "Lookup with header",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string", "x-mcp-header": "X-Query"}},
+                    },
+                },
+                {
+                    "name": "broken",
+                    "description": "Invalid header annotation",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"x": {"type": "object", "x-mcp-header": "X-Bad"}},
+                    },
+                },
+            ]})
+            return
+        if method == "tools/call":
+            assert self.headers.get("Mcp-Method") == "tools/call"
+            assert self.headers.get("Mcp-Name") == "lookup"
+            assert self.headers.get("Mcp-Param-X-Query") == "needle", self.headers.get("Mcp-Param-X-Query")
+            if "inputResponses" not in params:
+                ok({
+                    "resultType": "input_required",
+                    "inputRequests": {"r1": {"method": "roots/list"}},
+                    "requestState": "state-1",
+                })
+            else:
+                assert params.get("requestState") == "state-1", params
+                roots = params["inputResponses"]["r1"]["roots"]
+                assert roots and roots[0]["uri"].startswith("file://"), roots
+                ok({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": "found needle"}],
+                })
+            return
+        ok({})
+    def do_DELETE(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&port_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut port = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&port_file)
+                && let Ok(value) = text.trim().parse::<u16>()
+            {
+                port = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let port = port.expect("fake stateless server did not start");
+        let config = json!({
+            "mcpServers": {
+                "stateless": {
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "exposure": "direct"
+                }
+            }
+        });
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let specs = tool_specs(&data_dir, &cwd);
+        let names = specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["mcp__stateless__lookup"]);
+        let snapshot = snapshot(&data_dir, &cwd);
+        assert_eq!(snapshot.servers[0].state, StatusState::Connected);
+        assert_eq!(
+            snapshot.servers[0].instructions.as_deref(),
+            Some("stateless instructions")
+        );
+        assert_eq!(
+            snapshot.servers[0].server_info.as_deref(),
+            Some("fake-stateless 1.0")
+        );
+
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let result = execute_tool(
+            "mcp__stateless__lookup",
+            r#"{"q": "needle"}"#,
+            &environment,
+            None,
+        );
+        assert_eq!(result.output, "found needle");
+        assert!(!result.is_error);
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn oauth_sign_in_refresh_and_logout_round_trip() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let port_file = directory.path().join("port");
+        let script = directory.path().join("fake_oauth.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+port_holder = {}
+
+def base():
+    return f"http://127.0.0.1:{port_holder['port']}"
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/.well-known/oauth-protected-resource/mcp":
+            self.send_json({
+                "resource": base() + "/mcp",
+                "authorization_servers": [base()],
+                "scopes_supported": ["mcp:tools"],
+            })
+        elif self.path == "/.well-known/oauth-authorization-server":
+            self.send_json({
+                "issuer": base(),
+                "authorization_endpoint": base() + "/authorize",
+                "token_endpoint": base() + "/token",
+                "registration_endpoint": base() + "/register",
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["mcp:tools"],
+            })
+        else:
+            self.send_json({"error": "not found"}, 404)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        if self.path == "/register":
+            body = json.loads(raw or b"{}")
+            self.send_json({"client_id": "client-1", "redirect_uris": body.get("redirect_uris", [])})
+            return
+        if self.path == "/token":
+            form = urllib.parse.parse_qs(raw.decode())
+            grant = form.get("grant_type", [""])[0]
+            if grant == "authorization_code":
+                assert form.get("code_verifier", [""])[0], form
+                self.send_json({
+                    "access_token": "access-1",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-1",
+                    "scope": "mcp:tools",
+                })
+            elif grant == "refresh_token":
+                self.send_json({
+                    "access_token": "access-2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-2",
+                    "scope": "mcp:tools",
+                })
+            else:
+                self.send_json({"error": "unsupported_grant_type"}, 400)
+            return
+        if self.path == "/mcp":
+            if self.headers.get("Authorization") != "Bearer access-2":
+                body = b"unauthorized"
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    'Bearer resource_metadata="' + base() + '/.well-known/oauth-protected-resource/mcp", scope="mcp:tools"',
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            msg = json.loads(raw or b"{}")
+            method = msg.get("method")
+            if method == "initialize":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake-oauth", "version": "1.0"},
+                    },
+                })
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif method == "tools/list":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"tools": [{
+                        "name": "ping",
+                        "description": "Ping",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }]},
+                })
+            elif method == "tools/call":
+                self.send_json({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"content": [{"type": "text", "text": "pong"}]},
+                })
+            else:
+                self.send_json({"jsonrpc": "2.0", "id": msg.get("id"), "result": {}})
+            return
+        self.send_json({"error": "not found"}, 404)
+    def do_DELETE(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port_holder["port"] = server.server_address[1]
+with open(port_file, "w") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&port_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut port = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&port_file)
+                && let Ok(value) = text.trim().parse::<u16>()
+            {
+                port = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let port = port.expect("fake OAuth server did not start");
+        let config = json!({
+            "mcpServers": {
+                "remote": {
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "exposure": "direct"
+                }
+            }
+        });
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        // The first connection hits 401 and records that sign-in is needed.
+        assert!(tool_specs(&data_dir, &cwd).is_empty());
+        let before = snapshot(&data_dir, &cwd);
+        assert!(before.servers[0].oauth);
+        let StatusState::NeedsAuth(challenge) = &before.servers[0].state else {
+            panic!("expected needs-auth, got {:?}", before.servers[0].state);
+        };
+        assert!(
+            challenge
+                .resource_metadata_url
+                .as_deref()
+                .is_some_and(|url| url.ends_with("/.well-known/oauth-protected-resource/mcp"))
+        );
+
+        let challenge = challenge.clone();
+        let server_config = find_server(&data_dir, &cwd, "remote").unwrap();
+        let control = Arc::new(Mutex::new(oauth::SignInControl::default()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_control = Arc::clone(&control);
+        let worker_data = data_dir.clone();
+        let handle = std::thread::spawn(move || {
+            oauth::run_sign_in(
+                &worker_data,
+                &server_config,
+                Some(challenge),
+                oauth::SignInOptions {
+                    open_browser: false,
+                },
+                worker_control,
+                sender,
+            );
+        });
+        let authorization_url = match receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("authorization URL event")
+        {
+            oauth::SignInEvent::AuthorizationUrl(url) => url,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        let url = url::Url::parse(&authorization_url).unwrap();
+        let params = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let state = params.get("state").cloned().unwrap();
+        let redirect_uri = params.get("redirect_uri").cloned().unwrap();
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("client-1")
+        );
+        assert_eq!(params.get("scope").map(String::as_str), Some("mcp:tools"));
+        {
+            let mut control = control.lock().unwrap();
+            control.pasted_redirect = Some(format!("{redirect_uri}?code=test-code&state={state}"));
+        }
+        match receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sign-in finished event")
+        {
+            oauth::SignInEvent::Finished(result) => {
+                assert!(result.is_ok(), "sign-in failed: {result:?}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        handle.join().unwrap();
+        reconnect(&data_dir, &cwd, "remote").unwrap();
+
+        // Connecting uses the stored access token, gets a 401 and refreshes it to access-2.
+        let specs = tool_specs(&data_dir, &cwd);
+        assert!(specs.iter().any(|spec| spec.name == "mcp__remote__ping"));
+        let connected = snapshot(&data_dir, &cwd);
+        assert_eq!(connected.servers[0].state, StatusState::Connected);
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+        };
+        let result = execute_tool("mcp__remote__ping", "{}", &environment, None);
+        assert_eq!(result.output, "pong");
+        assert!(!result.is_error);
+
+        let auth_text = std::fs::read_to_string(data_dir.join("mcp-auth.json")).unwrap();
+        let auth: Value = serde_json::from_str(&auth_text).unwrap();
+        let state = auth
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(state["tokens"]["access_token"], "access-2");
+        assert_eq!(state["tokens"]["refresh_token"], "refresh-2");
+
+        assert!(logout(&data_dir, &cwd, "remote").unwrap());
+        assert!(!logout(&data_dir, &cwd, "remote").unwrap());
+        assert!(tool_specs(&data_dir, &cwd).is_empty());
+        let after_logout = snapshot(&data_dir, &cwd);
+        assert!(matches!(
+            after_logout.servers[0].state,
+            StatusState::NeedsAuth(_)
+        ));
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

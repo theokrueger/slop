@@ -506,11 +506,20 @@ impl Session {
             .or_else(|| self.projects.first().map(|project| project.id));
         let focus = project.and_then(|id| {
             let project = self.project(id)?;
-            view.focus
-                .filter(|pane| {
+            if project.monocle {
+                // Monocle displays the project's shared focus, so input must
+                // resolve to that pane too, even for a client with a stale
+                // private focus from before monocle was enabled.
+                project.focus.filter(|pane| {
                     project.panes.contains_key(pane) || project.selectors.contains_key(pane)
                 })
-                .or(project.focus)
+            } else {
+                view.focus
+                    .filter(|pane| {
+                        project.panes.contains_key(pane) || project.selectors.contains_key(pane)
+                    })
+                    .or(project.focus)
+            }
         });
         View { project, focus }
     }
@@ -571,6 +580,10 @@ impl Session {
         &self.config.shell
     }
 
+    pub fn appearance(&self) -> Appearance {
+        self.config.appearance
+    }
+
     pub fn switch_project(&mut self, id: ProjectId) -> bool {
         if self.project(id).is_none() {
             return false;
@@ -588,17 +601,6 @@ impl Session {
         self.split_focused_in(&mut view, direction, integration)
     }
 
-    /// Splits the focused pane and opens `path` with an editor integration.
-    pub fn split_focused_with_file(
-        &mut self,
-        direction: Direction,
-        integration: PaneIntegration,
-        path: &Path,
-    ) -> Option<PaneId> {
-        let mut view = self.default_view();
-        self.split_focused_with_file_in(&mut view, direction, integration, path)
-    }
-
     pub fn split_focused_in(
         &mut self,
         view: &mut View,
@@ -606,17 +608,6 @@ impl Session {
         integration: PaneIntegration,
     ) -> Option<PaneId> {
         self.split_focused_config_in(view, direction, integration.create())
-    }
-
-    /// Splits the pane focused by `view` and opens `path` with an editor.
-    pub fn split_focused_with_file_in(
-        &mut self,
-        view: &mut View,
-        direction: Direction,
-        integration: PaneIntegration,
-        path: &Path,
-    ) -> Option<PaneId> {
-        self.split_focused_config_in(view, direction, integration.edit_file(path)?)
     }
 
     fn split_focused_config_in(
@@ -1579,6 +1570,13 @@ mod tests {
         assert!(session.focus_pane_in(&mut other, first_leaf));
         assert_eq!(session.resolve(&one).focus, one_focus);
         assert_eq!(session.resolve(&other).focus, Some(first_leaf));
+
+        // Monocle is project-wide: a client cannot type into its hidden,
+        // privately focused pane while another pane is on screen.
+        assert!(session.toggle_monocle_in(&one));
+        assert_eq!(session.resolve(&one).focus, one_focus);
+        assert_eq!(session.resolve(&other).focus, one_focus);
+        assert_eq!(session.view_pane(&other).unwrap().id(), one_focus.unwrap());
         session.shutdown();
     }
 

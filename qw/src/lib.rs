@@ -12,6 +12,7 @@ pub mod external_editor;
 pub mod goal;
 pub mod harness;
 pub mod highlight;
+pub mod mcp;
 pub mod menu;
 pub mod providers;
 pub mod runtime;

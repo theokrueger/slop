@@ -1,7 +1,12 @@
 use std::{
-    fs, io,
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,15 +32,31 @@ const FINE_HORIZON: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 const FINE_BUCKET: u64 = 5 * 60 * 1000;
 const COARSE_BUCKET: u64 = 60 * 60 * 1000;
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
+const LEGACY_STATE_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Sample {
     /// Unix timestamp in milliseconds. Wall-clock rather than `Instant` so the
     /// history can be reloaded after a restart.
     at: u64,
-    rx: u64,
-    tx: u64,
+    // Wider than Transfer so windows still work after lifetime has saturated.
+    // In version 1 these same fields held raw aggregate counters.
+    #[serde(rename = "rx")]
+    cumulative_rx: u128,
+    #[serde(rename = "tx")]
+    cumulative_tx: u128,
+}
+
+impl Sample {
+    fn advance(self, at: u64, delta: Transfer) -> Self {
+        Self {
+            // Keep the timeline monotonic if the wall clock steps backwards.
+            at: at.max(self.at),
+            cumulative_rx: self.cumulative_rx.saturating_add(u128::from(delta.rx)),
+            cumulative_tx: self.cumulative_tx.saturating_add(u128::from(delta.tx)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -49,6 +70,29 @@ pub struct Rate {
 pub struct Transfer {
     pub rx: u64,
     pub tx: u64,
+}
+
+impl Transfer {
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            rx: self.rx.saturating_add(other.rx),
+            tx: self.tx.saturating_add(other.tx),
+        }
+    }
+
+    fn from_wide(rx: u128, tx: u128) -> Self {
+        Self {
+            rx: rx.try_into().unwrap_or(u64::MAX),
+            tx: tx.try_into().unwrap_or(u64::MAX),
+        }
+    }
+
+    fn since_raw(self, previous: Self) -> Self {
+        Self {
+            rx: counter_delta(previous.rx, self.rx),
+            tx: counter_delta(previous.tx, self.tx),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,12 +115,40 @@ pub struct NetworkHistory {
 #[derive(Debug)]
 struct History {
     samples: Vec<Sample>,
+    raw_baseline: Option<RawCounters>,
     /// Everything transferred since the history was created, including traffic
     /// seen by earlier runs of the process. Saved alongside the samples.
     lifetime: Transfer,
     max_age: Duration,
     path: Option<PathBuf>,
     dirty: bool,
+}
+
+type InterfaceCounters = BTreeMap<String, Transfer>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawCounters {
+    Aggregate(Transfer),
+    Interfaces(InterfaceCounters),
+}
+
+impl RawCounters {
+    fn since(&self, previous: Option<&Self>) -> Transfer {
+        match (self, previous) {
+            (Self::Aggregate(current), Some(Self::Aggregate(previous))) => {
+                current.since_raw(*previous)
+            }
+            (Self::Interfaces(current), Some(Self::Interfaces(previous))) => current
+                .iter()
+                // New and returning names start at their current totals, not zero.
+                .filter_map(|(name, total)| previous.get(name).map(|old| total.since_raw(*old)))
+                .fold(Transfer::default(), Transfer::saturating_add),
+            // A legacy aggregate can't be split reliably into interface baselines.
+            // Record a fresh baseline without guessing the transfer in that gap.
+            _ => Transfer::default(),
+        }
+    }
 }
 
 /// On-disk form of the history.
@@ -87,6 +159,8 @@ struct Saved {
     lifetime: Transfer,
     #[serde(default)]
     samples: Vec<Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_baseline: Option<RawCounters>,
 }
 
 impl NetworkHistory {
@@ -114,6 +188,8 @@ impl NetworkHistory {
         }
     }
 
+    /// Record raw aggregate counters. The sampler uses per-interface counters
+    /// instead so it can distinguish counter resets from membership changes.
     pub fn push(&self, rx: u64, tx: u64) {
         self.push_at(now_ms(), rx, tx);
     }
@@ -122,7 +198,10 @@ impl NetworkHistory {
         let history = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let samples = &history.samples;
         let Some(latest) = samples.last().copied() else {
-            return Snapshot::default();
+            return Snapshot {
+                all_time: history.lifetime,
+                ..Snapshot::default()
+            };
         };
 
         let now_rate = if samples.len() >= 2 {
@@ -167,6 +246,7 @@ impl NetworkHistory {
             version: STATE_VERSION,
             lifetime: history.lifetime,
             samples: history.samples.clone(),
+            raw_baseline: history.raw_baseline.clone(),
         };
         write_atomic(&path, &saved)?;
         history.dirty = false;
@@ -174,18 +254,23 @@ impl NetworkHistory {
     }
 
     fn push_at(&self, at: u64, rx: u64, tx: u64) {
+        self.record_at(at, RawCounters::Aggregate(Transfer { rx, tx }));
+    }
+
+    fn record_at(&self, at: u64, raw: RawCounters) {
         let mut history = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep the timeline monotonic if the wall clock steps backwards.
-        let at = history.samples.last().map_or(at, |last| at.max(last.at));
-        let sample = Sample { at, rx, tx };
-        if let Some(last) = history.samples.last().copied() {
-            let delta = transfer_between(&last, &sample);
-            history.lifetime.rx = history.lifetime.rx.saturating_add(delta.rx);
-            history.lifetime.tx = history.lifetime.tx.saturating_add(delta.tx);
-        }
+        let delta = raw.since(history.raw_baseline.as_ref());
+        let sample = history
+            .samples
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .advance(at, delta);
         history.samples.push(sample);
+        history.raw_baseline = Some(raw);
+        history.lifetime = history.lifetime.saturating_add(delta);
         history.dirty = true;
-        history.prune(at);
+        history.prune(sample.at);
     }
 }
 
@@ -193,6 +278,7 @@ impl History {
     fn new(max_age: Duration, path: Option<PathBuf>) -> Self {
         Self {
             samples: Vec::new(),
+            raw_baseline: None,
             lifetime: Transfer::default(),
             max_age,
             path,
@@ -201,16 +287,31 @@ impl History {
     }
 
     fn restore(&mut self, saved: Saved) {
-        if saved.version != STATE_VERSION {
-            tracing::warn!(
-                version = saved.version,
-                "ignoring network history with an unknown version"
-            );
-            return;
-        }
         let mut samples = saved.samples;
         samples.sort_by_key(|sample| sample.at);
-        samples.dedup_by_key(|sample| sample.at);
+        self.raw_baseline = match saved.version {
+            STATE_VERSION => saved.raw_baseline,
+            LEGACY_STATE_VERSION => {
+                // V1 retained only raw aggregate samples. Replay the deltas still
+                // visible, but keep the saved lifetime (which includes old traffic
+                // and resets no longer visible after compaction) unchanged.
+                let mut previous = None;
+                let mut cumulative = Sample::default();
+                for sample in &mut samples {
+                    let raw = Transfer::from_wide(sample.cumulative_rx, sample.cumulative_tx);
+                    let delta = previous.map_or(Transfer::default(), |old| raw.since_raw(old));
+                    cumulative = cumulative.advance(sample.at, delta);
+                    *sample = cumulative;
+                    previous = Some(raw);
+                }
+                self.dirty = true;
+                previous.map(RawCounters::Aggregate)
+            }
+            version => {
+                tracing::warn!(version, "ignoring network history with an unknown version");
+                return;
+            }
+        };
         self.samples = samples;
         self.lifetime = saved.lifetime;
     }
@@ -278,15 +379,15 @@ fn rate_between(a: &Sample, b: &Sample) -> Rate {
 }
 
 fn transfer_between(a: &Sample, b: &Sample) -> Transfer {
-    Transfer {
-        rx: delta(a.rx, b.rx),
-        tx: delta(a.tx, b.tx),
-    }
+    Transfer::from_wide(
+        b.cumulative_rx.saturating_sub(a.cumulative_rx),
+        b.cumulative_tx.saturating_sub(a.cumulative_tx),
+    )
 }
 
 /// Counters can reset when an interface is recreated or the host reboots; treat
 /// a decrease as a fresh counter rather than underflowing.
-fn delta(old: u64, new: u64) -> u64 {
+fn counter_delta(old: u64, new: u64) -> u64 {
     if new >= old { new - old } else { new }
 }
 
@@ -308,15 +409,36 @@ fn load(path: &Path) -> io::Result<Saved> {
 
 fn write_atomic(path: &Path, saved: &Saved) -> io::Result<()> {
     let yaml = serde_yaml_ng::to_string(saved).map_err(io::Error::other)?;
-    if let Some(parent) = path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".rpanel-network-{}-{id}.tmp", std::process::id()));
+        if tmp.file_name() == path.file_name() {
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(yaml.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, yaml)?;
-    fs::rename(&tmp, path)
+    result
 }
 
 /// Sample network counters in the background. The first sample is taken
@@ -328,8 +450,10 @@ pub fn spawn_sampler(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut networks = Networks::new_with_refreshed_list();
-        let (rx, tx) = totals(&networks);
-        history.push(rx, tx);
+        history.record_at(
+            now_ms(),
+            RawCounters::Interfaces(interface_totals(&networks)),
+        );
 
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -339,8 +463,10 @@ pub fn spawn_sampler(
         loop {
             ticker.tick().await;
             networks.refresh(true);
-            let (rx, tx) = totals(&networks);
-            history.push(rx, tx);
+            history.record_at(
+                now_ms(),
+                RawCounters::Interfaces(interface_totals(&networks)),
+            );
             if saved_at.elapsed() >= SAVE_INTERVAL {
                 save(&history);
                 saved_at = Instant::now();
@@ -357,16 +483,20 @@ pub fn save(history: &NetworkHistory) {
     }
 }
 
-fn totals(networks: &Networks) -> (u64, u64) {
+fn interface_totals(networks: &Networks) -> InterfaceCounters {
     networks
         .iter()
         .filter(|(name, _)| !is_loopback(name))
-        .fold((0, 0), |(rx, tx), (_, data)| {
+        .map(|(name, data)| {
             (
-                rx.saturating_add(data.total_received()),
-                tx.saturating_add(data.total_transmitted()),
+                name.clone(),
+                Transfer {
+                    rx: data.total_received(),
+                    tx: data.total_transmitted(),
+                },
             )
         })
+        .collect()
 }
 
 fn is_loopback(name: &str) -> bool {
@@ -386,6 +516,14 @@ mod tests {
             std::env::temp_dir().join(format!("rpanel-net-{}-{name}.yaml", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    fn push_interfaces(history: &NetworkHistory, at: u64, totals: &[(&str, u64, u64)]) {
+        let counters = totals
+            .iter()
+            .map(|&(name, rx, tx)| (name.to_owned(), Transfer { rx, tx }))
+            .collect();
+        history.record_at(at, RawCounters::Interfaces(counters));
     }
 
     #[test]
@@ -430,6 +568,25 @@ mod tests {
         let stats = history.snapshot();
         assert_eq!(stats.now, Rate { rx: 50.0, tx: 50.0 });
         assert_eq!(stats.all_time, Transfer { rx: 500, tx: 500 });
+    }
+
+    #[test]
+    fn windows_sum_multiple_resets_without_including_older_traffic() {
+        let history = NetworkHistory::new(RETENTION);
+        let now = now_ms() + 1_000;
+        history.push_at(ago(now, 600), 800, 300);
+        history.push_at(ago(now, 360), 1_000, 400);
+        history.push_at(ago(now, 40), 1_300, 90);
+        history.push_at(ago(now, 30), 80, 100);
+        history.push_at(ago(now, 20), 110, 120);
+        history.push_at(ago(now, 10), 30, 50);
+        history.push_at(now, 90, 70);
+
+        let stats = history.snapshot();
+        assert_eq!(stats.now, Rate { rx: 6.0, tx: 2.0 });
+        assert_eq!(stats.five_min, Transfer { rx: 500, tx: 190 });
+        assert_eq!(stats.hour, Transfer { rx: 700, tx: 290 });
+        assert_eq!(stats.all_time, stats.hour);
     }
 
     #[test]
@@ -531,6 +688,163 @@ mod tests {
     }
 
     #[test]
+    fn recent_windows_outlive_lifetime_saturation() {
+        let path = temp_path("saturation");
+        let now = now_ms();
+        let history = NetworkHistory::with_state(RETENTION, path.clone());
+        history.push_at(ago(now, 620), 0, 0);
+        history.push_at(ago(now, 610), u64::MAX, u64::MAX);
+        history.push_at(ago(now, 600), 100, 200);
+        history.save().unwrap();
+
+        let restored = NetworkHistory::with_state(RETENTION, path.clone());
+        restored.push_at(ago(now, 10), 120, 220);
+        restored.push_at(now, 140, 250);
+        let stats = restored.snapshot();
+        assert_eq!(stats.now, Rate { rx: 2.0, tx: 3.0 });
+        assert_eq!(stats.five_min, Transfer { rx: 40, tx: 50 });
+        assert_eq!(
+            stats.hour,
+            Transfer {
+                rx: u64::MAX,
+                tx: u64::MAX
+            }
+        );
+        assert_eq!(stats.all_time, stats.hour);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn joining_and_leaving_interfaces_do_not_recount_traffic() {
+        let path = temp_path("interfaces");
+        let now = now_ms();
+        let history = NetworkHistory::with_state(RETENTION, path.clone());
+
+        push_interfaces(&history, ago(now, 50), &[("eth0", 100, 200)]);
+        push_interfaces(
+            &history,
+            ago(now, 40),
+            &[("eth0", 120, 240), ("eth1", 8_000, 9_000)],
+        );
+        push_interfaces(
+            &history,
+            ago(now, 30),
+            &[("eth0", 150, 300), ("eth1", 8_020, 9_030)],
+        );
+        push_interfaces(&history, ago(now, 20), &[("eth0", 180, 350)]);
+        push_interfaces(
+            &history,
+            ago(now, 10),
+            &[("eth0", 190, 390), ("eth1", 8_500, 9_900)],
+        );
+        push_interfaces(&history, now, &[("eth0", 3, 410), ("eth1", 8_510, 20)]);
+
+        let stats = history.snapshot();
+        assert_eq!(stats.now, Rate { rx: 1.3, tx: 4.0 });
+        assert_eq!(stats.five_min, Transfer { rx: 123, tx: 260 });
+        assert_eq!(stats.all_time, stats.five_min);
+        history.save().unwrap();
+
+        let restored = NetworkHistory::with_state(RETENTION, path.clone());
+        push_interfaces(
+            &restored,
+            now + 10_000,
+            &[("eth0", 8, 420), ("eth2", 20_000, 20_000)],
+        );
+        let stats = restored.snapshot();
+        assert_eq!(stats.now, Rate { rx: 0.5, tx: 1.0 });
+        assert_eq!(stats.all_time, Transfer { rx: 128, tx: 270 });
+        assert_eq!(stats.five_min, stats.all_time);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn migrates_v1_history_and_rebaselines_the_first_interface_poll() {
+        let path = temp_path("migration");
+        let now = now_ms();
+        fs::write(
+            &path,
+            format!(
+                "version: 1\nlifetime: {{rx: 10000, tx: 20000}}\nsamples:\n\
+                 - {{at: {}, rx: 1000, tx: 2000}}\n\
+                 - {{at: {}, rx: 1200, tx: 2300}}\n\
+                 - {{at: {}, rx: 100, tx: 200}}\n\
+                 - {{at: {}, rx: 180, tx: 260}}\n",
+                ago(now, 40),
+                ago(now, 30),
+                ago(now, 20),
+                ago(now, 10),
+            ),
+        )
+        .unwrap();
+
+        let history = NetworkHistory::with_state(RETENTION, path.clone());
+        let migrated = history.snapshot();
+        assert_eq!(migrated.five_min, Transfer { rx: 380, tx: 560 });
+        assert_eq!(
+            migrated.all_time,
+            Transfer {
+                rx: 10_000,
+                tx: 20_000
+            }
+        );
+        history.save().unwrap();
+        assert_eq!(load(&path).unwrap().version, STATE_VERSION);
+
+        let restored = NetworkHistory::with_state(RETENTION, path.clone());
+        push_interfaces(&restored, now, &[("eth0", 2_000, 3_000)]);
+        let stats = restored.snapshot();
+        assert_eq!(stats.now, Rate::default());
+        assert_eq!(stats.five_min, migrated.five_min);
+        assert_eq!(stats.all_time, migrated.all_time);
+
+        push_interfaces(&restored, now + 10_000, &[("eth0", 2_100, 3_150)]);
+        let stats = restored.snapshot();
+        assert_eq!(stats.five_min, Transfer { rx: 480, tx: 710 });
+        assert_eq!(
+            stats.all_time,
+            Transfer {
+                rx: 10_100,
+                tx: 20_150
+            }
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn atomic_save_leaves_the_old_tmp_sibling_untouched() {
+        let path = temp_path("atomic");
+        let sibling = path.with_extension("tmp");
+        fs::write(&sibling, "unrelated content").unwrap();
+        let history = NetworkHistory::with_state(RETENTION, path.clone());
+        history.push(1, 1);
+        history.save().unwrap();
+
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "unrelated content");
+        assert_eq!(load(&path).unwrap().version, STATE_VERSION);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(sibling).unwrap();
+    }
+
+    #[test]
+    fn atomic_save_cleans_up_after_rename_fails() {
+        let dir = temp_path("failed-rename");
+        let path = dir.join("network.yaml");
+        fs::create_dir_all(&path).unwrap();
+        let history = NetworkHistory::with_state(RETENTION, path.clone());
+        history.push(1, 1);
+        assert!(history.save().is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // The unsuccessful write left history dirty and can be retried.
+        fs::remove_dir(&path).unwrap();
+        history.save().unwrap();
+        assert_eq!(load(&path).unwrap().version, STATE_VERSION);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn save_without_a_path_is_a_noop() {
         let history = NetworkHistory::new(MONTH);
         history.push_at(now_ms(), 1, 1);
@@ -545,9 +859,10 @@ mod tests {
             lifetime: Transfer { rx: 9, tx: 9 },
             samples: vec![Sample {
                 at: now_ms(),
-                rx: 9,
-                tx: 9,
+                cumulative_rx: 9,
+                cumulative_tx: 9,
             }],
+            raw_baseline: None,
         };
         write_atomic(&path, &invalid).unwrap();
 
@@ -557,6 +872,30 @@ mod tests {
         assert_eq!(stats.now, Rate::default());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compaction_preserves_transfer_across_resets_inside_a_bucket() {
+        let history = NetworkHistory::new(RETENTION);
+        let now = (now_ms() / COARSE_BUCKET + 1) * COARSE_BUCKET;
+        let bucket = ago(now, 4 * 24 * 60 * 60);
+        history.push_at(ago(bucket, 1), 1_000, 2_000);
+        history.push_at(bucket + 10_000, 1_300, 2_400);
+        history.push_at(bucket + 20_000, 100, 120);
+        history.push_at(bucket + 30_000, 700, 850);
+        history.push_at(bucket + 40_000, 40, 50);
+        history.push_at(now, 120, 180);
+
+        assert_eq!(history.inner.lock().unwrap().samples.len(), 3);
+        let stats = history.snapshot();
+        assert_eq!(
+            stats.month,
+            Transfer {
+                rx: 1_120,
+                tx: 1_430
+            }
+        );
+        assert_eq!(stats.month, stats.all_time);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 # rpanel example configuration.
-# Copy to ~/.config/rpanel.yaml (or pass --config).
+# Copy to $XDG_CONFIG_HOME/rpanel.yaml (usually ~/.config/rpanel.yaml),
+# or pass --config.
 
 server:
   # Append logs here. Omit to log to stdout.
@@ -17,7 +18,7 @@ server:
 
 panel:
   enable: true
-  # Reload the page every N seconds. 0 disables automatic refresh.
+  # Reload when status is shown. 0 disables automatic refresh.
   refresh_seconds: 10
   status:
     storage: true
@@ -46,7 +47,7 @@ groups:
     # src="/x") and CSS url(/x) to this group's prefix, for upstreams without a
     # base path. JavaScript and JSON are left untouched.
     # rewrite: true
-    # Forward Origin/Referer unchanged for apps that validate them against
+    # Keep the public Origin/Referer for apps that validate them against
     # X-Forwarded-Host (reverse-proxy aware, e.g. qBittorrent).
     # preserve_origin: true
     # Keep this group's cookies under rp_<prefix>_<name>, so another app on the

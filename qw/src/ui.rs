@@ -7,10 +7,11 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, BranchView, ProviderView, SessionView};
+use crate::app::{App, BranchView, McpView, ProviderView, SessionView};
 use crate::chat::{ChatItem, ChatLog, ChatSelection};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::{SPINNER_FRAMES, SessionState, Status};
+use crate::mcp::StatusState;
 use crate::menu::Menu;
 use crate::theme::Theme;
 use crate::tree::{FlatTreeEntry, TreeEntryKind, TreeView};
@@ -30,6 +31,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     // stay visible for context.
     let modal = app.tree_view.is_some()
         || app.provider_view.is_some()
+        || app.mcp_view.is_some()
         || app.session_view.is_some()
         || app.branch_view.is_some();
 
@@ -93,6 +95,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
             draw_tree(frame, chat_area, view, theme);
         } else if let Some(view) = &app.provider_view {
             draw_providers(frame, chat_area, view, theme);
+        } else if let Some(view) = &mut app.mcp_view {
+            draw_mcp(frame, chat_area, view, theme);
         } else if let Some(view) = &app.session_view {
             draw_sessions(frame, chat_area, view, app.session.file(), theme);
         } else if let Some(view) = &app.branch_view {
@@ -448,6 +452,376 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
                 ..area
             },
         );
+    }
+}
+
+fn draw_mcp(frame: &mut Frame<'_>, area: Rect, view: &mut McpView, theme: &Theme) {
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    frame.render_widget(Block::default().style(normal), area);
+    if area.height < 2 {
+        return;
+    }
+    if view.login.is_some() {
+        draw_mcp_login(frame, area, view, theme);
+        return;
+    }
+    let selected_name = view
+        .selected()
+        .map(|status| status.name.clone())
+        .unwrap_or_default();
+    if view.detail {
+        draw_mcp_detail(frame, area, view, theme, &selected_name);
+    } else {
+        draw_mcp_list(frame, area, view, theme);
+    }
+}
+
+fn draw_mcp_list(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
+    let errors = view.snapshot.errors.len();
+    let title = if errors > 0 {
+        format!(
+            "mcp ({}, {errors} config error{})",
+            view.snapshot.servers.len(),
+            if errors == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("mcp ({})", view.snapshot.servers.len())
+    };
+    frame.render_widget(
+        Paragraph::new(title).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new("up/down move | enter details | l login | L logout | e enable | x exposure | r reconnect | R reload | esc close")
+            .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+
+    let height = area.height.saturating_sub(3) as usize;
+    if height > 0 {
+        if view.snapshot.servers.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no MCP servers configured")
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else {
+            let selected = view.selected.min(view.snapshot.servers.len() - 1);
+            let start = selected
+                .saturating_sub(height.saturating_sub(1))
+                .min(view.snapshot.servers.len().saturating_sub(height));
+            for (index, status) in view
+                .snapshot
+                .servers
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(height)
+            {
+                let background = if index == selected {
+                    theme.menu_selection
+                } else {
+                    theme.bg
+                };
+                let style = Style::default().fg(theme.fg).bg(background);
+                let name_style = Style::default().fg(theme.menu_command).bg(background);
+                let marker = match &status.state {
+                    StatusState::Connected => "* ",
+                    StatusState::NeedsAuth(_) | StatusState::Failed(_) => "! ",
+                    StatusState::Connecting => "~ ",
+                    StatusState::Disabled => "- ",
+                    StatusState::Disconnected => "? ",
+                };
+                let state = status.state.description();
+                let tools = if matches!(status.state, StatusState::Connected) {
+                    format!(
+                        " | {} tool{}",
+                        status.tools.len(),
+                        if status.tools.len() == 1 { "" } else { "s" }
+                    )
+                } else {
+                    String::new()
+                };
+                let source = status.source_path.display().to_string();
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(marker, style),
+                        Span::styled(status.name.clone(), name_style),
+                        Span::styled(
+                            format!("  {state}{tools} | {} | {source}", status.exposure.as_str()),
+                            style,
+                        ),
+                    ]))
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                    Rect {
+                        y: area.y + 1 + (index - start) as u16,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+
+    if area.height >= 3 {
+        let status_row = area.y + area.height.saturating_sub(2);
+        if let Some(message) = &view.message {
+            frame.render_widget(
+                Paragraph::new(message.clone())
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Rect {
+                    y: status_row,
+                    height: 1,
+                    ..area
+                },
+            );
+        } else if let Some(error) = view.snapshot.errors.first() {
+            frame.render_widget(
+                Paragraph::new(format!("config: {error}"))
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                Rect {
+                    y: status_row,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+    }
+}
+
+fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    let Some(login) = view.login.clone() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(format!("mcp / {} — sign in", login.server))
+            .style(accent.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new("enter submit redirect URL | esc cancel").style(muted),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(url) = &login.url {
+        lines.push(Line::from(Span::styled(
+            "Approve access in your browser. If it did not open, visit:",
+            muted,
+        )));
+        let width = area.width.saturating_sub(2).max(1) as usize;
+        for chunk in crate::mcp::oauth::wrap_text(url, width) {
+            lines.push(Line::from(Span::styled(chunk, accent)));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "If the browser runs on another machine, paste the URL it was redirected to:",
+            muted,
+        )));
+        let input = login.input.as_deref().unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled("> ", accent),
+            Span::styled(input.to_owned(), normal),
+            Span::styled("_", accent),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Waiting for OAuth discovery and client registration…",
+            muted,
+        )));
+    }
+    let body_height = area.height.saturating_sub(3) as usize;
+    for (offset, line) in lines.iter().take(body_height).enumerate() {
+        frame.render_widget(
+            Paragraph::new(line.clone()).style(normal),
+            Rect {
+                y: area.y + 1 + offset as u16,
+                height: 1,
+                ..area
+            },
+        );
+    }
+    if area.height >= 3
+        && let Some(message) = &view.message
+    {
+        frame.render_widget(
+            Paragraph::new(message.clone()).style(muted),
+            Rect {
+                y: area.y + area.height.saturating_sub(2),
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
+fn draw_mcp_detail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &mut McpView,
+    theme: &Theme,
+    name: &str,
+) {
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    let title = if name.is_empty() {
+        "mcp".to_owned()
+    } else {
+        format!("mcp / {name}")
+    };
+    frame.render_widget(
+        Paragraph::new(title).style(accent.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new(
+            "up/down scroll | enter back | l login | L logout | e enable | x exposure | r reconnect | esc back",
+        )
+        .style(muted),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+    let Some(status) = view.selected().cloned() else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let label = |key: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("{key}: "), accent),
+            Span::styled(value, normal),
+        ])
+    };
+    lines.push(label("state", status.state.description()));
+    lines.push(label("enabled", status.enabled.to_string()));
+    lines.push(label(
+        "auth",
+        if status.oauth {
+            "OAuth (l to sign in, L to sign out)".into()
+        } else {
+            "configured headers/env".into()
+        },
+    ));
+    lines.push(label("transport", status.transport.clone()));
+    lines.push(label("source", status.source_path.display().to_string()));
+    lines.push(label(
+        "exposure",
+        format!(
+            "{} (effective for tools not overridden)",
+            status.exposure.as_str()
+        ),
+    ));
+    if let Some(description) = &status.description {
+        lines.push(label("description", description.clone()));
+    }
+    if let Some(server_info) = &status.server_info {
+        lines.push(label("server", server_info.clone()));
+    }
+    if let Some(instructions) = &status.instructions {
+        for line in instructions.lines() {
+            lines.push(Line::from(Span::styled(format!("  {line}"), normal)));
+        }
+    }
+    if let StatusState::Failed(error) = &status.state {
+        lines.push(label("error", error.clone()));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "tools ({}){}",
+            status.tools.len(),
+            if status.tools.is_empty() {
+                " — none reported"
+            } else {
+                ""
+            }
+        ),
+        accent,
+    )));
+    for tool in &status.tools {
+        let marker = if tool.exposure.is_reachable() {
+            ""
+        } else {
+            " (hidden)"
+        };
+        let description = tool.description.lines().next().unwrap_or_default().trim();
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {}", tool.exposed_name), normal),
+            Span::styled(format!("  {}{marker}", tool.exposure.as_str()), muted),
+            Span::styled(
+                if description.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {description}")
+                },
+                muted,
+            ),
+        ]));
+        if tool.name != tool.exposed_name {
+            lines.push(Line::from(Span::styled(
+                format!("    server tool: {}", tool.name),
+                muted,
+            )));
+        }
+    }
+    if !view.snapshot.errors.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("config errors", accent)));
+        for error in &view.snapshot.errors {
+            lines.push(Line::from(Span::styled(format!("  {error}"), muted)));
+        }
+    }
+
+    let body_height = area.height.saturating_sub(3) as usize;
+    if body_height > 0 {
+        let max_scroll = lines.len().saturating_sub(body_height);
+        view.scroll = view.scroll.min(max_scroll);
+        for (offset, line) in lines.iter().skip(view.scroll).take(body_height).enumerate() {
+            frame.render_widget(
+                Paragraph::new(line.clone()).style(normal),
+                Rect {
+                    y: area.y + 1 + offset as u16,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+    }
+    if area.height >= 3 {
+        let status_row = area.y + area.height.saturating_sub(2);
+        if let Some(message) = &view.message {
+            frame.render_widget(
+                Paragraph::new(message.clone()).style(muted),
+                Rect {
+                    y: status_row,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
     }
 }
 
@@ -2619,6 +2993,79 @@ third"
     }
 
     #[test]
+    fn mcp_view_lists_servers_and_details() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("mcp.json"),
+            r#"{
+  "mcpServers": {
+    "docs": {
+      "url": "https://example.com/mcp",
+      "description": "Product docs",
+      "enabled": false
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(crate::session::SessionManager::in_memory(directory.path()));
+        run_command(&mut app, "mcp");
+
+        let backend = TestBackend::new(70, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let screen_rows = |terminal: &Terminal<TestBackend>| {
+            (0..12)
+                .map(|y| row(terminal, y))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(row(&terminal, 0).trim(), "mcp (1)");
+        assert!(row(&terminal, 1).contains("docs"));
+        assert!(row(&terminal, 1).contains("disabled"));
+        assert!(screen_rows(&terminal).contains("login"));
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim(), "mcp / docs");
+        let screen = screen_rows(&terminal);
+        assert!(screen.contains("disabled"));
+        assert!(screen.contains("https://example.com/mcp"));
+        assert!(screen.contains("exposure"));
+        assert!(screen.contains("Product docs"));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(screen_rows(&terminal).contains("tools (0)"));
+
+        app.mcp_view.as_mut().unwrap().detail = false;
+        app.mcp_view.as_mut().unwrap().login = Some(crate::app::McpLogin {
+            server: "docs".into(),
+            url: Some("https://example.com/authorize?state=abc".into()),
+            input: Some("http://127.0.0.1:9999/callback?code=x".into()),
+        });
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let login_screen = screen_rows(&terminal);
+        assert!(login_screen.contains("mcp / docs — sign in"));
+        assert!(login_screen.contains("https://example.com/authorize?state=abc"));
+        assert!(login_screen.contains("submit redirect URL"));
+        assert!(login_screen.contains("code=x"));
+    }
+
+    #[test]
     fn tree_view_shows_session_entries_and_uses_menu_selection() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -2804,7 +3251,8 @@ third"
 
         assert_eq!(row(&terminal, 3).trim(), "commands");
         assert!(row(&terminal, 4).contains("aside"));
-        assert!(row(&terminal, 13).contains("providers"));
+        assert!(row(&terminal, 10).contains("mcp"));
+        assert!(row(&terminal, 13).contains("new"));
         assert!(!row(&terminal, 14).contains("resume"));
     }
 

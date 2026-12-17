@@ -11,8 +11,10 @@
 
 use crate::bank::{BPM_MAX, BPM_MIN, Bank};
 use crate::dsp::MAX_VOICES;
-use crate::input::{ButtonId, ButtonState, KEY_COUNT, KnobId, PanelState, STEP_BUTTONS, SwitchId};
-use crate::params::{PARAM_COUNT, ParamId, Patch};
+use crate::input::{
+    ButtonId, ButtonState, KEY_COUNT, KnobId, PanelState, STEP_BUTTONS, SwitchId, SwitchState,
+};
+use crate::params::{Curve, PARAM_COUNT, ParamId, Patch};
 use crate::sequence::Step;
 
 /// Control ticks per second. Kept as a constant so timing is explicit.
@@ -20,6 +22,11 @@ pub const CONTROL_RATE: f32 = 1_000.0;
 
 /// Control ticks of external-clock silence before the internal clock resumes.
 pub const EXTERNAL_TIMEOUT_TICKS: u16 = 1_000;
+
+const LONG_PRESS_TICKS: u16 = 600;
+const NOTICE_TICKS: u16 = 1_500;
+/// Allow a small tolerance for ADC noise and sliders that stop just short of a rail.
+const PICKUP_TOLERANCE: f32 = 0.005;
 
 /// Fraction of a bender axis' full deflection that is ignored around centre.
 ///
@@ -175,7 +182,7 @@ impl Keys {
 }
 
 /// Arpeggiator runtime.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Arp {
     /// Phase accumulator for the arp clock, `0..1`.
     pub clock: f32,
@@ -185,6 +192,17 @@ pub struct Arp {
     pub note: u8,
     /// Gate ticks remaining.
     pub gate_ticks: u32,
+}
+
+impl Default for Arp {
+    fn default() -> Self {
+        Self {
+            clock: 0.0,
+            step: 0,
+            note: Step::REST,
+            gate_ticks: 0,
+        }
+    }
 }
 
 /// Sequencer runtime (the stored data lives in [`crate::sequence`]).
@@ -211,6 +229,54 @@ pub struct Sequencer {
     pub steps: [u8; MAX_VOICES],
 }
 
+/// Brief player feedback for actions that have no dedicated indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelNotice {
+    ArpMode(u8),
+    ArpOctaves(u8),
+    KeyTranspose(i8),
+    Saving,
+    Saved,
+    SaveFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureAction {
+    None,
+    Tap,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Gesture {
+    held_ticks: u16,
+}
+
+impl Gesture {
+    fn tick(&mut self, pressed: bool, released: bool, advance: bool) -> GestureAction {
+        if pressed {
+            if advance && self.held_ticks < LONG_PRESS_TICKS {
+                self.held_ticks += 1;
+                if self.held_ticks == LONG_PRESS_TICKS {
+                    return GestureAction::Hold;
+                }
+            }
+        } else {
+            let held = core::mem::take(&mut self.held_ticks);
+            if released && held < LONG_PRESS_TICKS {
+                return GestureAction::Tap;
+            }
+        }
+        GestureAction::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PhysicalPanel {
+    gestures: [Gesture; 3],
+    latches: SwitchState,
+}
+
 /// Everything derived from user input, and nothing else.
 #[derive(Clone, Copy, Debug)]
 pub struct State {
@@ -225,8 +291,8 @@ pub struct State {
     /// Incremented whenever patches are replaced (LOAD / instrument select),
     /// so a UI/back-end can resynchronise its knob positions.
     pub parameter_epoch: u32,
-    /// Set when SAVE was pressed; the platform should persist `bank`.
-    pub save_requested: bool,
+    /// Snapshot captured on SAVE. The platform takes it and calls [`Self::complete_save`].
+    pub save_requested: Option<Bank>,
 
     pub selected: usize,
     pub enabled: [bool; MAX_VOICES],
@@ -265,20 +331,16 @@ pub struct State {
     /// Per-instrument decision for the current tick.
     pub decisions: [VoiceDecision; MAX_VOICES],
 
-    /// Pot positions when disarmed, for soft takeover.
-    pot_disarm_positions: [f32; PARAM_COUNT],
-    /// Whether each pot has "grabbed" its parameter since the last patch load.
+    /// Previous pot positions, for detecting pickup crossings between samples.
+    pot_previous_positions: [f32; PARAM_COUNT],
+    /// Whether each pot has picked up its parameter since the last patch load.
     pot_armed: [bool; PARAM_COUNT],
 
-    /// Arp/HOLD/TRANSPOSE long-press tracking (hardware-only gestures).
-    arp_held_ticks: u32,
-    arp_long_fired: bool,
-    hold_held_ticks: u32,
-    hold_long_fired: bool,
-    transpose_held_ticks: u32,
-    transpose_long_fired: bool,
-    /// Tick counter for control-rate long-press gestures.
-    tick_count: u64,
+    /// The hardware reports raw buttons and has fixed-position mode selectors.
+    physical: Option<PhysicalPanel>,
+    /// Feedback and its remaining display time. Save feedback takes priority.
+    save_notice: Option<(PanelNotice, u16)>,
+    setting_notice: Option<(PanelNotice, u16)>,
 }
 
 impl Default for State {
@@ -293,7 +355,7 @@ impl State {
         Self::with_bank(Bank::factory())
     }
 
-    /// Power-on state around a bank loaded from flash or disk.
+    /// Power-on state for a virtual panel, whose controls can follow recall.
     pub fn with_bank(bank: Bank) -> Self {
         // The stored globals are `0..=2` / `0..=11`; the live state uses
         // `-1..=1` / semitones, so translate once here.
@@ -306,7 +368,7 @@ impl State {
             bank,
             saved: bank,
             parameter_epoch: 0,
-            save_requested: false,
+            save_requested: None,
             selected: 0,
             enabled: [true; MAX_VOICES],
             keys: Keys::default(),
@@ -319,21 +381,67 @@ impl State {
             bend_x: 0.0,
             bend_y: 0.0,
             decisions: [VoiceDecision::default(); MAX_VOICES],
-            pot_disarm_positions: [0.0; PARAM_COUNT],
+            pot_previous_positions: [0.0; PARAM_COUNT],
             pot_armed: [false; PARAM_COUNT],
-            arp_held_ticks: 0,
-            arp_long_fired: false,
-            hold_held_ticks: 0,
-            hold_long_fired: false,
-            transpose_held_ticks: 0,
-            transpose_long_fired: false,
-            tick_count: 0,
+            physical: None,
+            save_notice: None,
+            setting_notice: None,
         };
         state.sequencer.notes.fill(Step::REST);
         state.sequencer.cursor = 0;
         state.sequencer.focus = 0;
         state.sync_pots_disarmed();
         state
+    }
+
+    /// Power-on state for the fixed physical panel.
+    pub fn with_physical_bank(bank: Bank) -> Self {
+        let mut state = Self::with_bank(bank);
+        state.physical = Some(PhysicalPanel::default());
+        state
+    }
+
+    /// Brief feedback suitable for the onboard display.
+    pub fn panel_notice(&self) -> Option<PanelNotice> {
+        self.save_notice
+            .or(self.setting_notice)
+            .map(|(notice, _)| notice)
+    }
+
+    fn post_notice(&mut self, notice: PanelNotice) {
+        let slot = match notice {
+            PanelNotice::Saving | PanelNotice::Saved | PanelNotice::SaveFailed => {
+                &mut self.save_notice
+            }
+            _ => &mut self.setting_notice,
+        };
+        *slot = Some((notice, NOTICE_TICKS));
+    }
+
+    fn age_panel_notice(&mut self) {
+        // Keep the save result readable, without losing a setting changed
+        // while it was displayed. Age only the notice that is visible.
+        let slot = if self.save_notice.is_some() {
+            &mut self.save_notice
+        } else {
+            &mut self.setting_notice
+        };
+        if let Some((_, remaining)) = slot {
+            *remaining -= 1;
+            if *remaining == 0 {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Only successful persistence changes what LOAD can recall.
+    pub fn complete_save(&mut self, bank: Bank, ok: bool) {
+        if ok {
+            self.saved = bank;
+            self.post_notice(PanelNotice::Saved);
+        } else {
+            self.post_notice(PanelNotice::SaveFailed);
+        }
     }
 
     /// Index of the patch currently edited by the physical panel.
@@ -346,7 +454,7 @@ impl State {
     fn sync_pots_disarmed(&mut self) {
         for (index, param) in ParamId::ALL.into_iter().enumerate() {
             let knob = KnobId::from_param(param);
-            self.pot_disarm_positions[index] = self.panel.knobs.normalized(knob);
+            self.pot_previous_positions[index] = self.panel.knobs.normalized(knob);
             self.pot_armed[index] = false;
         }
     }
@@ -359,7 +467,7 @@ impl State {
     }
 
     /// Accept an intentional virtual pot edit at the next tick without the
-    /// physical movement threshold. The tick still reads the panel position.
+    /// physical pickup requirement. The tick still reads the panel position.
     #[cfg(feature = "sim")]
     pub(crate) fn arm_virtual_pot(&mut self, param: ParamId) {
         self.pot_armed[param.index()] = true;
@@ -371,7 +479,7 @@ impl State {
     /// step the sequencer deterministically without real time.
     pub fn tick(&mut self, panel: PanelState, dt: f32) {
         if dt > 0.0 {
-            self.tick_count = self.tick_count.wrapping_add(1);
+            self.age_panel_notice();
         }
 
         // --- edges ---------------------------------------------------------
@@ -380,11 +488,12 @@ impl State {
         self.pressed_edges = ButtonState::from_bits(now_keys & !previous_keys);
         self.released_edges = ButtonState::from_bits(!now_keys & previous_keys);
         self.panel = panel;
+        self.update_physical_gestures(dt > 0.0);
 
         // One instrument; it is always enabled.
         self.enabled = [true; MAX_VOICES];
-        let arp_enabled = panel.switches.is_on(SwitchId::ArpEnabled);
-        let hold = panel.switches.is_on(SwitchId::Hold);
+        let arp_enabled = self.panel.switches.is_on(SwitchId::ArpEnabled);
+        let hold = self.panel.switches.is_on(SwitchId::Hold);
 
         // --- keys and HOLD -------------------------------------------------
         let physical_was_empty = self.keys.physical.key_indices().next().is_none();
@@ -421,76 +530,31 @@ impl State {
 
         // --- performance buttons -------------------------------------------
         let pressed_edges = self.pressed_edges;
+        let mut defer_sequence_onset = false;
         for button in pressed_edges.pressed() {
             match button {
-                ButtonId::Save => {}
-                ButtonId::Load => self.load_saved(),
+                ButtonId::Load => {
+                    self.load_saved();
+                    defer_sequence_onset = true;
+                }
                 ButtonId::Play => {
                     self.sequencer.playing = !self.sequencer.playing;
                     if self.sequencer.playing {
                         self.sequencer.counter = 0;
                         self.sequencer.phase = 0.0;
-                        self.sequencer.gate_ticks.fill(0);
-                        self.sequencer_hold_gate.fill(false);
-                        self.sequencer.onsets.fill(false);
-                        self.sequencer.gates.fill(false);
-                        self.sequencer.notes.fill(Step::REST);
+                        self.release_sequencer();
                         self.sequencer.steps.fill(0);
                     }
                 }
-                ButtonId::SeqClear => self.clear_sequence(),
-                ButtonId::Transpose => {
-                    self.transpose = match self.transpose {
-                        -1 => 0,
-                        0 => 1,
-                        _ => -1,
-                    };
+                ButtonId::SeqClear => {
+                    self.clear_sequence();
+                    defer_sequence_onset = true;
                 }
+                ButtonId::Transpose if self.physical.is_none() => self.cycle_transpose(),
                 _ => {}
             }
             if let Some(step) = button.step_index() {
                 self.toggle_step(step);
-            }
-        }
-
-        // Hardware gestures that have no dedicated panel control:
-        //   hold ARP     -> next arpeggiator mode
-        //   hold HOLD    -> next arpeggiator octave range
-        //   hold TRANSP  -> next key-transpose semitone
-        if dt > 0.0 {
-            if self.panel.buttons.is_pressed(ButtonId::Arp) {
-                self.arp_held_ticks = self.arp_held_ticks.saturating_add(1);
-                if self.arp_held_ticks >= 600 && !self.arp_long_fired {
-                    self.arp_long_fired = true;
-                    self.bank.global.arp_mode = (self.bank.global.arp_mode + 1) % 4;
-                }
-            } else {
-                self.arp_held_ticks = 0;
-                self.arp_long_fired = false;
-            }
-            if self.panel.buttons.is_pressed(ButtonId::Hold) {
-                self.hold_held_ticks = self.hold_held_ticks.saturating_add(1);
-                if self.hold_held_ticks >= 600 && !self.hold_long_fired {
-                    self.hold_long_fired = true;
-                    self.bank.global.arp_octaves = if self.bank.global.arp_octaves >= 4 {
-                        1
-                    } else {
-                        self.bank.global.arp_octaves + 1
-                    };
-                }
-            } else {
-                self.hold_held_ticks = 0;
-                self.hold_long_fired = false;
-            }
-            if self.panel.buttons.is_pressed(ButtonId::Transpose) {
-                self.transpose_held_ticks = self.transpose_held_ticks.saturating_add(1);
-                if self.transpose_held_ticks >= 600 && !self.transpose_long_fired {
-                    self.transpose_long_fired = true;
-                    self.key_transpose = (self.key_transpose + 1) % 12;
-                }
-            } else {
-                self.transpose_held_ticks = 0;
-                self.transpose_long_fired = false;
             }
         }
 
@@ -508,11 +572,11 @@ impl State {
         self.bank.global.bpm =
             BPM_MIN + panel.knobs.normalized(KnobId::Bpm).clamp(0.0, 1.0) * (BPM_MAX - BPM_MIN);
 
-        // Capture after all current-tick edits so LOAD restores the same image
-        // that the platform persists for SAVE.
+        // Capture after all current-tick edits, but leave the last saved bank
+        // untouched until the platform confirms the write.
         if pressed_edges.is_pressed(ButtonId::Save) {
-            self.saved = self.bank;
-            self.save_requested = true;
+            self.save_requested = Some(self.bank);
+            self.post_notice(PanelNotice::Saving);
         }
 
         // Octave is a three-position switch, not two momentary buttons. Its top
@@ -528,13 +592,13 @@ impl State {
 
         // --- clocks --------------------------------------------------------
         let clock_hz = self.clock_hz();
-        self.advance_sequencer(dt, clock_hz);
+        self.advance_sequencer(dt, clock_hz, defer_sequence_onset);
         self.advance_arp(dt, clock_hz, arp_enabled);
 
         // --- per-instrument decisions --------------------------------------
         let live_note = self.keys.note();
         let live_gate = live_note.is_some();
-        let arp_active = arp_enabled && (live_gate || self.keys.count() > 0);
+        let arp_active = arp_enabled && live_gate;
         for i in 0..MAX_VOICES {
             let previous = self.decisions[i];
             let mut decision = VoiceDecision {
@@ -549,8 +613,8 @@ impl State {
             let seq_note = self.sequencer.notes[i];
             let mut from_sequencer = false;
 
-            if i == self.selected && arp_active && self.arp.note != Step::REST {
-                decision.gate = self.arp.gate_ticks > 0;
+            if i == self.selected && arp_active {
+                decision.gate = self.arp.note != Step::REST && self.arp.gate_ticks > 0;
                 decision.note = self.arp.note;
             } else if i == self.selected && live_gate {
                 decision.gate = true;
@@ -582,8 +646,56 @@ impl State {
         self.tick(panel, 1.0 / CONTROL_RATE);
     }
 
+    fn cycle_transpose(&mut self) {
+        self.transpose = if self.transpose < 1 {
+            self.transpose + 1
+        } else {
+            -1
+        };
+    }
+
+    fn update_physical_gestures(&mut self, advance: bool) {
+        let Some(physical) = &mut self.physical else {
+            return;
+        };
+        let buttons = [ButtonId::Arp, ButtonId::Hold, ButtonId::Transpose];
+        let [arp, hold, transpose] = core::array::from_fn(|i| {
+            physical.gestures[i].tick(
+                self.panel.buttons.is_pressed(buttons[i]),
+                self.released_edges.is_pressed(buttons[i]),
+                advance,
+            )
+        });
+        for (action, switch) in [(arp, SwitchId::ArpEnabled), (hold, SwitchId::Hold)] {
+            if action == GestureAction::Tap {
+                physical.latches.toggle(switch);
+            }
+            self.panel
+                .switches
+                .set_on(switch, physical.latches.is_on(switch));
+        }
+        if arp == GestureAction::Hold {
+            self.bank.global.arp_mode = (self.bank.global.arp_mode + 1) % 4;
+            self.post_notice(PanelNotice::ArpMode(self.bank.global.arp_mode));
+        }
+        if hold == GestureAction::Hold {
+            self.bank.global.arp_octaves = self.bank.global.arp_octaves % 4 + 1;
+            self.post_notice(PanelNotice::ArpOctaves(self.bank.global.arp_octaves));
+        }
+        match transpose {
+            GestureAction::None => {}
+            GestureAction::Tap => self.cycle_transpose(),
+            GestureAction::Hold => {
+                self.key_transpose = (self.key_transpose + 1) % 12;
+                self.post_notice(PanelNotice::KeyTranspose(self.key_transpose));
+            }
+        }
+    }
+
     /// Restore the last saved bank.
     fn load_saved(&mut self) {
+        self.release_sequencer();
+        self.setting_notice = None;
         self.bank = self.saved;
         self.transpose = self.bank.global.transpose.min(2) as i8 - 1;
         self.key_transpose = (self.bank.global.key_transpose % 12) as i8;
@@ -594,9 +706,14 @@ impl State {
     /// Toggle the focused key at one of the 16 steps.
     pub fn toggle_step(&mut self, step: usize) {
         let step = step.min(STEP_BUTTONS - 1);
+        let sequence = &mut self.bank.sequences[0];
+        // On hardware these slots are dark and cannot be brought into the
+        // loop. Don't let someone overwrite a note they can't see or hear.
+        if self.physical.is_some() && step >= sequence.loop_len() {
+            return;
+        }
         self.sequencer.cursor = step;
         let key = crate::input::key_midi(self.sequencer.focus);
-        let sequence = &mut self.bank.sequences[0];
         if sequence.get(step).note == key {
             sequence.set_rest(step);
         } else {
@@ -607,19 +724,41 @@ impl State {
     /// Clear all step selections.
     pub fn clear_sequence(&mut self) {
         self.bank.sequences[0].clear();
+        self.release_sequencer();
     }
 
-    /// Soft takeover: a pot only writes its parameter after it has moved.
+    /// Release only the sequencer. The voice envelope and live keys remain intact.
+    fn release_sequencer(&mut self) {
+        self.sequencer.gate_ticks.fill(0);
+        self.sequencer_hold_gate.fill(false);
+        self.sequencer.onsets.fill(false);
+        self.sequencer.gates.fill(false);
+        self.sequencer.notes.fill(Step::REST);
+    }
+
+    /// Physical sliders only take over once they reach the recalled value.
     fn update_pots(&mut self) {
         for (index, param) in ParamId::ALL.into_iter().enumerate() {
             let knob = KnobId::from_param(param);
             let position = self.panel.knobs.normalized(knob);
-            if !self.pot_armed[index] && (position - self.pot_disarm_positions[index]).abs() > 0.015
+            let patch = &mut self.bank.patches[self.selected];
+            if self.physical.is_some()
+                && let Curve::Detent(count) = param.spec().curve
             {
-                self.pot_armed[index] = true;
+                // A latching selector must agree with the panel, not recall.
+                let detent = param.detent(position) as f32;
+                patch.set(param, detent / f32::from(count.saturating_sub(1).max(1)));
+                continue;
+            }
+            let previous = self.pot_previous_positions[index];
+            self.pot_previous_positions[index] = position;
+            if !self.pot_armed[index] && position != previous {
+                let target = patch.get(param);
+                self.pot_armed[index] = target >= position.min(previous) - PICKUP_TOLERANCE
+                    && target <= position.max(previous) + PICKUP_TOLERANCE;
             }
             if self.pot_armed[index] {
-                self.bank.patches[self.selected].set(param, position);
+                patch.set(param, position);
             }
         }
     }
@@ -641,11 +780,7 @@ impl State {
         if reset_edges > 0 {
             self.sequencer.counter = 0;
             self.sequencer.phase = 0.0;
-            self.sequencer.gate_ticks.fill(0);
-            self.sequencer_hold_gate.fill(false);
-            self.sequencer.onsets.fill(false);
-            self.sequencer.gates.fill(false);
-            self.sequencer.notes.fill(Step::REST);
+            self.release_sequencer();
             self.sequencer.steps.fill(0);
         }
         if !self.sequencer.playing || clock_edges == 0 {
@@ -663,7 +798,7 @@ impl State {
         }
     }
 
-    fn advance_sequencer(&mut self, dt: f32, clock_hz: f32) {
+    fn advance_sequencer(&mut self, dt: f32, clock_hz: f32, defer_onset: bool) {
         // Decay gates with real time, even when stopped, so a stop is
         // click-free. A zero-dt tick only processes edges and must not shorten
         // an in-flight gate.
@@ -690,13 +825,16 @@ impl State {
             self.sequencer.phase = 0.0;
             return;
         }
-        if !self.sequencer.playing || clock_hz <= 0.0 {
+        if !self.sequencer.playing || dt <= 0.0 || clock_hz <= 0.0 {
             return;
         }
 
         let ticks_per_step = (CONTROL_RATE / clock_hz).max(1.0);
         self.sequencer.phase += clock_hz * dt;
-        if self.sequencer.phase < 1.0 {
+        // If LOAD coincides with a step boundary, give the envelope one
+        // gate-off tick before emitting the recalled note. Keep the phase
+        // debt so the following steps don't drift.
+        if defer_onset || self.sequencer.phase < 1.0 {
             return;
         }
         self.sequencer.phase -= libm::floorf(self.sequencer.phase);
@@ -745,47 +883,39 @@ impl State {
     }
 
     fn advance_arp(&mut self, dt: f32, clock_hz: f32, enabled: bool) {
-        if dt > 0.0 && self.arp.gate_ticks > 0 {
-            self.arp.gate_ticks -= 1;
-        }
-        if !enabled {
-            self.arp.note = Step::REST;
-            self.arp.gate_ticks = 0;
+        if !enabled || self.keys.is_empty() || clock_hz <= 0.0 {
+            self.arp = Arp::default();
             return;
+        }
+
+        // First note of a new chord is immediate. Only later notes wait for
+        // the arp clock, and its phase is reset when the arp goes idle.
+        if self.arp.note != Step::REST {
+            if dt > 0.0 {
+                self.arp.gate_ticks = self.arp.gate_ticks.saturating_sub(1);
+            }
+            self.arp.clock += clock_hz * dt;
+            if self.arp.clock < 1.0 {
+                return;
+            }
+            self.arp.clock -= libm::floorf(self.arp.clock);
         }
 
         let mut chord = [0u8; MAX_ARP_NOTES];
         let mut count = 0;
-        for note in self.keys.notes() {
-            if count < MAX_ARP_NOTES {
-                chord[count] = note;
-                count += 1;
-            }
+        for (slot, note) in chord.iter_mut().zip(self.keys.notes()) {
+            *slot = note;
+            count += 1;
         }
-        if count == 0 || clock_hz <= 0.0 {
-            self.arp.note = Step::REST;
-            self.arp.gate_ticks = 0;
-            return;
-        }
-
-        self.arp.clock += clock_hz * dt;
-        if self.arp.clock >= 1.0 {
-            self.arp.clock -= libm::floorf(self.arp.clock);
-            // Select with the current step, then advance, so the first onset
-            // is pattern position 0 rather than 1.
-            self.arp.note = arp_note(
-                &chord[..count],
-                self.arp.step,
-                self.bank.global.arp_mode,
-                self.bank.global.arp_octaves,
-            );
-            self.arp.step = self.arp.step.wrapping_add(1);
-            let ticks = (CONTROL_RATE / clock_hz).max(1.0);
-            self.arp.gate_ticks = (ticks * 0.7).max(1.0) as u32;
-            if self.arp.note == Step::REST {
-                self.arp.gate_ticks = 0;
-            }
-        }
+        self.arp.note = arp_note(
+            &chord[..count],
+            self.arp.step,
+            self.bank.global.arp_mode,
+            self.bank.global.arp_octaves,
+        );
+        self.arp.step = self.arp.step.wrapping_add(1);
+        let ticks = (CONTROL_RATE / clock_hz).max(1.0);
+        self.arp.gate_ticks = (ticks * 0.7).max(1.0) as u32;
     }
 }
 
@@ -1072,7 +1202,9 @@ mod tests {
 
         state.bank.patches[0].set(ParamId::Cutoff, 0.123);
         press(&mut state, &mut panel, ButtonId::Save);
-        assert!(state.save_requested);
+        let requested = state.save_requested.take().unwrap();
+        assert_ne!(state.saved.patches[0].get(ParamId::Cutoff), 0.123);
+        state.complete_save(requested, true);
         assert_eq!(state.saved.patches[0].get(ParamId::Cutoff), 0.123);
 
         state.bank.patches[0].set(ParamId::Cutoff, 0.5);
@@ -1082,35 +1214,66 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_pot_arms_once_it_has_moved_far_enough_since_load() {
-        let mut state = State::with_bank(Bank::factory());
+    fn physical_slider_picks_up_only_when_it_reaches_the_recalled_value() {
+        let mut state = State::with_physical_bank(Bank::factory());
         let mut panel = PanelState::new();
         state.saved.patches[0].set(ParamId::Cutoff, 0.8);
-        panel.knobs.set_normalized(KnobId::Cutoff, 0.6);
-        state.update(panel);
-        assert_eq!(state.patch().get(ParamId::Cutoff), 0.6);
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.1);
+        state.note_panel_synced(panel);
 
         press(&mut state, &mut panel, ButtonId::Load);
-        for position in [0.596, 0.604, 0.608, 0.612] {
+        for position in [0.12, 0.20, 0.50, 0.79] {
             panel.knobs.set_normalized(KnobId::Cutoff, position);
             state.update(panel);
             assert_eq!(state.patch().get(ParamId::Cutoff), 0.8);
         }
-        panel.knobs.set_normalized(KnobId::Cutoff, 0.616);
+        // Cross even if no sample landed within the ADC tolerance.
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.81);
         state.update(panel);
-        assert_eq!(state.patch().get(ParamId::Cutoff), 0.616);
+        assert_eq!(state.patch().get(ParamId::Cutoff), 0.81);
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.45);
+        state.update(panel);
+        assert_eq!(state.patch().get(ParamId::Cutoff), 0.45);
+
+        press(&mut state, &mut panel, ButtonId::Load);
+        assert_eq!(
+            state.patch().get(ParamId::Cutoff),
+            0.8,
+            "LOAD disarms again"
+        );
+    }
+
+    #[test]
+    fn physical_selectors_and_globals_follow_the_panel_even_on_load() {
+        let mut state = State::with_physical_bank(Bank::factory());
+        let mut panel = PanelState::new();
+        assert_eq!(state.saved.patches[0].detent(ParamId::PwmMode), 0);
+        panel.knobs.set_normalized(KnobId::PwmMode, 0.98);
+        panel.knobs.set_normalized(KnobId::Master, 0.25);
+        panel.knobs.set_normalized(KnobId::Bpm, 0.75);
+        state.note_panel_synced(panel);
+        state.update(panel);
+        assert_eq!(state.patch().detent(ParamId::PwmMode), 2);
+
+        press(&mut state, &mut panel, ButtonId::Load);
+        assert_eq!(state.patch().detent(ParamId::PwmMode), 2);
+        assert_eq!(state.bank.global.master_volume, 0.25);
+        assert_eq!(state.bank.global.bpm, 190.0);
+        panel.knobs.set_normalized(KnobId::PwmMode, 0.51);
+        state.update(panel);
+        assert_eq!(state.patch().detent(ParamId::PwmMode), 1);
     }
 
     #[cfg(feature = "sim")]
     #[test]
-    fn a_virtual_pot_edit_bypasses_the_physical_threshold() {
+    fn a_virtual_pot_edit_bypasses_pickup() {
         let mut state = State::with_bank(Bank::factory());
         let mut panel = PanelState::new();
         let cutoff = state.patch().get(ParamId::Cutoff);
-        panel.knobs.set_normalized(KnobId::Cutoff, cutoff);
+        panel.knobs.set_normalized(KnobId::Cutoff, 0.0);
         state.note_panel_synced(panel);
 
-        let position = cutoff - 0.001;
+        let position = 0.001;
         panel.knobs.set_normalized(KnobId::Cutoff, position);
         state.tick(panel, 0.0);
         assert_eq!(state.patch().get(ParamId::Cutoff), cutoff);
@@ -1121,19 +1284,60 @@ mod tests {
     }
 
     #[test]
-    fn save_captures_edits_from_the_same_tick() {
+    fn save_captures_edits_from_the_same_tick_without_recalling_them_yet() {
         let mut state = State::with_bank(Bank::factory());
         let mut panel = PanelState::new();
+        let saved = state.saved;
+        panel
+            .knobs
+            .set_normalized(KnobId::Cutoff, state.patch().get(ParamId::Cutoff));
         state.note_panel_synced(panel);
         state.update(panel);
 
         panel.knobs.set_normalized(KnobId::Cutoff, 0.123);
         panel.buttons.set_pressed(ButtonId::Save, true);
-        state.tick(panel, 0.001);
+        state.update(panel);
 
-        assert!(state.save_requested);
-        assert_eq!(state.bank.patches[0].get(ParamId::Cutoff), 0.123);
-        assert_eq!(state.saved, state.bank);
+        let requested = state.save_requested.take().unwrap();
+        assert_eq!(requested.patches[0].get(ParamId::Cutoff), 0.123);
+        assert_eq!(requested, state.bank);
+        assert_eq!(state.saved, saved);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::Saving));
+
+        state.complete_save(requested, false);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::SaveFailed));
+        press(&mut state, &mut panel, ButtonId::Load);
+        assert_eq!(state.patch(), &saved.patches[0]);
+
+        state.complete_save(requested, true);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::Saved));
+        assert_eq!(state.saved, requested);
+    }
+
+    #[test]
+    fn save_result_has_priority_over_a_setting_notice_and_survives_load() {
+        let mut state = State::with_physical_bank(Bank::factory());
+        let mut panel = PanelState::new();
+        state.complete_save(state.bank, false);
+        hold_long(&mut state, &mut panel, ButtonId::Arp);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::SaveFailed));
+        for _ in 0..NOTICE_TICKS {
+            state.update(panel);
+        }
+        assert_eq!(state.panel_notice(), Some(PanelNotice::ArpMode(1)));
+
+        state.complete_save(state.saved, true);
+        press(&mut state, &mut panel, ButtonId::Load);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::Saved));
+        for _ in 0..NOTICE_TICKS {
+            state.update(panel);
+        }
+        assert_eq!(state.bank.global.arp_mode, 0);
+        assert_eq!(
+            state.panel_notice(),
+            None,
+            "LOAD invalidates the old setting notice"
+        );
     }
 
     #[test]
@@ -1146,6 +1350,8 @@ mod tests {
         state.key_transpose = 7;
         state.tick(panel, 0.001);
         press(&mut state, &mut panel, ButtonId::Save);
+        let requested = state.save_requested.take().unwrap();
+        state.complete_save(requested, true);
         assert_eq!(state.saved.global.transpose, 0, "L");
         assert_eq!(state.saved.global.key_transpose, 7);
 
@@ -1432,6 +1638,99 @@ mod tests {
     }
 
     #[test]
+    fn physical_steps_outside_the_loop_cannot_overwrite_hidden_notes() {
+        let mut bank = Bank::factory();
+        bank.sequences[0].length = 2;
+        let hidden = bank.sequences[0].get(2);
+        let mut state = State::with_physical_bank(bank);
+        let mut panel = PanelState::new();
+        press(&mut state, &mut panel, ButtonId::Seq1Step3);
+        assert_eq!(state.bank.sequences[0].get(2), hidden);
+        assert_eq!(state.sequencer.cursor, 0);
+    }
+
+    #[test]
+    fn clearing_a_tied_step_releases_it_without_stopping_transport() {
+        let mut state = State::with_bank(Bank::blank());
+        let mut panel = PanelState::new();
+        let mut tie = Step::note(61);
+        tie.set_tie(true);
+        state.bank.sequences[0].set_note(0, 60);
+        state.bank.sequences[0].set(1, tie);
+        press(&mut state, &mut panel, ButtonId::Play);
+        state.external_sync(1, 0, 800);
+        state.update(panel);
+        assert!(state.decisions[0].gate);
+        assert!(state.sequencer_hold_gate[0]);
+
+        press(&mut state, &mut panel, ButtonId::SeqClear);
+        assert!(!state.decisions[0].gate);
+        assert!(!state.sequencer_hold_gate[0]);
+        assert_eq!(state.sequencer.notes[0], Step::REST);
+        assert!(state.sequencer.playing);
+        assert_eq!(state.sequencer.counter, 1);
+    }
+
+    #[test]
+    fn load_on_an_internal_step_boundary_still_gives_a_gate_off_tick() {
+        let mut state = State::with_bank(Bank::blank());
+        let mut panel = PanelState::new();
+        state.bank.sequences[0].set_note(0, 60);
+        state.saved.sequences[0].set_note(1, 63);
+        press(&mut state, &mut panel, ButtonId::Play);
+        state.sequencer.phase = 0.999;
+        state.update(panel);
+        assert!(state.decisions[0].gate);
+        assert_eq!(state.sequencer.counter, 1);
+
+        state.sequencer.phase = 0.999;
+        let expected_phase = state.sequencer.phase + 2.0 * state.clock_hz() / CONTROL_RATE - 1.0;
+        panel.buttons.set_pressed(ButtonId::Load, true);
+        state.update(panel);
+        assert!(!state.decisions[0].gate);
+        assert_eq!(state.sequencer.counter, 1);
+        assert!(state.sequencer.phase >= 1.0);
+
+        panel.buttons.set_pressed(ButtonId::Load, false);
+        state.update(panel);
+        assert!(state.decisions[0].gate);
+        assert_eq!(state.decisions[0].note, 63);
+        assert_eq!(state.sequencer.counter, 2);
+        assert!((state.sequencer.phase - expected_phase).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recalled_tie_does_not_inherit_pitch_from_the_previous_pattern() {
+        let mut state = State::with_bank(Bank::blank());
+        let mut panel = PanelState::new();
+        let mut tie = Step::note(63);
+        tie.set_tie(true);
+        state.saved.sequences[0].set(1, tie);
+        state.bank.sequences[0].set_note(0, 60);
+        state.bank.sequences[0].set(1, tie);
+        press(&mut state, &mut panel, ButtonId::Play);
+        state.external_sync(1, 0, 800);
+        state.update(panel);
+        assert_eq!(state.decisions[0].note, 60);
+
+        panel.buttons.set_pressed(ButtonId::Key0, true);
+        press(&mut state, &mut panel, ButtonId::Load);
+        assert_eq!(
+            state.decisions[0].note,
+            key_midi(0),
+            "live keys are unaffected"
+        );
+        assert!(state.decisions[0].gate);
+        assert!(!state.sequencer.gates[0]);
+
+        panel.buttons.set_pressed(ButtonId::Key0, false);
+        state.external_sync(1, 0, 800);
+        state.update(panel);
+        assert_eq!(state.decisions[0].note, 63);
+        assert!(state.decisions[0].gate);
+    }
+
+    #[test]
     fn the_arp_cycles_up_down_and_updown() {
         assert_eq!(arp_note(&[60, 64, 67], 0, 0, 1), 60);
         assert_eq!(arp_note(&[60, 64, 67], 1, 0, 1), 64);
@@ -1447,22 +1746,34 @@ mod tests {
     }
 
     #[test]
-    fn the_arp_starts_at_the_bottom_of_the_chord() {
+    fn arp_starts_immediately_at_the_bottom_and_restarts_after_release() {
         let mut state = State::with_bank(Bank::factory());
         let mut panel = panel_with_keys(&[7, 0, 4]);
         panel.switches.set_on(SwitchId::ArpEnabled, true);
         state.bank.global.arp_mode = 0; // UP
         state.bank.global.arp_octaves = 1;
-        // One control tick per arp step at the panel's default clock.
-        let dt = 1.0 / state.clock_hz();
-        state.tick(panel, dt);
+        let mut idle = panel;
+        idle.buttons = ButtonState::EMPTY;
+        state.update(idle);
 
-        assert_eq!(state.arp.step, 1);
+        state.update(panel);
         assert_eq!(
-            state.arp.note,
-            key_midi(0),
-            "the first onset is pattern position 0, the lowest chord note"
+            state.keys.note(),
+            Some(7),
+            "direct voice would pick the top key"
         );
+        assert_eq!(state.arp.step, 1);
+        assert_eq!(state.decisions[0].note, key_midi(0));
+        assert!(state.decisions[0].gate);
+        for _ in 0..400 {
+            state.update(panel);
+        }
+        assert!(state.arp.step > 1);
+
+        state.update(idle);
+        assert!(!state.decisions[0].gate);
+        state.update(panel);
+        assert_eq!(state.arp.step, 1);
         assert_eq!(state.decisions[0].note, key_midi(0));
         assert!(state.decisions[0].gate);
     }
@@ -1512,36 +1823,67 @@ mod tests {
         assert_eq!(state.decisions[0].note, base);
     }
 
+    fn hold_long(state: &mut State, panel: &mut PanelState, button: ButtonId) {
+        panel.buttons.set_pressed(button, true);
+        for _ in 0..(LONG_PRESS_TICKS + 50) {
+            state.update(*panel);
+        }
+        panel.buttons.set_pressed(button, false);
+        state.update(*panel);
+    }
+
     #[test]
-    fn long_press_cycles_arp_mode_and_octaves_and_key_transpose() {
-        let mut state = State::with_bank(Bank::factory());
+    fn physical_taps_act_only_on_release() {
+        let mut state = State::with_physical_bank(Bank::factory());
         let mut panel = PanelState::new();
-        state.tick(panel, 0.001);
+        for (button, switch) in [
+            (ButtonId::Arp, SwitchId::ArpEnabled),
+            (ButtonId::Hold, SwitchId::Hold),
+        ] {
+            panel.buttons.set_pressed(button, true);
+            for _ in 0..LONG_PRESS_TICKS - 1 {
+                state.update(panel);
+            }
+            assert!(!state.panel.switches.is_on(switch));
+            panel.buttons.set_pressed(button, false);
+            state.update(panel);
+            assert!(state.panel.switches.is_on(switch));
+        }
         assert_eq!(state.bank.global.arp_mode, 0);
+        assert_eq!(state.bank.global.arp_octaves, 1);
+        press(&mut state, &mut panel, ButtonId::Transpose);
+        assert_eq!(state.transpose, 1);
+        assert_eq!(state.key_transpose, 0);
+    }
 
-        panel.buttons.set_pressed(ButtonId::Arp, true);
-        for _ in 0..650 {
-            state.tick(panel, 0.001);
-        }
-        panel.buttons.set_pressed(ButtonId::Arp, false);
-        state.tick(panel, 0.001);
+    #[test]
+    fn physical_long_presses_dont_fire_taps_or_lose_the_latched_chord() {
+        let mut state = State::with_physical_bank(Bank::factory());
+        let mut panel = PanelState::new();
+        press(&mut state, &mut panel, ButtonId::Arp);
+        press(&mut state, &mut panel, ButtonId::Hold);
+        press(&mut state, &mut panel, ButtonId::Key0);
+        assert_eq!(state.keys.count(), 1);
+
+        hold_long(&mut state, &mut panel, ButtonId::Arp);
+        assert!(state.panel.switches.is_on(SwitchId::ArpEnabled));
         assert_eq!(state.bank.global.arp_mode, 1);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::ArpMode(1)));
 
-        panel.buttons.set_pressed(ButtonId::Hold, true);
-        for _ in 0..650 {
-            state.tick(panel, 0.001);
-        }
-        panel.buttons.set_pressed(ButtonId::Hold, false);
-        state.tick(panel, 0.001);
+        hold_long(&mut state, &mut panel, ButtonId::Hold);
+        assert!(state.panel.switches.is_on(SwitchId::Hold));
+        assert_eq!(state.keys.count(), 1);
         assert_eq!(state.bank.global.arp_octaves, 2);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::ArpOctaves(2)));
 
-        panel.buttons.set_pressed(ButtonId::Transpose, true);
-        for _ in 0..650 {
-            state.tick(panel, 0.001);
-        }
-        panel.buttons.set_pressed(ButtonId::Transpose, false);
-        state.tick(panel, 0.001);
+        hold_long(&mut state, &mut panel, ButtonId::Transpose);
+        assert_eq!(state.transpose, 0);
         assert_eq!(state.key_transpose, 1);
+        assert_eq!(state.panel_notice(), Some(PanelNotice::KeyTranspose(1)));
+        for _ in 0..NOTICE_TICKS {
+            state.update(panel);
+        }
+        assert_eq!(state.panel_notice(), None);
     }
 
     #[test]

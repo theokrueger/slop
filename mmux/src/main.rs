@@ -8,7 +8,6 @@ use tracing_subscriber::EnvFilter;
 use mmux::client;
 use mmux::config::{Config, DEFAULT_CONFIG_TOML};
 use mmux::daemon;
-use mmux::memory::cli as memcli;
 
 const DEFAULT_LOG_FILTER: &str = "mmux=info";
 
@@ -19,7 +18,7 @@ const DEFAULT_LOG_FILTER: &str = "mmux=info";
     about = "A persistent TUI multiplexer for running agents"
 )]
 struct Cli {
-    /// Path to a TOML config file (default: ~/.config/mmux.toml).
+    /// Daemon config file (default: ~/.config/mmux.toml).
     #[arg(long, env = "MMUX_CONFIG", value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
@@ -27,7 +26,7 @@ struct Cli {
     #[arg(long, env = "MMUX_SOCKET", value_name = "PATH", global = true)]
     socket: Option<PathBuf>,
 
-    /// State directory. Defaults to $XDG_STATE_HOME/mmux.
+    /// Daemon state directory (default: $XDG_STATE_HOME/mmux).
     #[arg(long, env = "MMUX_STATE_DIR", value_name = "PATH", global = true)]
     state_dir: Option<PathBuf>,
 
@@ -45,10 +44,6 @@ enum Command {
     Daemon,
     /// Attach to the running daemon (the default command).
     Attach,
-    /// Run the memory MCP server on stdin/stdout (used by pi).
-    Mcp,
-    /// Inspect and edit the project memory vault.
-    Mem(memcli::MemArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,19 +60,15 @@ async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let config = Config::load(cli.config.as_deref())?;
-    let state_dir = daemon::resolve_state_dir(cli.state_dir.clone());
-    let socket = daemon::resolve_socket(cli.socket.clone());
-
-    let command = cli.command.unwrap_or(Command::Attach);
-    if !matches!(command, Command::Attach) {
-        init_tracing();
-    }
-
-    match command {
-        Command::Mem(args) => memcli::run(&config, args, state_dir.as_deref()),
-        Command::Mcp => memcli::run_mcp(&config, state_dir.as_deref()),
-        Command::Daemon => daemon::run(config, state_dir, socket, cli.config.clone()).await,
+    let socket = daemon::resolve_socket(cli.socket);
+    match cli.command.unwrap_or(Command::Attach) {
+        Command::Daemon => {
+            init_tracing();
+            let config_path = cli.config.as_deref().map(daemon::expand_path);
+            let config = Config::load(config_path.as_deref())?;
+            let state_dir = daemon::resolve_state_dir(cli.state_dir);
+            daemon::run(config, state_dir, socket, config_path).await
+        }
         Command::Attach => client::run(&socket)
             .await
             .context("could not attach to the mmux daemon"),

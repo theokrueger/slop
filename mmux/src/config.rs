@@ -17,14 +17,12 @@ pub const DEFAULT_SHELL: &str = "bash";
 pub const DEFAULT_HISTORY: u32 = 2000;
 
 /// Top-level mmux configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[derive(Default)]
 pub struct Config {
     pub terminal: TerminalConfig,
     pub workspace: WorkspaceConfig,
     pub integrations: IntegrationsConfig,
-    pub memory: MemoryConfig,
 }
 
 impl Config {
@@ -72,9 +70,6 @@ impl Config {
         if self.workspace.root.as_os_str().is_empty() {
             return Err("workspace.root must not be empty".into());
         }
-        if self.integrations.pi.agent_dir.as_os_str().is_empty() {
-            return Err("integrations.pi.agent_dir must not be empty".into());
-        }
         if self.integrations.bash.command.trim().is_empty() {
             return Err("integrations.bash.command must not be empty".into());
         }
@@ -90,7 +85,6 @@ impl Config {
         if self.integrations.bash.command.contains('\0') {
             return Err("integrations.bash.command must not contain a NUL byte".into());
         }
-        self.memory.validate()?;
         Ok(())
     }
 }
@@ -152,7 +146,6 @@ impl Default for WorkspaceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct IntegrationsConfig {
-    pub pi: PiConfig,
     pub bash: BashConfig,
 }
 
@@ -168,63 +161,6 @@ impl Default for BashConfig {
         Self {
             command: DEFAULT_SHELL.into(),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PiConfig {
-    /// Directory containing pi's `mcp.json`. mmux only reads it.
-    pub agent_dir: PathBuf,
-}
-
-impl Default for PiConfig {
-    fn default() -> Self {
-        Self {
-            agent_dir: PathBuf::from("~/.pi/agent"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MemoryConfig {
-    pub enabled: bool,
-    /// Maximum size of one document, in bytes.
-    pub max_doc_bytes: usize,
-    /// Previous versions kept per document; 0 disables history.
-    pub history_versions: usize,
-    /// Allow agents to write through MCP. Reads are always allowed.
-    pub agent_writes: bool,
-    /// Integration used to edit a memory document. It must support opening
-    /// files; currently only `emacs`.
-    pub editor: String,
-}
-
-impl Default for MemoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_doc_bytes: 65_536,
-            history_versions: 20,
-            agent_writes: true,
-            editor: "emacs".into(),
-        }
-    }
-}
-
-impl MemoryConfig {
-    fn validate(&self) -> Result<(), String> {
-        if !(1024..=4 * 1024 * 1024).contains(&self.max_doc_bytes) {
-            return Err("memory.max_doc_bytes must be between 1024 and 4194304".into());
-        }
-        if self.history_versions > 100 {
-            return Err("memory.history_versions must be at most 100".into());
-        }
-        if self.editor != "emacs" {
-            return Err("memory.editor must be a file-capable integration (emacs)".into());
-        }
-        Ok(())
     }
 }
 
@@ -298,6 +234,7 @@ mod tests {
             "[logging]\nfilter = \"mmux=info\"\n",
             "[memory]\ndir = \"/tmp\"\n",
             "[memory]\npi_agent_dir = \"/tmp\"\n",
+            "[integrations.pi]\nagent_dir = \"/tmp\"\n",
         ] {
             assert!(Config::from_toml(text).is_err(), "{text}");
         }
@@ -305,11 +242,6 @@ mod tests {
 
     #[test]
     fn validates_integration_settings() {
-        let err = Config::from_toml("[integrations.pi]\nagent_dir = \"\"\n").unwrap_err();
-        assert!(
-            format!("{err:#}").contains("integrations.pi.agent_dir"),
-            "{err:#}"
-        );
         let err = Config::from_toml("[integrations.bash]\ncommand = \"\"\n").unwrap_err();
         assert!(
             format!("{err:#}").contains("integrations.bash.command"),
@@ -317,9 +249,5 @@ mod tests {
         );
         let err = Config::from_toml("[integrations.bash]\ncommand = \"bash -l\"\n").unwrap_err();
         assert!(format!("{err:#}").contains("single program"), "{err:#}");
-        let err = Config::from_toml("[memory]\neditor = \"\"\n").unwrap_err();
-        assert!(format!("{err:#}").contains("memory.editor"), "{err:#}");
-        let err = Config::from_toml("[memory]\neditor = \"pi\"\n").unwrap_err();
-        assert!(format!("{err:#}").contains("memory.editor"), "{err:#}");
     }
 }

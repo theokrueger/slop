@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -19,6 +20,7 @@ use crate::harness::{
     DummyHarness, Harness, HarnessContext, QueueKind, RunMetrics, SessionState, Status,
     StreamUpdate,
 };
+use crate::mcp::{self, Snapshot};
 use crate::menu::{Menu, MenuAction, MenuKind};
 use crate::providers::{self, ModelChoice, ModelVisibility, ProviderStatus};
 use crate::session::{self, BranchPoint, SessionInfo, SessionManager, SessionUsage};
@@ -218,6 +220,99 @@ impl ProviderView {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct McpLogin {
+    pub(crate) server: String,
+    pub(crate) url: Option<String>,
+    pub(crate) input: Option<String>,
+}
+
+#[derive(Debug)]
+struct McpSignInJob {
+    server: String,
+    control: Arc<Mutex<mcp::oauth::SignInControl>>,
+    receiver: Receiver<mcp::oauth::SignInEvent>,
+}
+
+#[derive(Debug)]
+pub(crate) struct McpView {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) selected: usize,
+    pub(crate) detail: bool,
+    pub(crate) scroll: usize,
+    pub(crate) message: Option<String>,
+    pub(crate) login: Option<McpLogin>,
+}
+
+impl McpView {
+    pub(crate) fn open(data_dir: &Path, cwd: &Path) -> Self {
+        let mut view = Self {
+            snapshot: Snapshot::default(),
+            selected: 0,
+            detail: false,
+            scroll: 0,
+            message: None,
+            login: None,
+        };
+        view.reload(data_dir, cwd);
+        view
+    }
+
+    pub(crate) fn reload(&mut self, data_dir: &Path, cwd: &Path) {
+        let selected_name = self.selected().map(|status| status.name.clone());
+        self.snapshot = mcp::snapshot(data_dir, cwd);
+        self.snapshot.servers.sort_by(|left, right| {
+            left.state
+                .attention_rank(left.enabled)
+                .cmp(&right.state.attention_rank(right.enabled))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if let Some(name) = selected_name
+            && let Some(index) = self
+                .snapshot
+                .servers
+                .iter()
+                .position(|status| status.name == name)
+        {
+            self.selected = index;
+            return;
+        }
+        self.selected = self
+            .selected
+            .min(self.snapshot.servers.len().saturating_sub(1));
+    }
+
+    pub(crate) fn selected(&self) -> Option<&crate::mcp::ServerStatus> {
+        self.snapshot.servers.get(self.selected)
+    }
+
+    fn select(&mut self, forward: bool) {
+        if self.snapshot.servers.is_empty() {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % self.snapshot.servers.len()
+        } else {
+            self.selected
+                .checked_sub(1)
+                .unwrap_or(self.snapshot.servers.len() - 1)
+        };
+        self.scroll = 0;
+    }
+
+    fn select_page(&mut self, forward: bool) {
+        if self.snapshot.servers.is_empty() {
+            return;
+        }
+        self.selected = if forward {
+            (self.selected + 5).min(self.snapshot.servers.len() - 1)
+        } else {
+            self.selected.saturating_sub(5)
+        };
+        self.scroll = 0;
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     pub chat: ChatLog,
@@ -246,6 +341,9 @@ pub struct App {
     prompt_history_draft: Option<String>,
     pub(crate) completion_root: PathBuf,
     pub(crate) provider_view: Option<ProviderView>,
+    pub(crate) mcp_view: Option<McpView>,
+    mcp_refresh: Option<Receiver<Result<String, String>>>,
+    mcp_signin: Option<McpSignInJob>,
     pub(crate) session_view: Option<SessionView>,
     pub(crate) branch_view: Option<BranchView>,
     pub(crate) provider_data_dir: PathBuf,
@@ -314,6 +412,9 @@ impl App {
             prompt_history_draft: None,
             completion_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             provider_view: None,
+            mcp_view: None,
+            mcp_refresh: None,
+            mcp_signin: None,
             session_view: None,
             branch_view: None,
             provider_data_dir: providers::default_data_dir(),
@@ -754,6 +855,430 @@ impl App {
                     timing: Timing::new(0, 0),
                 });
             }
+        }
+    }
+
+    pub(crate) fn open_mcp_view(&mut self) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let mut view = McpView::open(&data_dir, &cwd);
+        if let Some(error) = view.snapshot.errors.first() {
+            view.message = Some(format!("Config error: {error}"));
+        }
+        self.mcp_view = Some(view);
+        self.start_mcp_connect_all();
+    }
+
+    fn start_mcp_connect_all(&mut self) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            crate::mcp::connect_all(&data_dir, &cwd);
+            let _ = sender.send(Ok(String::new()));
+        });
+        self.mcp_refresh = Some(receiver);
+    }
+
+    fn start_mcp_reconnect(&mut self, name: String) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match crate::mcp::reconnect(&data_dir, &cwd, &name) {
+                Ok(()) => Ok(format!("Reconnected {name}")),
+                Err(error) => Err(error),
+            };
+            let _ = sender.send(result);
+        });
+        self.mcp_refresh = Some(receiver);
+    }
+
+    fn reload_mcp_view(&mut self) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        if let Some(view) = &mut self.mcp_view {
+            view.reload(&data_dir, &cwd);
+        }
+    }
+
+    pub fn poll_mcp(&mut self) {
+        self.poll_mcp_refresh();
+        self.poll_mcp_signin();
+    }
+
+    fn poll_mcp_refresh(&mut self) {
+        let Some(receiver) = self.mcp_refresh.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Ok(String::new()),
+            Err(TryRecvError::Empty) => {
+                self.reload_mcp_view();
+                return;
+            }
+        };
+        self.mcp_refresh = None;
+        self.reload_mcp_view();
+        if let Some(view) = &mut self.mcp_view {
+            match result {
+                Ok(message) if !message.is_empty() => view.message = Some(message),
+                Err(error) => view.message = Some(format!("MCP error: {error}")),
+                _ => {}
+            }
+        }
+    }
+
+    fn poll_mcp_signin(&mut self) {
+        let mut url_event = None;
+        let mut finished = None;
+        if let Some(job) = &self.mcp_signin {
+            match job.receiver.try_recv() {
+                Ok(mcp::oauth::SignInEvent::AuthorizationUrl(url)) => url_event = Some(url),
+                Ok(mcp::oauth::SignInEvent::Finished(result)) => {
+                    finished = Some((job.server.clone(), result))
+                }
+                Err(TryRecvError::Disconnected) => {
+                    finished = Some((job.server.clone(), Err("Sign-in ended unexpectedly".into())))
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(url) = url_event
+            && let Some(view) = &mut self.mcp_view
+        {
+            if let Some(login) = &mut view.login {
+                login.url = Some(url);
+                login.input = Some(String::new());
+            }
+            view.message = Some("Approve access in your browser".into());
+        }
+        if let Some((server, result)) = finished {
+            self.mcp_signin = None;
+            let cwd = self.session.cwd().to_owned();
+            let data_dir = self.provider_data_dir.clone();
+            if let Some(view) = &mut self.mcp_view {
+                view.login = None;
+                view.message = Some(match &result {
+                    Ok(message) => message.clone(),
+                    Err(error) if error == "Sign-in cancelled" => "Sign-in cancelled".into(),
+                    Err(error) => format!("Sign-in failed: {error}"),
+                });
+                view.reload(&data_dir, &cwd);
+            }
+            if result.is_ok() {
+                self.start_mcp_reconnect(server);
+            }
+        }
+    }
+
+    fn start_mcp_sign_in(&mut self, name: String) {
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let server = match mcp::find_server(&data_dir, &cwd, &name) {
+            Ok(server) => server,
+            Err(error) => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.message = Some(format!("Sign-in failed: {error:#}"));
+                }
+                return;
+            }
+        };
+        let challenge = self
+            .mcp_view
+            .as_ref()
+            .and_then(|view| view.selected())
+            .and_then(|status| match &status.state {
+                mcp::StatusState::NeedsAuth(challenge) => Some(challenge.clone()),
+                _ => None,
+            });
+        let control = Arc::new(Mutex::new(mcp::oauth::SignInControl::default()));
+        let worker_control = Arc::clone(&control);
+        let (sender, receiver) = mpsc::channel();
+        let worker_data = data_dir;
+        std::thread::spawn(move || {
+            mcp::oauth::run_sign_in(
+                &worker_data,
+                &server,
+                challenge,
+                mcp::oauth::SignInOptions::default(),
+                worker_control,
+                sender,
+            );
+        });
+        self.mcp_signin = Some(McpSignInJob {
+            server: name.clone(),
+            control,
+            receiver,
+        });
+        if let Some(view) = &mut self.mcp_view {
+            view.login = Some(McpLogin {
+                server: name,
+                url: None,
+                input: Some(String::new()),
+            });
+            view.message = Some("Starting OAuth sign-in…".into());
+        }
+    }
+
+    fn cancel_mcp_sign_in(&mut self) {
+        if let Some(job) = &self.mcp_signin
+            && let Ok(mut control) = job.control.lock()
+        {
+            control.cancelled = true;
+        }
+        self.mcp_signin = None;
+        if let Some(view) = &mut self.mcp_view {
+            view.login = None;
+            view.message = Some("Sign-in cancelled".into());
+        }
+    }
+
+    fn handle_mcp_login_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_mcp_sign_in();
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cancel_mcp_sign_in();
+            }
+            KeyCode::Enter => {
+                let input = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.login.as_mut())
+                    .and_then(|login| login.input.as_mut())
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                let input = input.trim().to_owned();
+                if input.is_empty() {
+                    return;
+                }
+                if let Some(job) = &self.mcp_signin
+                    && let Ok(mut control) = job.control.lock()
+                {
+                    control.pasted_redirect = Some(input);
+                }
+                if let Some(view) = &mut self.mcp_view {
+                    view.message = Some("Completing sign-in…".into());
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.login.as_mut())
+                    .and_then(|login| login.input.as_mut())
+                {
+                    input.pop();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(input) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.login.as_mut())
+                    .and_then(|login| login.input.as_mut())
+                {
+                    input.clear();
+                }
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(input) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.login.as_mut())
+                    .and_then(|login| login.input.as_mut())
+                {
+                    input.push(character);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mcp_key(&mut self, key: KeyEvent) {
+        if self
+            .mcp_view
+            .as_ref()
+            .is_some_and(|view| view.login.is_some())
+        {
+            self.handle_mcp_login_key(key);
+            return;
+        }
+        let data_dir = self.provider_data_dir.clone();
+        let cwd = self.session.cwd().to_owned();
+        let detail = self.mcp_view.as_ref().is_some_and(|view| view.detail);
+        match key.code {
+            KeyCode::Esc => {
+                if detail {
+                    if let Some(view) = self.mcp_view.as_mut() {
+                        view.detail = false;
+                        view.scroll = 0;
+                    }
+                } else {
+                    self.mcp_view = None;
+                }
+                return;
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mcp_view = None;
+                return;
+            }
+            KeyCode::Up => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = view.scroll.saturating_sub(1);
+                    } else {
+                        view.select(false);
+                    }
+                }
+                return;
+            }
+            KeyCode::Down => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = view.scroll.saturating_add(1);
+                    } else {
+                        view.select(true);
+                    }
+                }
+                return;
+            }
+            KeyCode::PageUp => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = view.scroll.saturating_sub(5);
+                    } else {
+                        view.select_page(false);
+                    }
+                }
+                return;
+            }
+            KeyCode::PageDown => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = view.scroll.saturating_add(5);
+                    } else {
+                        view.select_page(true);
+                    }
+                }
+                return;
+            }
+            KeyCode::Home => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = 0;
+                    } else if !view.snapshot.servers.is_empty() {
+                        view.selected = 0;
+                        view.scroll = 0;
+                    }
+                }
+                return;
+            }
+            KeyCode::End => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    if view.detail {
+                        view.scroll = usize::MAX;
+                    } else if !view.snapshot.servers.is_empty() {
+                        view.selected = view.snapshot.servers.len() - 1;
+                        view.scroll = 0;
+                    }
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(view) = self.mcp_view.as_mut() {
+                    view.detail = !view.detail;
+                    view.scroll = 0;
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let selected = self
+            .mcp_view
+            .as_ref()
+            .and_then(|view| view.selected().cloned());
+        let Some(status) = selected else {
+            return;
+        };
+        let mut message = None;
+        match key.code {
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                let enabled = !status.enabled;
+                message = Some(
+                    match mcp::set_enabled(&data_dir, &cwd, &status.name, enabled) {
+                        Ok(()) => format!(
+                            "{} {}",
+                            status.name,
+                            if enabled { "enabled" } else { "disabled" }
+                        ),
+                        Err(error) => format!("Could not change server: {error:#}"),
+                    },
+                );
+                if enabled {
+                    self.start_mcp_connect_all();
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                message = Some(match mcp::cycle_exposure(&data_dir, &cwd, &status.name) {
+                    Ok(exposure) => format!("{} exposure: {}", status.name, exposure.as_str()),
+                    Err(error) => format!("Could not change exposure: {error:#}"),
+                });
+            }
+            KeyCode::Char('l') => {
+                if !status.oauth {
+                    message = Some(format!(
+                        "{} does not use OAuth (only HTTP servers without an Authorization header or auth do)",
+                        status.name
+                    ));
+                } else if self.mcp_signin.is_some() {
+                    message = Some("A sign-in is already in progress".into());
+                } else {
+                    self.start_mcp_sign_in(status.name.clone());
+                    message = Some(format!("Starting OAuth sign-in for {}…", status.name));
+                }
+            }
+            KeyCode::Char('L') => {
+                if !status.oauth {
+                    message = Some(format!("{} does not use OAuth", status.name));
+                } else {
+                    message = Some(match mcp::logout(&data_dir, &cwd, &status.name) {
+                        Ok(true) => {
+                            if status.enabled {
+                                self.start_mcp_reconnect(status.name.clone());
+                            }
+                            format!("Signed out of {}", status.name)
+                        }
+                        Ok(false) => format!("No stored credentials for {}", status.name),
+                        Err(error) => format!("Could not sign out: {error:#}"),
+                    });
+                }
+            }
+            KeyCode::Char('r') => {
+                if !status.enabled {
+                    message = Some(format!("{} is disabled; press e to enable it", status.name));
+                } else {
+                    self.start_mcp_reconnect(status.name.clone());
+                    message = Some(format!("Reconnecting {}…", status.name));
+                }
+            }
+            KeyCode::Char('R') => {
+                message = Some("Reloading MCP servers…".into());
+                self.start_mcp_connect_all();
+            }
+            _ => {}
+        }
+        if let Some(view) = self.mcp_view.as_mut() {
+            view.reload(&data_dir, &cwd);
+            view.message = message.or(view.message.take());
         }
     }
 
@@ -2020,6 +2545,7 @@ impl App {
         self.sync_menu();
         let modal = self.tree_view.is_some()
             || self.provider_view.is_some()
+            || self.mcp_view.is_some()
             || self.session_view.is_some()
             || self.branch_view.is_some();
         match event {
@@ -2028,6 +2554,18 @@ impl App {
                 self.handle_key(key);
             }
             Event::Paste(text) => {
+                if let Some(input) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.login.as_mut())
+                    .and_then(|login| login.input.as_mut())
+                {
+                    input.push_str(&text);
+                    return;
+                }
+                if self.mcp_view.is_some() {
+                    return;
+                }
                 if self.provider_view.is_none() && self.session_view.is_none() {
                     self.reset_prompt_history();
                 }
@@ -2060,6 +2598,10 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         let key = navigation_key(key);
+        if self.mcp_view.is_some() {
+            self.handle_mcp_key(key);
+            return;
+        }
         if self.tree_view.is_some() {
             self.handle_tree_key(key);
             return;
@@ -2376,7 +2918,17 @@ impl App {
             _ => return,
         };
         for _ in 0..MOUSE_SCROLL_LINES {
-            if let Some(view) = &mut self.tree_view {
+            if let Some(view) = &mut self.mcp_view {
+                if view.detail {
+                    if forward {
+                        view.scroll = view.scroll.saturating_add(1);
+                    } else {
+                        view.scroll = view.scroll.saturating_sub(1);
+                    }
+                } else {
+                    view.select(forward);
+                }
+            } else if let Some(view) = &mut self.tree_view {
                 view.move_selection(forward);
             } else if let Some(view) = &mut self.provider_view {
                 if view.input.is_none() {
@@ -5578,6 +6130,110 @@ mod tests {
         let view = app.provider_view.as_ref().unwrap();
         assert!(!view.statuses[0].logged_in);
         assert!(view.message.as_deref().unwrap().contains("Logged out"));
+    }
+
+    #[test]
+    fn mcp_login_input_pastes_submits_and_cancels() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
+        run_command(&mut app, "mcp");
+
+        let control = Arc::new(Mutex::new(mcp::oauth::SignInControl::default()));
+        let (sender, receiver) = mpsc::channel();
+        app.mcp_signin = Some(McpSignInJob {
+            server: "docs".into(),
+            control: Arc::clone(&control),
+            receiver,
+        });
+        app.mcp_view.as_mut().unwrap().login = Some(McpLogin {
+            server: "docs".into(),
+            url: Some("http://auth.example/authorize".into()),
+            input: Some(String::new()),
+        });
+        app.handle_event(Event::Paste(
+            "http://127.0.0.1:9999/callback?code=abc&state=s1".into(),
+        ));
+        assert_eq!(
+            app.mcp_view
+                .as_ref()
+                .unwrap()
+                .login
+                .as_ref()
+                .unwrap()
+                .input
+                .as_deref(),
+            Some("http://127.0.0.1:9999/callback?code=abc&state=s1")
+        );
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            control.lock().unwrap().pasted_redirect.as_deref(),
+            Some("http://127.0.0.1:9999/callback?code=abc&state=s1")
+        );
+        assert_eq!(
+            app.mcp_view.as_ref().unwrap().message.as_deref(),
+            Some("Completing sign-in…")
+        );
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.mcp_signin.is_none());
+        assert!(control.lock().unwrap().cancelled);
+        let view = app.mcp_view.as_ref().unwrap();
+        assert!(view.login.is_none());
+        assert_eq!(view.message.as_deref(), Some("Sign-in cancelled"));
+        drop(sender);
+    }
+
+    #[test]
+    fn mcp_command_manages_servers_and_writes_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("mcp.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+  "mcpServers": {
+    "demo": {
+      "command": "true",
+      "enabled": false
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.install_session(SessionManager::in_memory(directory.path()));
+
+        run_command(&mut app, "mcp");
+        let view = app.mcp_view.as_ref().unwrap();
+        assert_eq!(view.snapshot.servers.len(), 1);
+        assert_eq!(view.snapshot.servers[0].name, "demo");
+        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Codemode);
+
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        let view = app.mcp_view.as_ref().unwrap();
+        assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Deferred);
+        assert!(view.message.as_deref().unwrap().contains("deferred"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["demo"]["exposure"], "deferred");
+
+        app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE));
+        let view = app.mcp_view.as_ref().unwrap();
+        assert!(view.snapshot.servers[0].enabled);
+        assert!(view.message.as_deref().unwrap().contains("enabled"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(saved["mcpServers"]["demo"].get("enabled").is_none());
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.mcp_view.as_ref().unwrap().detail);
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.mcp_view.as_ref().is_some_and(|view| !view.detail));
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.mcp_view.is_none());
+        app.handle_event(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.mcp_view.is_none());
     }
 
     #[test]

@@ -383,7 +383,7 @@ impl Harness for LiveHarness {
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
             let mut last_usage = providers::Usage::default();
-            let specifications = crate::tools::specs();
+            let specifications = crate::tools::specs_for(&data_dir, &cwd);
             let environment = crate::tools::ToolEnvironment {
                 cwd: &cwd,
                 data_dir: &data_dir,

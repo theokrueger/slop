@@ -38,6 +38,18 @@ supported environment credentials are excluded, except anonymous local Bifrost.
 Alt+H does not reveal logged-out providers. Hiding preserves caches and does not
 disable an active or configured default model. Ctrl+U clears modal text input.
 
+`/mcp` manages Model Context Protocol servers: Up/Down select, Enter opens the
+server details and tool list, `l` signs in to an OAuth server (showing the
+authorization URL and accepting a pasted redirect URL), `L` signs out, `e`
+enables or disables the server, `x` cycles its exposure (`codemode`,
+`deferred`, `direct`, `hidden`), `r` reconnects it, `R` reloads configuration
+and reconnects all enabled servers, and Esc or Ctrl+G closes the screen (Esc in
+details returns to the list; Esc while signing in cancels the sign-in).
+Enabled-state and exposure changes are written back to the `mcp.json` that
+defines the server without replacing unrelated content. Connections are
+attempted in the background when the screen opens and before model requests;
+failures and servers needing sign-in are shown in the list and details.
+
 `/resume` opens the session picker. Tab switches between the current folder and
 all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
 session or permanently deletes an archived one. Esc or Ctrl+C closes the picker.
@@ -61,7 +73,7 @@ conversation. It runs in parallel with no tools, and its answer is displayed in
 the chat without becoming part of the main model context.
 `/export` writes a Markdown transcript under the qw data directory. Left/Right still move
 through the prompt while a command menu is open, and the prompt cursor remains
-visible. The tree, providers, resume, and branch screens render over the chat
+visible. The tree, providers, mcp, resume, and branch screens render over the chat
 area, leaving the status bar and prompt line visible.
 
 Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
@@ -217,6 +229,91 @@ unsafe barrier show a `pending` counter until they start. Tools expose
 the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output
 already streamed into the chat.
+
+## MCP
+
+qw connects to [Model Context Protocol](https://modelcontextprotocol.io)
+servers over stdio and streamable HTTP and exposes their tools to the model.
+Configuration uses the shared `mcpServers` JSON shape:
+
+- `~/.local/share/qw/mcp.json` for user-level servers (the data directory)
+- `<cwd>/.qw/mcp.json` for project servers
+
+A project entry with `command` or `url` replaces a user entry with the same
+name. A project entry with only `enabled`, `exposure`, or `toolExposure` keeps
+the user server's transport, environment, headers, and auth and overrides just
+those fields; `/mcp` saves later changes to that override. Existing `mcp.json`
+files from other clients can be copied over. Server names use letters, digits,
+`_`, and `-`; names that differ only in `-` and `_` share a namespace and cannot
+both be configured.
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    },
+    "docs": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" },
+      "description": "Search the product documentation",
+      "exposure": "direct"
+    }
+  }
+}
+```
+
+Stdio servers accept `command`, `args`, `env`, and `cwd`; relative `cwd` values
+resolve against the session directory, and a leading `~/` in `command`, `args`,
+or `cwd` names the home directory. HTTP servers accept `url` and `headers` (and
+`auth: { "provider": "<name>" }` in the user-level file to send a `/providers`
+credential as a bearer token). `env` and `headers` values expand `${NAME}` or
+`$NAME` environment variables, and a value starting with `!` runs that shell
+command and uses its trimmed stdout. Missing variables or failed commands are
+reported on the server. `timeout` is a positive number of seconds per request
+(default 60), and `enabled: false` keeps a server configured without connecting.
+Legacy SSE endpoints are rejected; use the streamable HTTP URL.
+
+`protocol` is `"auto"` (default) or `"2026-07-28"`. With `auto`, qw starts with
+the `initialize` handshake and, when a server rejects it, asks with
+`server/discover` and speaks the stateless `2026-07-28` revision. A stdio
+server that exits after rejecting `initialize` is started once more with the
+stateless revision. Stateless requests carry the protocol version, client
+info, and client capabilities in `_meta`; `input_required` results (for example
+`roots/list`) are answered and sent again, and HTTP requests mirror the method,
+name, and `x-mcp-header`-annotated tool arguments into `Mcp-Method`,
+`Mcp-Name`, and `Mcp-Param-*` headers. Tools with invalid `x-mcp-header`
+annotations are excluded on stateless HTTP; a header mismatch re-lists the
+tools and sends the call once more.
+
+HTTP servers without an `Authorization` header and without `auth` authenticate
+with OAuth. A server that answers 401 is shown as needing sign-in; press `l` in
+`/mcp` to run the authorization-code flow with PKCE. qw opens the browser and
+listens on a loopback callback (`http://127.0.0.1:<port>/callback` by default),
+and the sign-in screen also accepts a redirected URL pasted from another
+machine. Tokens, client registration, and the pending PKCE verifier live in
+`~/.local/share/qw/mcp-auth.json`, keyed by server namespace and URL. Access
+tokens are refreshed before expiry and once after a 401; a 403 with
+`insufficient_scope` asks for sign-in again. `L` removes stored credentials.
+Dynamic client registration is used unless `oauth.clientId` (and optional
+`oauth.clientSecret`, including `${NAME}` or `!command` values) is configured.
+Other `oauth` fields mirror pi: `callbackPort`, `callbackUrl`, `scope`,
+`clientName`, `clientRegistration` (`"auto"` or `"dcr"`; `"cimd"` is not
+supported by qw), and `authServerMetadataUrl`.
+
+Each server tool is named `mcp__<server>__<tool>`, with characters other than
+letters, digits, and `_` replaced by `_`. Names are limited to 64 characters and
+colliding or overlong names get a deterministic hash suffix. `exposure` and
+`toolExposure` use pi's values (`codemode` default, `deferred`, `direct`,
+`hidden`) and `toolExposure` keys may be exact names or patterns with `*`.
+Because qw has no codemode or tool_search tool, every exposure except `hidden`
+is declared directly to the model, and `toolExposure` still hides individual
+tools. Tool results become text (images are shown as placeholders, binary
+resources are saved under `~/.local/share/qw/tool-output/`); text over 20 KB
+keeps its start and end around a truncation marker and the full text is saved
+under the tool-output directory. MCP connections stay open across turns and a
+failed connection is retried on a later turn or with `/mcp`.
 
 ## Sessions
 
@@ -390,6 +487,7 @@ the edited text after a successful exit. Failures leave the prompt unchanged.
 - `editor`: Unicode-grapheme-safe multiline editing and wrapping
 - `harness`: replaceable `Harness` trait plus dummy and live implementations
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
+- `mcp`: MCP configuration, stdio/streamable HTTP client, tool naming, and connection management
 - `menu`: shared command and `@` file-mention completion menu
 - `providers`: provider registry and implementations, auth, visibility, and cached catalogs
 - `session`: append-only JSONL session storage, listing, continue, and resume

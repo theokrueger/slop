@@ -242,7 +242,7 @@ pub fn neighbor(rects: &[(PaneId, Rect)], current: PaneId, direction: Direction)
     let current_center = center(*current_rect);
     let mut best: Option<(NeighborScore, PaneId)> = None;
     for (id, rect) in rects {
-        if *id == current {
+        if *id == current || rect.width == 0 || rect.height == 0 {
             continue;
         }
         let candidate_center = center(*rect);
@@ -383,27 +383,103 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trip() {
+    fn neighbor_ignores_zero_area_candidates() {
+        let horizontal = [
+            (id(1), Rect::new(0, 0, 4, 4)),
+            (id(2), Rect::new(4, 0, 0, 4)),
+            (id(3), Rect::new(5, 0, 4, 4)),
+        ];
+        assert_eq!(neighbor(&horizontal, id(1), Direction::Right), Some(id(3)));
+
+        let vertical = [
+            (id(1), Rect::new(0, 0, 4, 4)),
+            (id(2), Rect::new(0, 4, 4, 0)),
+            (id(3), Rect::new(0, 5, 4, 4)),
+        ];
+        assert_eq!(neighbor(&vertical, id(1), Direction::Down), Some(id(3)));
+    }
+
+    #[test]
+    fn neighbor_handles_nested_tiny_layouts() {
         let mut layout = Layout::leaf(id(1));
         layout.split(id(1), Axis::Vertical, id(2), false);
+        layout.split(id(2), Axis::Horizontal, id(3), false);
+        layout.split(id(3), Axis::Vertical, id(4), false);
+        let rects = layout.geometry(Rect::new(0, 0, 2, 1));
+        assert_eq!(
+            rects,
+            vec![
+                (id(1), Rect::new(0, 0, 1, 1)),
+                (id(2), Rect::new(1, 0, 1, 0)),
+                (id(3), Rect::new(1, 0, 0, 1)),
+                (id(4), Rect::new(1, 0, 1, 1)),
+            ]
+        );
+
+        assert_eq!(neighbor(&rects, id(1), Direction::Right), Some(id(4)));
+        assert_eq!(neighbor(&rects, id(4), Direction::Up), None);
+        assert_eq!(neighbor(&rects, id(2), Direction::Down), Some(id(4)));
+        assert_eq!(neighbor(&rects, id(3), Direction::Right), Some(id(4)));
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let layout = Layout::Split {
+            axis: Axis::Vertical,
+            ratio: 65,
+            first: Box::new(Layout::leaf(id(1))),
+            second: Box::new(Layout::Split {
+                axis: Axis::Horizontal,
+                ratio: 30,
+                first: Box::new(Layout::leaf(id(2))),
+                second: Box::new(Layout::leaf(id(3))),
+            }),
+        };
         let mut panes = HashMap::new();
-        panes.insert(id(1), PaneConfig::default());
         panes.insert(
-            id(2),
+            id(1),
             PaneConfig {
-                command: vec!["pi".into()],
-                env: Default::default(),
+                command: vec!["sh".into(), "-c".into(), "exec $SHELL".into()],
                 ..Default::default()
             },
         );
+        panes.insert(
+            id(2),
+            PaneConfig {
+                command: vec!["example-agent".into(), "--resume".into()],
+                metadata: [("session_id".into(), "session-123".into())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        panes.insert(id(3), PaneConfig::default());
+
         let config = layout.to_config(&panes);
-        let mut next = 3;
-        let restored = Layout::from_config(&config, &mut |_| {
-            let pane = PaneId::new(next);
+        let mut restored_panes = HashMap::new();
+        let mut next = 4;
+        let restored = Layout::from_config(&config, &mut |pane| {
+            let pane_id = id(next);
             next += 1;
-            pane
+            restored_panes.insert(pane_id, pane.clone());
+            pane_id
         })
         .unwrap();
-        assert_eq!(restored.leaves(), vec![id(3), id(4)]);
+
+        assert_eq!(
+            restored,
+            Layout::Split {
+                axis: Axis::Vertical,
+                ratio: 65,
+                first: Box::new(Layout::leaf(id(4))),
+                second: Box::new(Layout::Split {
+                    axis: Axis::Horizontal,
+                    ratio: 30,
+                    first: Box::new(Layout::leaf(id(5))),
+                    second: Box::new(Layout::leaf(id(6))),
+                }),
+            }
+        );
+        assert_eq!(restored.to_config(&restored_panes), config);
     }
 }
