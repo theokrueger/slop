@@ -1033,6 +1033,7 @@ mod tests {
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         execute(
             &ToolCall {
@@ -1072,6 +1073,7 @@ mod tests {
             session_file: None,
             model: "test",
             thinking_level: "",
+            conversation: &[],
         };
         let call = ToolCall {
             id: "call_stream".into(),
@@ -1174,6 +1176,7 @@ mod tests {
                 session_file: None,
                 model: "test",
                 thinking_level: "off",
+                conversation: &[],
             };
             execute_cancellable(&call, &environment, &thread_flag)
         });

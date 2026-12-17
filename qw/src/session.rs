@@ -1086,7 +1086,11 @@ impl SessionManager {
     /// Compaction starts a new prompt, so it clears the baseline.
     pub fn cache_baseline(&self) -> Option<(u64, bool)> {
         let branch = self.branch();
-        let latest_usage = branch.iter().rposition(|entry| entry.usage.is_some());
+        let latest_usage = branch.iter().rposition(|entry| {
+            entry
+                .usage
+                .is_some_and(|usage| usage.prompt_tokens() > 0 || usage.context_tokens() > 0)
+        });
         let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
         if let (Some(usage_index), Some(compaction_index)) = (latest_usage, latest_compaction)
             && compaction_index > usage_index
@@ -1103,7 +1107,11 @@ impl SessionManager {
 
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let branch = self.branch();
-        let latest_usage = branch.iter().rposition(|entry| entry.usage.is_some())?;
+        let latest_usage = branch.iter().rposition(|entry| {
+            entry
+                .usage
+                .is_some_and(|usage| usage.prompt_tokens() > 0 || usage.context_tokens() > 0)
+        })?;
         let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
         if latest_compaction.is_some_and(|compaction| compaction > latest_usage) {
             return None;
@@ -1131,7 +1139,11 @@ impl SessionManager {
         let branch = self.branch();
         let latest_usage = branch
             .iter()
-            .rposition(|entry| entry.usage.is_some())
+            .rposition(|entry| {
+                entry
+                    .usage
+                    .is_some_and(|usage| usage.prompt_tokens() > 0 || usage.context_tokens() > 0)
+            })
             .map(|index| (index, branch[index].usage.unwrap()));
         let latest_compaction = branch.iter().rposition(|entry| entry.kind == "compaction");
         let estimate = || {

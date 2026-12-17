@@ -1346,7 +1346,10 @@ pub(crate) fn tool_index_at_row(app: &App, row: usize) -> Option<usize> {
     let lines = &app.chat_layout.lines;
     let index = lines.partition_point(|line| line.end() <= row);
     let owner = lines.get(index)?.owner?;
-    matches!(app.chat.get(owner), Some(ChatItem::ToolCall { .. })).then_some(owner)
+    app.chat
+        .get(owner)
+        .is_some_and(ChatItem::is_collapsible)
+        .then_some(owner)
 }
 
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
@@ -4229,5 +4232,214 @@ third"
             terminal.backend().buffer().cell((3, 5)).unwrap().bg,
             theme.cursor
         );
+    }
+
+    #[test]
+    fn agent_dispatch_renders_action_target_message_and_no_timer() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_1".into(),
+            name: "agent".into(),
+            arguments:
+                r#"{"action":"message","target":"worker","message":"Check the failing tests"}"#
+                    .into(),
+            result: r#"{"target":"worker","status":"running","delivered":true}"#.into(),
+            is_error: false,
+            timing: Timing::new(1_200, 1_200),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "> message worker");
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((0, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(!row(&terminal, 0).contains("1.2s"));
+        assert!(
+            row(&terminal, 1).trim().is_empty(),
+            "message starts collapsed"
+        );
+
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "Check the failing tests");
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 1)).unwrap().fg,
+            theme.fg_light
+        );
+        let all = (0..8)
+            .map(|row_index| row(&terminal, row_index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all.contains("delivered"),
+            "successful agent result JSON is hidden"
+        );
+    }
+
+    #[test]
+    fn agent_spawn_shows_task_name_and_multiline_message_without_timer() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_1".into(),
+            name: "agent".into(),
+            arguments: r#"{"action":"spawn","task_name":"worker","message":"Investigate auth\nReport findings"}"#.into(),
+            result: r#"{"task_name":"worker","status":"running"}"#.into(),
+            is_error: false,
+            timing: Timing::new(1_200, 1_200),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "> spawn worker");
+        assert!(!row(&terminal, 0).contains("1.2s"));
+        assert!(
+            row(&terminal, 1).trim().is_empty(),
+            "message starts collapsed"
+        );
+
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "Investigate auth");
+        assert_eq!(row(&terminal, 2).trim_end(), "Report findings");
+        let all = (0..8)
+            .map(|row_index| row(&terminal, row_index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all.contains("\"status\""),
+            "successful agent result JSON is hidden"
+        );
+    }
+
+    #[test]
+    fn agent_instant_actions_hide_timers_but_wait_keeps_its_timer() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_1".into(),
+                name: "agent".into(),
+                arguments: r#"{"action":"stop","target":"worker"}"#.into(),
+                result: r#"{"previous_status":"running"}"#.into(),
+                is_error: false,
+                timing: Timing::new(1_200, 1_200),
+            },
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_2".into(),
+                name: "agent".into(),
+                arguments: r#"{"action":"list"}"#.into(),
+                result: r#"{"agents":[]}"#.into(),
+                is_error: false,
+                timing: Timing::new(1_200, 1_200),
+            },
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_3".into(),
+                name: "agent".into(),
+                arguments: r#"{"action":"wait","timeout_ms":10000}"#.into(),
+                result: r#"{"timed_out":true}"#.into(),
+                is_error: false,
+                timing: Timing::new(1_200, 1_200),
+            },
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "> stop worker");
+        assert!(!row(&terminal, 0).contains("1.2s"));
+        assert_eq!(row(&terminal, 1).trim_end(), "> list");
+        assert!(!row(&terminal, 1).contains("1.2s"));
+        assert!(row(&terminal, 2).starts_with("> wait"));
+        assert!(row(&terminal, 2).trim_end().ends_with("1.2s"));
+    }
+
+    #[test]
+    fn agent_status_system_message_is_collapsible_while_other_system_messages_are_not() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::System {
+            name: "agent".into(),
+            params: "worker completed".into(),
+            body: "answer text".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(50, 6)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "> worker completed");
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((0, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            row(&terminal, 1).trim().is_empty(),
+            "result starts collapsed"
+        );
+
+        let click = |app: &mut App| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.handle_event(Event::Mouse(MouseEvent {
+                    kind,
+                    column: 2,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            }
+        };
+        click(&mut app);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "answer text");
+
+        app.set_chat(vec![ChatItem::System {
+            name: "goal".into(),
+            params: "status".into(),
+            body: "objective text".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim_end(), "goal status");
+        assert_eq!(row(&terminal, 1).trim_end(), "objective text");
+        click(&mut app);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "objective text");
     }
 }

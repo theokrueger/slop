@@ -254,6 +254,8 @@ pub struct HarnessContext<'a> {
     pub data_dir: &'a Path,
     pub thinking_level: &'a str,
     pub system_prompt: &'a str,
+    /// Shared subagent team for this session. `None` disables delegation.
+    pub subagents: Option<crate::subagents::SubagentHub>,
 }
 
 /// Boundary between UI state and a model/tool runtime. Implementations may
@@ -386,6 +388,7 @@ impl Harness for LiveHarness {
         let data_dir = context.data_dir.to_owned();
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
+        let subagents = context.subagents.clone();
         let (sender, receiver) = mpsc::channel();
         let queue_state = Arc::new(Mutex::new(PendingQueues::default()));
         self.queue = Some(Arc::clone(&queue_state));
@@ -398,20 +401,58 @@ impl Harness for LiveHarness {
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
             let mut last_usage = providers::Usage::default();
-            let mut tools = crate::tools::RunTools::new(&data_dir, &cwd);
-            let environment = crate::tools::ToolEnvironment {
-                cwd: &cwd,
-                data_dir: &data_dir,
-                session_id: &session_id,
-                session_file: session_file.as_deref(),
-                model: &model.id,
-                thinking_level: &thinking_level,
+            let (mut tools, request_system_prompt, _root_guard) = match subagents {
+                Some(hub) => {
+                    let surface = crate::subagents::AgentSurface::root(
+                        hub.clone(),
+                        model.clone(),
+                        thinking_level.clone(),
+                    );
+                    let mut prompt = system_prompt;
+                    if !prompt.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&crate::subagents::root_prompt());
+                    let guard = crate::subagents::RootRunGuard::new(hub);
+                    (
+                        crate::tools::RunTools::with_subagents(&data_dir, &cwd, surface),
+                        prompt,
+                        Some(guard),
+                    )
+                }
+                None => (
+                    crate::tools::RunTools::new(&data_dir, &cwd),
+                    system_prompt,
+                    None,
+                ),
             };
             loop {
                 if worker_cancellation.load(Ordering::Relaxed) {
                     return;
                 }
-                let specifications = tools.specifications(&environment);
+                if let Some(surface) = tools.subagents() {
+                    let hub = surface.hub.clone();
+                    let path = surface.path.clone();
+                    for delivered in hub.take_delivered(&path) {
+                        let _ = sender.send(LiveEvent::Item(ChatItem::Context(
+                            delivered.context.clone(),
+                        )));
+                        let _ = sender.send(LiveEvent::Item(delivered.notice));
+                        messages.push(ChatMessage::user(delivered.context));
+                    }
+                }
+                let specifications = {
+                    let environment = crate::tools::ToolEnvironment {
+                        cwd: &cwd,
+                        data_dir: &data_dir,
+                        session_id: &session_id,
+                        session_file: session_file.as_deref(),
+                        model: &model.id,
+                        thinking_level: &thinking_level,
+                        conversation: &messages,
+                    };
+                    tools.specifications(&environment)
+                };
                 let stream_sender = sender.clone();
                 let streamed = providers::complete_streaming_with_options(
                     &data_dir,
@@ -420,10 +461,10 @@ impl Harness for LiveHarness {
                     &messages,
                     &specifications,
                     providers::RequestOptions::new(
-                        if system_prompt.is_empty() {
+                        if request_system_prompt.is_empty() {
                             None
                         } else {
-                            Some(system_prompt.as_str())
+                            Some(request_system_prompt.as_str())
                         },
                         &thinking_level,
                     ),
@@ -557,6 +598,15 @@ impl Harness for LiveHarness {
                                             timing: Timing::new(elapsed_ms, elapsed_ms),
                                         }));
                                 };
+                            let environment = crate::tools::ToolEnvironment {
+                                cwd: &cwd,
+                                data_dir: &data_dir,
+                                session_id: &session_id,
+                                session_file: session_file.as_deref(),
+                                model: &model.id,
+                                thinking_level: &thinking_level,
+                                conversation: &messages,
+                            };
                             let results = crate::tools::execute_batch(
                                 &mut tools,
                                 &tool_calls,
@@ -1045,6 +1095,7 @@ mod tests {
             data_dir: Path::new("."),
             thinking_level: "off",
             system_prompt: "",
+            subagents: None,
         });
         assert!(
             matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))

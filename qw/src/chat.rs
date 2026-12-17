@@ -193,6 +193,12 @@ impl ChatItem {
         }
     }
 
+    /// Tool calls and subagent status notices have expandable details.
+    pub(crate) fn is_collapsible(&self) -> bool {
+        matches!(self, Self::ToolCall { .. })
+            || matches!(self, Self::System { name, .. } if name == "agent")
+    }
+
     /// A textless assistant turn separates tool batches on history replay.
     pub(crate) fn is_tool_round_boundary(&self) -> bool {
         matches!(self, Self::Assistant(text) if text.is_empty())

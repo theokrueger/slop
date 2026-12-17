@@ -1260,6 +1260,7 @@ for line in sys.stdin:
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let result = execute_tool("mcp__fake__sum", r#"{"a": 2, "b": 3}"#, &environment, None);
         assert_eq!(result.output, "5");
@@ -1314,6 +1315,7 @@ for line in sys.stdin:
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let mut tools = RunTools::new(&data_dir, &cwd);
         let names = |tools: &mut RunTools| {
@@ -1411,6 +1413,7 @@ for line in sys.stdin:
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let name = "mcp__a__b__read";
         let mut overlapping = RunTools::new(data_dir, cwd);
@@ -1644,6 +1647,7 @@ server.serve_forever()
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let result = execute_tool(
             "mcp__web__echo",
@@ -1833,6 +1837,7 @@ server.serve_forever()
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let result = execute_tool(
             "mcp__stateless__lookup",
@@ -2148,6 +2153,7 @@ server.serve_forever()
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let result = execute_tool("mcp__remote__ping", "{}", &environment, None);
         assert_eq!(result.output, "pong");

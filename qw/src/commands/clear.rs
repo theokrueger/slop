@@ -19,6 +19,7 @@ impl Command for Clear {
         app.session.reset_leaf();
         let session = app.session.clone();
         app.install_session(session);
+        app.reset_subagents();
         app.status.state = SessionState::New;
     }
 }

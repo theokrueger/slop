@@ -17,9 +17,15 @@ impl ChatBlock for SystemBlock<'_> {
         Some(theme.sys_bg)
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
-        let mut lines = vec![styled_heading(self.name, self.params, theme)];
-        if !self.body.is_empty() {
+    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
+        let agent_notice = self.name == "agent";
+        let heading = if agent_notice {
+            styled_heading(">", self.params, theme)
+        } else {
+            styled_heading(self.name, self.params, theme)
+        };
+        let mut lines = vec![heading];
+        if !self.body.is_empty() && (!agent_notice || show_tool_content) {
             lines.extend(self.body.split('\n').map(|text| {
                 Line::from(Span::styled(
                     text.to_owned(),
@@ -34,7 +40,7 @@ impl ChatBlock for SystemBlock<'_> {
         timed_counter(self.timing)
     }
 
-    fn single_line(&self, index: usize, _show_tool_content: bool) -> bool {
-        index == 0
+    fn single_line(&self, index: usize, show_tool_content: bool) -> bool {
+        index == 0 && (self.name != "agent" || !show_tool_content)
     }
 }

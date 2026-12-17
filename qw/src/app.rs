@@ -605,6 +605,10 @@ pub struct App {
     goal_pending_continuation: Option<String>,
     goal_last_turn_used_tools: bool,
     aside_runs: Vec<Receiver<AsideResult>>,
+    pub(crate) subagents: crate::subagents::SubagentHub,
+    subagent_running_count: usize,
+    subagent_cost_accounted: f64,
+    subagent_wake_suppressed: bool,
     pub(crate) steer_queue: VecDeque<String>,
     pub(crate) follow_up_queue: VecDeque<String>,
     tps: TpsMeter,
@@ -675,6 +679,10 @@ impl App {
             goal_pending_continuation: None,
             goal_last_turn_used_tools: false,
             aside_runs: Vec::new(),
+            subagents: crate::subagents::SubagentHub::new(),
+            subagent_running_count: 0,
+            subagent_cost_accounted: 0.0,
+            subagent_wake_suppressed: false,
             steer_queue: VecDeque::new(),
             follow_up_queue: VecDeque::new(),
             tps: TpsMeter::default(),
@@ -1843,6 +1851,16 @@ impl App {
         self.menu.as_ref()
     }
 
+    /// Stop the current team and start with a fresh subagent hub.
+    pub(crate) fn reset_subagents(&mut self) {
+        self.subagents.shutdown();
+        self.subagents = crate::subagents::SubagentHub::new();
+        self.subagent_running_count = 0;
+        self.subagent_cost_accounted = 0.0;
+        self.subagent_wake_suppressed = false;
+        self.sync_active_modes();
+    }
+
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
         let previous_session_id = self.session.id().to_owned();
@@ -1898,6 +1916,7 @@ impl App {
             self.goal_pending_continuation = None;
             self.goal_last_turn_used_tools = false;
             self.aside_runs.clear();
+            self.reset_subagents();
             self.sync_active_modes();
         }
         if let Some(level) = thinking {
@@ -2119,6 +2138,12 @@ impl App {
         let asides = self.aside_runs.len();
         if asides > 0 {
             self.status.active_modes.push(format!("{asides}aside"));
+        }
+        let subagents = self.subagents.running_count();
+        if subagents > 0 {
+            self.status
+                .active_modes
+                .push(format!("{subagents}subagent"));
         }
     }
 
@@ -2590,6 +2615,84 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Poll background subagents for mode/cost changes and deliver queued
+    /// mailbox updates when the main agent is idle.
+    pub fn poll_subagents(&mut self) {
+        let running = self.subagents.running_count();
+        if running != self.subagent_running_count {
+            self.subagent_running_count = running;
+            self.sync_active_modes();
+        }
+        let total = self.subagents.total_cost_usd();
+        if total > self.subagent_cost_accounted {
+            let delta = total - self.subagent_cost_accounted;
+            self.subagent_cost_accounted = total;
+            if delta > 0.0 {
+                let _ = self.session.append_usage(SessionUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    context_tokens: 0,
+                    context_prompt_tokens: 0,
+                    context_cache_read_tokens: 0,
+                    context_cache_write_tokens: 0,
+                    cost_usd: delta,
+                    missed_tokens: 0,
+                    missed_cost: 0.0,
+                });
+                self.status.cost_usd = (self.status.cost_usd + delta).max(0.0);
+            }
+        }
+        if self.subagent_wake_suppressed
+            || self.harness.is_running()
+            || self.compaction.is_some()
+            || self.goal_evaluation.is_some()
+            || self.goal_pending_eval
+            || self.goal_pending_continuation.is_some()
+            || !self.steer_queue.is_empty()
+            || !self.follow_up_queue.is_empty()
+        {
+            return;
+        }
+        let delivered = self.subagents.take_delivered(crate::subagents::ROOT);
+        if delivered.is_empty() {
+            return;
+        }
+        for update in &delivered {
+            self.push_context(update.context.clone());
+            self.push_chat(update.notice.clone());
+        }
+        if self.current_model.is_some() {
+            let prompt = delivered
+                .last()
+                .map(|update| update.context.clone())
+                .unwrap_or_default();
+            self.dispatch_prompt(&prompt);
+        }
+    }
+
+    pub(crate) fn show_subagents_status(&mut self) {
+        let body = self.subagents.status_text();
+        self.push_chat(ChatItem::System {
+            name: "subagents".into(),
+            params: "status".into(),
+            body,
+            timing: Timing::new(0, 0),
+        });
+        self.follow_bottom();
+    }
+
+    pub(crate) fn show_subagents_usage(&mut self) {
+        self.push_chat(ChatItem::System {
+            name: "subagents".into(),
+            params: "usage".into(),
+            body: "Usage: /subagents [status]".into(),
+            timing: Timing::new(0, 0),
+        });
+        self.follow_bottom();
     }
 
     fn apply_aside(&mut self, result: AsideResult) {
@@ -3398,7 +3501,7 @@ impl App {
     }
 
     fn toggle_tool_expansion(&mut self, index: usize) {
-        if !matches!(self.chat.get(index), Some(ChatItem::ToolCall { .. })) {
+        if !self.chat.get(index).is_some_and(ChatItem::is_collapsible) {
             return;
         }
         let expanded = !self.tool_content_expanded(index);
@@ -3565,6 +3668,7 @@ impl App {
                             })
                             .ok();
                         self.install_session(session);
+                        self.reset_subagents();
                         return;
                     }
                     Err(error) => view.message = Some(format!("Could not branch: {error:#}")),
@@ -4024,6 +4128,7 @@ impl App {
             self.editor.clear();
         } else if self.harness.is_running() {
             self.harness.cancel();
+            self.subagent_wake_suppressed = true;
             self.commit_partial_stream(&[]);
             self.tps.start_message();
             self.restore_queued_drafts();
@@ -4079,6 +4184,7 @@ impl App {
                 if let Ok(editor_text) = self.session.navigate_to(&id) {
                     let session = self.session.clone();
                     self.install_session(session);
+                    self.reset_subagents();
                     if let Some(text) = editor_text {
                         self.editor.set_text(&text);
                     }
@@ -4421,6 +4527,7 @@ impl App {
     }
 
     fn dispatch_prompt(&mut self, prompt: &str) {
+        self.subagent_wake_suppressed = false;
         self.chat_scroll.scroll_to_bottom();
         self.tps.start_message();
         self.goal_pending_eval = false;
@@ -4447,6 +4554,7 @@ impl App {
             data_dir: &data_dir,
             thinking_level: &thinking_level,
             system_prompt: &system_prompt,
+            subagents: Some(self.subagents.clone()),
         });
         for response in responses {
             self.push_chat(response);
@@ -4817,6 +4925,12 @@ fn unquote(value: &str) -> String {
         }
     }
     value.to_owned()
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.subagents.shutdown();
+    }
 }
 
 #[cfg(test)]

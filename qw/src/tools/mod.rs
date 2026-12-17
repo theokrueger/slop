@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::mcp::{self, Exposure};
-use crate::providers::{ToolCall, ToolSpec};
+use crate::providers::{ChatMessage, ToolCall, ToolSpec};
 
 /// One model tool.
 pub trait Tool: Sync {
@@ -47,6 +47,9 @@ pub struct ToolEnvironment<'a> {
     pub session_file: Option<&'a Path>,
     pub model: &'a str,
     pub thinking_level: &'a str,
+    /// Provider-neutral conversation at the time the tool runs. Subagents use
+    /// this snapshot for full-history forks without mutating the parent loop.
+    pub conversation: &'a [ChatMessage],
 }
 
 pub fn find(name: &str) -> Option<&'static dyn Tool> {
@@ -80,6 +83,7 @@ pub(crate) struct RunTools {
     /// Model-facing names bind to an exact catalog entry and mode for each request.
     declared: HashMap<String, (usize, Exposure)>,
     search_declared: bool,
+    subagents: Option<crate::subagents::AgentSurface>,
 }
 
 impl RunTools {
@@ -93,13 +97,31 @@ impl RunTools {
             revealed: HashSet::new(),
             declared: HashMap::new(),
             search_declared: false,
+            subagents: None,
         }
+    }
+
+    pub(crate) fn with_subagents(
+        data_dir: &Path,
+        cwd: &Path,
+        surface: crate::subagents::AgentSurface,
+    ) -> Self {
+        let mut tools = Self::new(data_dir, cwd);
+        tools.subagents = Some(surface);
+        tools
+    }
+
+    pub(crate) fn subagents(&self) -> Option<&crate::subagents::AgentSurface> {
+        self.subagents.as_ref()
     }
 
     pub(crate) fn specifications(&mut self, environment: &ToolEnvironment<'_>) -> Vec<ToolSpec> {
         self.declared.clear();
         self.search_declared = false;
         let mut specs = specs();
+        if self.subagents.is_some() {
+            specs.extend(crate::subagents::specs());
+        }
         if self.catalog.tools.is_empty() {
             return specs;
         }
@@ -222,6 +244,18 @@ pub(crate) fn execute_batch(
             let (result, elapsed) = if call.name == search::NAME {
                 // Results modify the revealed set, not this request's declarations.
                 let result = tools.activate_search_results(&call.arguments, environment);
+                (result, started.elapsed())
+            } else if crate::subagents::is_tool(&call.name) {
+                let result = match &tools.subagents {
+                    Some(surface) => crate::subagents::execute(
+                        surface,
+                        &call.name,
+                        &call.arguments,
+                        environment,
+                        Some(cancelled),
+                    ),
+                    None => error_result(format!("Unknown tool: {}", call.name)),
+                };
                 (result, started.elapsed())
             } else if call.name.starts_with("mcp__") {
                 let result = tools.execute_mcp(call, environment, cancelled);
@@ -388,6 +422,7 @@ mod tests {
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let cancelled = AtomicBool::new(false);
         let started = Instant::now();
@@ -463,6 +498,7 @@ mod tests {
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let cancelled = AtomicBool::new(false);
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -514,6 +550,7 @@ mod tests {
             session_file: None,
             model: "test",
             thinking_level: "off",
+            conversation: &[],
         };
         let result = execute(
             &ToolCall {

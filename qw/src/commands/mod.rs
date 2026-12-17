@@ -16,6 +16,7 @@ mod new;
 mod providers;
 mod resume;
 mod retry;
+mod subagents;
 mod tree;
 
 /// One prompt command.
@@ -137,6 +138,7 @@ pub static COMMANDS: &[&dyn Command] = &[
     &providers::Providers,
     &resume::Resume,
     &retry::Retry,
+    &subagents::Subagents,
     &tree::Tree,
 ];
 
@@ -163,11 +165,11 @@ mod tests {
 
     #[test]
     fn filters_available_commands() {
-        assert_eq!(candidates("").len(), 14);
+        assert_eq!(candidates("").len(), 15);
         assert_eq!(candidates("")[0].name(), "aside");
         assert_eq!(candidates("tr")[0].name(), "tree");
         assert_eq!(candidates("/tr")[0].name(), "tree");
-        assert_eq!(candidates("/").len(), 14);
+        assert_eq!(candidates("/").len(), 15);
         assert!(candidates("he").is_empty());
         assert!(candidates("fork").is_empty());
         assert!(candidates("clone").is_empty());

@@ -18,6 +18,7 @@ pub mod menu;
 pub mod providers;
 pub mod runtime;
 pub mod session;
+pub mod subagents;
 pub mod system_prompt;
 pub mod theme;
 pub mod tools;

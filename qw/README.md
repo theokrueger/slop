@@ -82,10 +82,12 @@ the system-prompt state at the boundary.
 `/aside <question>` asks a side question with a snapshot of the current
 conversation. It runs in parallel with no tools, and its answer is displayed in
 the chat without becoming part of the main model context.
-`/export` writes a Markdown transcript under the qw data directory. Left/Right still move
-through the prompt while a command menu is open, and the prompt cursor remains
-visible. The tree, providers, mcp, resume, and branch screens render over the chat
-area, leaving the status bar and prompt line visible.
+`/export` writes a Markdown transcript under the qw data directory. `/subagents`
+or `/subagents status` shows running and idle background subagents without
+opening a separate screen. Left/Right still move through the prompt while a
+command menu is open, and the prompt cursor remains visible. The tree,
+providers, mcp, resume, and branch screens render over the chat area, leaving
+the status bar and prompt line visible.
 
 Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
 project files and directories with `fd` (falling back to a directory walk),
@@ -110,8 +112,40 @@ cannot spin, and `/goal resume` can restart it.
 
 The parenthesized mode list after the cost shows enabled modes: `goal` while a
 goal is active, `vthink` when thinking traces are shown with Ctrl+T, `vtools`
-when tool output is expanded with Ctrl+O, and `Naside` while N side questions
-are in flight.
+when tool output is expanded with Ctrl+O, `Naside` while N side questions
+are in flight, and `Nsubagent` while N subagents are running.
+
+### Subagents
+
+qw has background subagents modeled after Codex's multi-agent tools. The model
+gets one stable `agent` tool available to both the main agent and its
+children. Its `action` field selects `spawn`, `message`, `wait`, `list`, or
+`stop`. Subagent task paths omit the root prefix: a direct child is named
+`research`, a nested child `research/tests`, and the main agent is `root`. Each
+subagent runs its own
+model conversation and tool loop in the background, shares the same working
+directory and filesystem, and can spawn its own descendants. A full-history fork
+(the default) copies the parent's conversation; `fork_turns: "none"` starts the
+child with a fresh context. Spawned agents inherit the parent's model and
+thinking level by default, with optional `model` and `thinking_level`
+overrides. The single tool declaration stays unchanged between requests,
+keeping the request prefix stable for provider prompt caching.
+
+Up to ten subagents can run at once alongside the main agent (eleven active agents
+including the main agent), with up to 1,000 subagents retained per session.
+`action: "message"` sends a message to an agent and wakes an idle worker,
+starting a new turn in its existing conversation. `action: "stop"` stops a
+worker's current turn and releases its slot; a later message resumes it, and
+queued input can reclaim the slot immediately. Final
+answers, errors, and inter-agent messages are delivered as hidden model-visible
+context in Codex's `Message Type` format; the main chat shows a short
+`subagents` system notice. If the main agent is idle, a delivered result wakes
+it for another turn unless the run was cancelled, compaction is active, or a
+goal evaluation is pending. Child transcripts and team state are in memory only
+and are not written to the session file. Switching to another session or quitting
+stops running agents cooperatively.
+
+
 
 ## Keys
 
@@ -149,7 +183,7 @@ to the prompt as a draft.
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle the selected model's available thinking levels
 - **Ctrl+T**: toggle display of thinking traces (hidden by default)
-- **Ctrl+O**: expand / collapse all tool results and clear per-block overrides (collapsed by default)
+- **Ctrl+O**: expand / collapse all tool results and subagent status details and clear per-block overrides (collapsed by default)
 - **Ctrl+A / Ctrl+E**: beginning / end of the current line
 - **Ctrl+U**: clear the prompt
 - **Ctrl+K**: delete the current prompt line
@@ -388,7 +422,6 @@ Anthropic image/source blocks, Chat Completions `image_url` data URLs,
 Responses `input_image` blocks, and Gemini `inlineData` parts (including
 multimodal function responses for Gemini 3+).
 
-## Sessions
 ## Sessions
 
 Sessions are append-only JSONL trees stored under

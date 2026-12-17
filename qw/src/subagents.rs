@@ -1,0 +1,2745 @@
+//! Background subagents: independent agent threads with a shared workspace and
+//! per-agent mailboxes, modeled after Codex's V2 multi-agent tools.
+//!
+//! The parent and child agents communicate through model-visible context
+//! messages. A child's final response is queued to its parent's mailbox and
+//! delivered as a `ChatItem::Context` on the next model request. All team
+//! state is in memory; child transcripts are not written to the session file.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::chat::{ChatItem, Timing};
+use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolSpec, Usage};
+use crate::tools::{RunTools, ToolEnvironment, ToolResult};
+
+pub const ROOT: &str = "root";
+pub(crate) const MAX_RUNNING_SUBAGENTS: usize = 10;
+const MAX_AGENTS: usize = 1000;
+const MAX_TASK_NAME_CHARS: usize = 32;
+const MAX_PATH_CHARS: usize = 128;
+const MAX_MESSAGE_CHARS: usize = 12_000;
+const DEFAULT_WAIT_TIMEOUT_MS: i64 = 30_000;
+const MIN_WAIT_TIMEOUT_MS: i64 = 10_000;
+const MAX_WAIT_TIMEOUT_MS: i64 = 3_600_000;
+const SUMMARY_LINES: &str = "... (truncated)";
+
+pub(crate) const AGENT_TOOL: &str = "agent";
+const AGENT_ACTIONS: [&str; 5] = ["spawn", "message", "wait", "list", "stop"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentState {
+    Running,
+    Idle,
+    Stopped,
+    Failed,
+}
+
+impl AgentState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingKind {
+    Message,
+    Completion { failed: bool },
+}
+
+impl IncomingKind {
+    fn message_type(self) -> &'static str {
+        match self {
+            Self::Message => "MESSAGE",
+            Self::Completion { .. } => "FINAL_ANSWER",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Incoming {
+    from: String,
+    kind: IncomingKind,
+    text: String,
+}
+
+#[derive(Debug, Default)]
+struct Mailbox {
+    entries: VecDeque<Incoming>,
+    version: u64,
+}
+
+#[derive(Debug)]
+struct AgentRecord {
+    path: String,
+    parent: String,
+    task: String,
+    state: AgentState,
+    model: ModelChoice,
+    thinking_level: String,
+    cwd: PathBuf,
+    data_dir: PathBuf,
+    session_id: String,
+    conversation: Vec<ChatMessage>,
+    turns: u64,
+    elapsed: Duration,
+    active_since: Option<Instant>,
+    usage: Usage,
+    cost_usd: f64,
+    last_result: Option<String>,
+    last_error: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl AgentRecord {
+    fn elapsed_now(&self) -> Duration {
+        self.elapsed
+            + self
+                .active_since
+                .map_or(Duration::ZERO, |started| started.elapsed())
+    }
+}
+
+#[derive(Debug)]
+struct HubState {
+    closed: bool,
+    root_running: bool,
+    agents: Vec<AgentRecord>,
+    mailboxes: HashMap<String, Mailbox>,
+    next_message: u64,
+    total_cost_usd: f64,
+}
+
+impl HubState {
+    fn new() -> Self {
+        let mut mailboxes = HashMap::new();
+        mailboxes.insert(ROOT.to_owned(), Mailbox::default());
+        Self {
+            closed: false,
+            root_running: false,
+            agents: Vec::new(),
+            mailboxes,
+            next_message: 0,
+            total_cost_usd: 0.0,
+        }
+    }
+
+    fn agent_index(&self, path: &str) -> Option<usize> {
+        self.agents.iter().position(|record| record.path == path)
+    }
+
+    fn running_children(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|record| record.state == AgentState::Running)
+            .count()
+    }
+
+    fn enqueue(&mut self, recipient: &str, incoming: Incoming) -> bool {
+        let Some(mailbox) = self.mailboxes.get_mut(recipient) else {
+            return false;
+        };
+        self.next_message = self.next_message.wrapping_add(1);
+        mailbox.entries.push_back(incoming);
+        mailbox.version = mailbox.version.wrapping_add(1);
+        true
+    }
+
+    fn mailbox_entries(&self, recipient: &str) -> Option<&Mailbox> {
+        self.mailboxes.get(recipient)
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    state: Mutex<HubState>,
+    changed: Condvar,
+    executor: Arc<dyn TurnExecutor>,
+}
+
+/// Cloneable handle shared by the app, the parent harness worker, and every
+/// child agent thread.
+#[derive(Debug, Clone)]
+pub struct SubagentHub {
+    inner: Arc<Inner>,
+}
+
+impl Default for SubagentHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A model-facing context message delivered to an agent, paired with the
+/// concise visible notice shown in the main chat.
+#[derive(Debug, Clone)]
+pub(crate) struct Delivered {
+    pub(crate) context: String,
+    pub(crate) notice: ChatItem,
+}
+
+impl SubagentHub {
+    pub fn new() -> Self {
+        Self::with_executor(Arc::new(ModelExecutor))
+    }
+
+    pub(crate) fn with_executor(executor: Arc<dyn TurnExecutor>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(HubState::new()),
+                changed: Condvar::new(),
+                executor,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn running_count(&self) -> usize {
+        let state = self.lock();
+        if state.closed {
+            return 0;
+        }
+        state.running_children()
+    }
+
+    pub fn total_cost_usd(&self) -> f64 {
+        self.lock().total_cost_usd
+    }
+
+    /// Drain an agent's mailbox into model-visible context and UI notices.
+    pub(crate) fn take_delivered(&self, recipient: &str) -> Vec<Delivered> {
+        let mut state = self.lock();
+        let Some(mailbox) = state.mailboxes.get_mut(recipient) else {
+            return Vec::new();
+        };
+        let entries: Vec<_> = mailbox.entries.drain(..).collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        drop(state);
+        entries
+            .into_iter()
+            .map(|incoming| Delivered {
+                context: format_context(recipient, &incoming),
+                notice: delivery_notice(&incoming),
+            })
+            .collect()
+    }
+
+    fn set_root_running(&self, running: bool) {
+        let mut state = self.lock();
+        if !state.closed {
+            state.root_running = running;
+        }
+    }
+
+    /// Stop all running agents and discard team state. Running provider
+    /// requests observe cancellation at their next checkpoint.
+    pub(crate) fn shutdown(&self) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        for record in &mut state.agents {
+            if let Some(cancel) = &record.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        state.agents.clear();
+        state.mailboxes.clear();
+        state.root_running = false;
+        state.total_cost_usd = 0.0;
+        drop(state);
+        self.inner.changed.notify_all();
+    }
+
+    fn spawn(
+        &self,
+        surface: &AgentSurface,
+        environment: &ToolEnvironment<'_>,
+        request: SpawnRequest,
+    ) -> Result<String, String> {
+        let path = spawn_path(&surface.path, &request.task_name)?;
+        let message = request.message.trim();
+        if message.is_empty() {
+            return Err("Empty message can't be sent to an agent".into());
+        }
+        let model = resolve_model(
+            &surface.model,
+            request.model.as_deref(),
+            environment.data_dir,
+        )?;
+        let thinking_level = resolve_thinking_level(
+            &model,
+            request.thinking_level.as_deref(),
+            &surface.thinking_level,
+        )?;
+        let history = if request.fork_history {
+            let same_model =
+                model.provider == surface.model.provider && model.id == surface.model.id;
+            fork_conversation(environment.conversation, same_model)
+        } else {
+            Vec::new()
+        };
+        let mut state = self.lock();
+        if state.closed {
+            return Err("Subagents are no longer available.".into());
+        }
+        if state.agent_index(&path).is_some() {
+            return Err(format!(
+                "Agent {path} already exists. Use agent action `message` to reuse it."
+            ));
+        }
+        if state.running_children() >= MAX_RUNNING_SUBAGENTS {
+            return Err(format!(
+                "No free subagent slots ({MAX_RUNNING_SUBAGENTS} agents are already running). Wait for one to finish or stop one."
+            ));
+        }
+        if state.agents.len() >= MAX_AGENTS {
+            return Err(format!(
+                "Subagent limit reached ({MAX_AGENTS} existing agents). Reuse an existing agent with agent action `message`."
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = AgentRecord {
+            path: path.clone(),
+            parent: surface.path.clone(),
+            task: message.to_owned(),
+            state: AgentState::Running,
+            model,
+            thinking_level,
+            cwd: environment.cwd.to_owned(),
+            data_dir: environment.data_dir.to_owned(),
+            session_id: environment.session_id.to_owned(),
+            conversation: Vec::new(),
+            turns: 0,
+            elapsed: Duration::ZERO,
+            active_since: Some(Instant::now()),
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            last_result: None,
+            last_error: None,
+            cancel: Some(Arc::clone(&cancel)),
+        };
+        state.agents.push(record);
+        state.mailboxes.insert(path.clone(), Mailbox::default());
+        let hub = self.clone();
+        let thread_path = path.clone();
+        let initial_task = message.to_owned();
+        let result = std::thread::Builder::new()
+            .name(format!("qw-{}", thread_path.replace('/', "-")))
+            .spawn(move || {
+                hub.run_worker_thread(thread_path, history, InitialInput::Plain(initial_task));
+            });
+        if let Err(error) = result {
+            state.agents.retain(|record| record.path != path);
+            state.mailboxes.remove(&path);
+            return Err(format!("could not start subagent: {error}"));
+        }
+        drop(state);
+        self.inner.changed.notify_all();
+        Ok(path)
+    }
+
+    fn send_message(
+        &self,
+        caller: &str,
+        target: &str,
+        message: &str,
+    ) -> Result<(String, AgentState), String> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err("Empty message can't be sent to an agent".into());
+        }
+        let mut state = self.lock();
+        let target = resolve_target(&state, caller, target)?;
+        if target == ROOT {
+            let status = if state.root_running {
+                AgentState::Running
+            } else {
+                AgentState::Idle
+            };
+            if !state.enqueue(
+                &target,
+                Incoming {
+                    from: caller.to_owned(),
+                    kind: IncomingKind::Message,
+                    text: message.to_owned(),
+                },
+            ) {
+                return Err(format!("Agent {target} was not found."));
+            }
+            drop(state);
+            self.inner.changed.notify_all();
+            return Ok((target, status));
+        }
+        let Some(index) = state.agent_index(&target) else {
+            return Err(format!("Agent {target} was not found."));
+        };
+        let was_running = state.agents[index].state == AgentState::Running;
+        if !was_running && state.running_children() >= MAX_RUNNING_SUBAGENTS {
+            return Err(format!(
+                "No free subagent slots ({MAX_RUNNING_SUBAGENTS} agents are already running). Wait for one to finish or stop one."
+            ));
+        }
+        if !state.enqueue(
+            &target,
+            Incoming {
+                from: caller.to_owned(),
+                kind: IncomingKind::Message,
+                text: message.to_owned(),
+            },
+        ) {
+            return Err(format!("Agent {target} was not found."));
+        }
+        if !was_running && !self.start_continuation_locked(&mut state, &target) {
+            if let Some(mailbox) = state.mailboxes.get_mut(&target) {
+                mailbox.entries.pop_back();
+            }
+            return Err(format!("could not start subagent {target}"));
+        }
+        let status = AgentState::Running;
+        drop(state);
+        self.inner.changed.notify_all();
+        Ok((target, status))
+    }
+
+    fn stop(&self, caller: &str, target: &str) -> Result<AgentState, String> {
+        let state = self.lock();
+        let target = resolve_target(&state, caller, target)?;
+        if target == ROOT {
+            return Err("The root agent cannot be stopped from a subagent tool.".into());
+        }
+        let Some(index) = state.agent_index(&target) else {
+            return Err(format!("Agent {target} was not found."));
+        };
+        let previous = state.agents[index].state;
+        if previous == AgentState::Running
+            && let Some(cancel) = &state.agents[index].cancel
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        drop(state);
+        self.inner.changed.notify_all();
+        Ok(previous)
+    }
+
+    fn list_agents(&self, caller: &str, path_prefix: Option<&str>) -> Value {
+        let state = self.lock();
+        let prefix = path_prefix
+            .filter(|prefix| !prefix.trim().is_empty())
+            .map(|prefix| {
+                let normalized = normalize_path_reference(prefix);
+                if prefix.trim().starts_with('/')
+                    || prefix.trim() == ROOT
+                    || prefix.trim().starts_with("root/")
+                {
+                    normalized
+                } else {
+                    join_relative(caller, &normalized)
+                }
+            });
+        let matches = |path: &str| {
+            prefix
+                .as_deref()
+                .is_none_or(|prefix| path.starts_with(prefix))
+        };
+        let mut agents = Vec::new();
+        if matches(ROOT) {
+            agents.push(json!({
+                "agent_name": ROOT,
+                "agent_status": if state.root_running { "running" } else { "idle" },
+            }));
+        }
+        for record in &state.agents {
+            if matches(&record.path) {
+                agents.push(json!({
+                    "agent_name": record.path,
+                    "agent_status": record.state.label(),
+                }));
+            }
+        }
+        json!({ "agents": agents })
+    }
+
+    fn wait_mailbox(
+        &self,
+        caller: &str,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(bool, Vec<Incoming>), String> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return Err("Subagents were shut down.".into());
+            }
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                return Err("Wait was cancelled.".into());
+            }
+            let Some(mailbox) = state.mailbox_entries(caller) else {
+                return Err(format!("Agent {caller} has no mailbox."));
+            };
+            if !mailbox.entries.is_empty() {
+                return Ok((false, mailbox.entries.iter().cloned().collect()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok((true, Vec::new()));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            let (next, _) = self
+                .inner
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+    }
+
+    pub(crate) fn status_text(&self) -> String {
+        let state = self.lock();
+        let root_pending = state
+            .mailbox_entries(ROOT)
+            .map_or(0, |mailbox| mailbox.entries.len());
+        if state.agents.is_empty() && root_pending == 0 {
+            return "No subagents.".to_owned();
+        }
+        let running = state.running_children();
+        let idle = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Idle)
+            .count();
+        let stopped = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Stopped)
+            .count();
+        let failed = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Failed)
+            .count();
+        let mut lines = vec![format!(
+            "{running} running, {idle} idle, {stopped} stopped, {failed} failed ({running}/{MAX_RUNNING_SUBAGENTS} slots in use)"
+        )];
+        for record in &state.agents {
+            let pending = state
+                .mailbox_entries(&record.path)
+                .map_or(0, |mailbox| mailbox.entries.len());
+            lines.push(format!(
+                "{}  {}  {}  {} turn{}  {}/{}  thinking={}  ${:.4}  inbox={pending}",
+                record.path,
+                record.state.label(),
+                crate::blocks::format_duration(record.elapsed_now()),
+                record.turns,
+                if record.turns == 1 { "" } else { "s" },
+                record.model.provider,
+                record.model.id,
+                record.thinking_level,
+                record.cost_usd,
+            ));
+            lines.push(format!("  task: {}", preview_line(&record.task, 120)));
+            if let Some(error) = &record.last_error {
+                lines.push(format!("  error: {}", preview_line(error, 120)));
+            } else if let Some(result) = &record.last_result {
+                lines.push(format!("  result: {}", preview_line(result, 120)));
+            }
+        }
+        if root_pending > 0 {
+            lines.push(format!(
+                "main inbox: {root_pending} pending update{}",
+                if root_pending == 1 { "" } else { "s" }
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn run_worker_thread(&self, path: String, history: Vec<ChatMessage>, initial: InitialInput) {
+        let mut history = history;
+        let mut initial = Some(initial);
+        loop {
+            let Some((task, cancel)) = self.prepare_task(
+                &path,
+                history,
+                initial.take().unwrap_or(InitialInput::Continue),
+            ) else {
+                return;
+            };
+            let outcome = self.inner.executor.run(task, self.clone(), cancel);
+            let Some(next_history) = self.finish_turn(&path, outcome) else {
+                return;
+            };
+            history = next_history;
+        }
+    }
+
+    fn prepare_task(
+        &self,
+        path: &str,
+        history: Vec<ChatMessage>,
+        initial: InitialInput,
+    ) -> Option<(TurnTask, Arc<AtomicBool>)> {
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        let index = state.agent_index(path)?;
+        let pending: Vec<_> = state
+            .mailboxes
+            .get_mut(path)
+            .map(|mailbox| mailbox.entries.drain(..).collect())
+            .unwrap_or_default();
+        let record = &state.agents[index];
+        let cancel = record.cancel.clone()?;
+        let mut messages = history;
+        for incoming in pending {
+            messages.push(ChatMessage::user(format_context(path, &incoming)));
+        }
+        match initial {
+            InitialInput::Plain(text) => messages.push(ChatMessage::user(text)),
+            InitialInput::Continue => {}
+        }
+        let mut system_prompt =
+            crate::system_prompt::build(&record.cwd, &record.data_dir, Some(&record.model));
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&subagent_prompt(path, &record.parent));
+        Some((
+            TurnTask {
+                path: path.to_owned(),
+                model: record.model.clone(),
+                thinking_level: record.thinking_level.clone(),
+                system_prompt,
+                cwd: record.cwd.clone(),
+                data_dir: record.data_dir.clone(),
+                session_id: record.session_id.clone(),
+                messages,
+            },
+            cancel,
+        ))
+    }
+
+    /// Start a queued continuation for an agent that already has wake-worthy
+    /// mail. The caller has checked that the agent is not running.
+    fn start_continuation_locked(&self, state: &mut HubState, path: &str) -> bool {
+        let Some(index) = state.agent_index(path) else {
+            return false;
+        };
+        if state.agents[index].state == AgentState::Running {
+            return false;
+        }
+        let has_mail = state
+            .mailbox_entries(path)
+            .is_some_and(|mailbox| !mailbox.entries.is_empty());
+        if !has_mail || state.running_children() >= MAX_RUNNING_SUBAGENTS {
+            return false;
+        }
+        let previous_state = state.agents[index].state;
+        let previous_result = state.agents[index].last_result.clone();
+        let previous_error = state.agents[index].last_error.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let history = {
+            let record = &mut state.agents[index];
+            record.state = AgentState::Running;
+            record.active_since = Some(Instant::now());
+            record.cancel = Some(Arc::clone(&cancel));
+            record.last_result = None;
+            record.last_error = None;
+            std::mem::take(&mut record.conversation)
+        };
+        let history_for_thread = history.clone();
+        let hub = self.clone();
+        let target = path.to_owned();
+        let path_for_thread = target.clone();
+        let result = std::thread::Builder::new()
+            .name(format!("qw-{}", path_for_thread.replace('/', "-")))
+            .spawn(move || {
+                hub.run_worker_thread(target, history_for_thread, InitialInput::Continue);
+            });
+        if let Err(error) = result {
+            if let Some(record) = state.agents.get_mut(index) {
+                record.state = previous_state;
+                record.last_result = previous_result;
+                record.last_error = previous_error;
+                record.active_since = None;
+                record.cancel = None;
+                record.conversation = history;
+            }
+            let _ = error;
+            return false;
+        }
+        true
+    }
+
+    fn finish_turn(&self, path: &str, outcome: TurnOutcome) -> Option<Vec<ChatMessage>> {
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        let index = state.agent_index(path)?;
+        let completed = matches!(&outcome.end, TurnEnd::Completed(_));
+        let has_pending_mail = state
+            .mailbox_entries(path)
+            .is_some_and(|mailbox| !mailbox.entries.is_empty());
+        let continue_with_pending = completed && has_pending_mail;
+        if continue_with_pending {
+            let record = &mut state.agents[index];
+            record.elapsed += record
+                .active_since
+                .take()
+                .map_or(Duration::ZERO, |started| started.elapsed());
+            record.usage = add_usage(record.usage, outcome.usage);
+            let cost = usage_cost(&record.model, &outcome.usage);
+            record.cost_usd += cost;
+            record.turns = record.turns.saturating_add(1);
+            record.active_since = Some(Instant::now());
+            state.total_cost_usd += cost;
+            drop(state);
+            self.inner.changed.notify_all();
+            return Some(outcome.messages);
+        }
+        let restart_self = !completed && has_pending_mail;
+        let (parent, cost, notice_incoming) = {
+            let record = &mut state.agents[index];
+            record.elapsed += record
+                .active_since
+                .take()
+                .map_or(Duration::ZERO, |started| started.elapsed());
+            record.conversation = outcome.messages;
+            record.usage = add_usage(record.usage, outcome.usage);
+            let cost = usage_cost(&record.model, &outcome.usage);
+            record.cost_usd += cost;
+            record.turns = record.turns.saturating_add(1);
+            record.cancel = None;
+            let parent = record.parent.clone();
+            let path = record.path.clone();
+            let incoming = match outcome.end {
+                TurnEnd::Completed(result) => {
+                    record.state = AgentState::Idle;
+                    record.last_result = Some(result.clone());
+                    record.last_error = None;
+                    Some(Incoming {
+                        from: path.clone(),
+                        kind: IncomingKind::Completion { failed: false },
+                        text: limit_text(&result, MAX_MESSAGE_CHARS),
+                    })
+                }
+                TurnEnd::Failed(error) => {
+                    record.state = AgentState::Failed;
+                    record.last_result = None;
+                    record.last_error = Some(error.clone());
+                    let payload = format!(
+                        "Agent errored: {}\n\nThis agent's turn failed. If you still need this agent, use the available collaboration tools to give it another task.",
+                        limit_text(&error, MAX_MESSAGE_CHARS)
+                    );
+                    Some(Incoming {
+                        from: path.clone(),
+                        kind: IncomingKind::Completion { failed: true },
+                        text: payload,
+                    })
+                }
+                TurnEnd::Stopped => {
+                    record.state = AgentState::Stopped;
+                    record.last_error = Some("Turn stopped.".into());
+                    None
+                }
+            };
+            (parent, cost, incoming)
+        };
+        state.total_cost_usd += cost;
+        let notified_parent = notice_incoming.is_some();
+        if let Some(incoming) = notice_incoming {
+            state.enqueue(&parent, incoming);
+        }
+        if restart_self {
+            self.start_continuation_locked(&mut state, path);
+        }
+        if notified_parent && parent != ROOT {
+            let parent_idle = state
+                .agents
+                .iter()
+                .any(|record| record.path == parent && record.state == AgentState::Idle);
+            if parent_idle {
+                self.start_continuation_locked(&mut state, &parent);
+            }
+        }
+        drop(state);
+        self.inner.changed.notify_all();
+        None
+    }
+}
+
+pub(crate) struct RootRunGuard {
+    hub: SubagentHub,
+}
+
+impl RootRunGuard {
+    pub(crate) fn new(hub: SubagentHub) -> Self {
+        hub.set_root_running(true);
+        Self { hub }
+    }
+}
+
+impl Drop for RootRunGuard {
+    fn drop(&mut self) {
+        self.hub.set_root_running(false);
+    }
+}
+
+#[derive(Debug)]
+enum InitialInput {
+    Plain(String),
+    Continue,
+}
+
+#[derive(Debug)]
+pub(crate) struct AgentSurface {
+    pub(crate) hub: SubagentHub,
+    pub(crate) path: String,
+    pub(crate) model: ModelChoice,
+    pub(crate) thinking_level: String,
+}
+
+impl AgentSurface {
+    pub(crate) fn root(hub: SubagentHub, model: ModelChoice, thinking_level: String) -> Self {
+        Self {
+            hub,
+            path: ROOT.to_owned(),
+            model,
+            thinking_level,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SpawnRequest {
+    task_name: String,
+    message: String,
+    fork_history: bool,
+    model: Option<String>,
+    thinking_level: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TurnTask {
+    pub(crate) path: String,
+    pub(crate) model: ModelChoice,
+    pub(crate) thinking_level: String,
+    pub(crate) system_prompt: String,
+    pub(crate) cwd: PathBuf,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) session_id: String,
+    pub(crate) messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TurnOutcome {
+    messages: Vec<ChatMessage>,
+    usage: Usage,
+    end: TurnEnd,
+}
+
+#[derive(Debug)]
+pub(crate) enum TurnEnd {
+    Completed(String),
+    Failed(String),
+    Stopped,
+}
+
+impl TurnOutcome {
+    fn completed(messages: Vec<ChatMessage>, usage: Usage, result: String) -> Self {
+        Self {
+            messages,
+            usage,
+            end: TurnEnd::Completed(result),
+        }
+    }
+
+    fn failed(messages: Vec<ChatMessage>, usage: Usage, error: String) -> Self {
+        Self {
+            messages,
+            usage,
+            end: TurnEnd::Failed(error),
+        }
+    }
+
+    fn stopped(messages: Vec<ChatMessage>, usage: Usage) -> Self {
+        Self {
+            messages,
+            usage,
+            end: TurnEnd::Stopped,
+        }
+    }
+}
+
+pub(crate) trait TurnExecutor: Debug + Send + Sync {
+    fn run(&self, task: TurnTask, hub: SubagentHub, cancel: Arc<AtomicBool>) -> TurnOutcome;
+}
+
+#[derive(Debug)]
+struct ModelExecutor;
+
+impl TurnExecutor for ModelExecutor {
+    fn run(&self, task: TurnTask, hub: SubagentHub, cancel: Arc<AtomicBool>) -> TurnOutcome {
+        let surface = AgentSurface {
+            hub: hub.clone(),
+            path: task.path.clone(),
+            model: task.model.clone(),
+            thinking_level: task.thinking_level.clone(),
+        };
+        let mut tools = RunTools::with_subagents(&task.data_dir, &task.cwd, surface);
+        let mut messages = task.messages;
+        let mut usage = Usage::default();
+        let provider_session = format!("{}:{}", task.session_id, task.path);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return TurnOutcome::stopped(messages, usage);
+            }
+            for delivered in hub.take_delivered(&task.path) {
+                messages.push(ChatMessage::user(delivered.context));
+            }
+            let specifications = {
+                let environment = ToolEnvironment {
+                    cwd: &task.cwd,
+                    data_dir: &task.data_dir,
+                    session_id: &task.session_id,
+                    session_file: None,
+                    model: &task.model.id,
+                    thinking_level: &task.thinking_level,
+                    conversation: &messages,
+                };
+                tools.specifications(&environment)
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return TurnOutcome::stopped(messages, usage);
+            }
+            let completion = providers::complete_streaming_with_options(
+                &task.data_dir,
+                &task.model,
+                &provider_session,
+                &messages,
+                &specifications,
+                RequestOptions::new(Some(&task.system_prompt), &task.thinking_level),
+                |_| {},
+            );
+            let completion = match completion {
+                Ok(completion) => completion,
+                Err(error) => {
+                    return TurnOutcome::failed(messages, usage, format!("{error:#}"));
+                }
+            };
+            usage = add_usage(usage, completion.usage);
+            if cancel.load(Ordering::Relaxed) {
+                return TurnOutcome::stopped(messages, usage);
+            }
+            if completion.tool_calls.is_empty() {
+                let result = completion.text.clone();
+                messages.push(ChatMessage::assistant_with_thinking(
+                    completion.text,
+                    completion.thinking,
+                    completion.thinking_signature,
+                ));
+                return TurnOutcome::completed(messages, usage, result);
+            }
+            let checkpoint = messages.len();
+            let calls = completion.tool_calls.clone();
+            messages.push(ChatMessage::assistant_tools_with_thinking(
+                completion.text,
+                completion.thinking,
+                completion.thinking_signature,
+                completion.tool_calls,
+            ));
+            let results = {
+                let environment = ToolEnvironment {
+                    cwd: &task.cwd,
+                    data_dir: &task.data_dir,
+                    session_id: &task.session_id,
+                    session_file: None,
+                    model: &task.model.id,
+                    thinking_level: &task.thinking_level,
+                    conversation: &messages,
+                };
+                crate::tools::execute_batch(
+                    &mut tools,
+                    &calls,
+                    &environment,
+                    &cancel,
+                    &|_| {},
+                    &|_, _| {},
+                    &mut |_, _, _| {},
+                )
+            };
+            if cancel.load(Ordering::Relaxed) || results.len() != calls.len() {
+                messages.truncate(checkpoint);
+                return TurnOutcome::stopped(messages, usage);
+            }
+            for (call, (result, _)) in calls.into_iter().zip(results) {
+                messages.push(ChatMessage::tool_with_images(
+                    result.output,
+                    call.id,
+                    result.images,
+                    result.is_error,
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn is_tool(name: &str) -> bool {
+    name == AGENT_TOOL
+}
+
+/// The single subagent interface, declared once with a stable schema so the
+/// request prefix does not change between model calls and invalidate provider
+/// prompt caching.
+pub(crate) fn specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: AGENT_TOOL.into(),
+        description: "Manage background subagents. Choose `action`: `spawn` creates a new agent and returns its canonical task name; `message` sends a message and wakes an idle worker; `wait` waits for mailbox updates; `list` lists live agents; `stop` stops a worker's current turn and releases its slot.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": AGENT_ACTIONS,
+                    "description": "Operation to perform: spawn, message, wait, list, or stop."
+                },
+                "task_name": {"type": "string", "description": "spawn: task name for the new agent. Use lowercase letters, digits, and underscores."},
+                "message": {"type": "string", "description": "spawn: initial task. message: text for the target agent."},
+                "fork_turns": {"type": "string", "description": "spawn: use \"none\" for a fresh context, or omit / use \"all\" to inherit the full conversation history."},
+                "model": {"type": "string", "description": "spawn: optional model override (provider/id). Omit unless the user explicitly asks for another model."},
+                "thinking_level": {"type": "string", "description": "spawn: optional thinking level override. Omit to inherit the current thinking level."},
+                "target": {"type": "string", "description": "message/stop: agent id or canonical task name from spawn."},
+                "timeout_ms": {"type": "integer", "description": "wait: maximum time to wait in milliseconds (default 30000, minimum 10000, maximum 3600000)."},
+                "path_prefix": {"type": "string", "description": "list: task-path prefix filter without a trailing slash."}
+            },
+            "required": ["action"]
+        }),
+    }]
+}
+
+pub(crate) fn root_prompt() -> String {
+    let concurrency = MAX_RUNNING_SUBAGENTS + 1;
+    format!(
+        r#"You are `root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+
+At the start of your turn, you are the active agent.
+You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
+All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+Use the single `agent` tool with `action` set to `"spawn"` to create a new agent, `"message"` to send a message (an idle worker starts a new turn in its existing conversation), `"wait"` to wait for mailbox updates, `"list"` to inspect agents, or `"stop"` to stop a worker's current turn and release its slot.
+Child agents can also spawn their own sub-agents.
+You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.
+
+Do not spawn sub-agents unless the user or applicable project instructions explicitly ask for sub-agents, delegation, or parallel agent work.
+
+All agents share the same directory and filesystem as you, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
+
+There are {concurrency} available concurrency slots, meaning that up to {concurrency} agents can be active at once, including you.
+When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling. If a subagent's result is needed before you can answer, use `action: "wait"` or continue other work while it runs.
+Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
+
+You will receive messages in user-role context in the form:
+```
+Message Type: MESSAGE | FINAL_ANSWER
+Task name: <recipient>
+Sender: <author>
+Payload:
+<payload text>
+```
+Address agents by the canonical task paths returned by `spawn`.
+"#
+    )
+}
+
+fn subagent_prompt(path: &str, parent: &str) -> String {
+    let concurrency = MAX_RUNNING_SUBAGENTS + 1;
+    format!(
+        r#"You are an agent in a team of agents collaborating to complete a task. Your task path is `{path}`; your parent is `{parent}`.
+
+You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+Use the single `agent` tool with `action` set to `"spawn"` to create a new agent, `"message"` to send a message (an idle worker starts a new turn in its existing conversation), `"wait"` to wait for mailbox updates, `"list"` to inspect agents, or `"stop"` to stop a worker's current turn and release its slot.
+Child agents can also spawn their own sub-agents.
+
+When you provide your final response, that content is delivered back to your parent agent automatically. Use `action: "wait"` only to wait for updates from agents you have spawned.
+
+Do not spawn sub-agents unless the user or applicable project instructions explicitly ask for sub-agents, delegation, or parallel agent work.
+
+All agents share the same directory and filesystem, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
+
+There are {concurrency} available concurrency slots, meaning that up to {concurrency} agents can be active at once, including you.
+When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling.
+Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
+
+You will receive messages in user-role context in the form:
+```
+Message Type: MESSAGE | FINAL_ANSWER
+Task name: <recipient>
+Sender: <author>
+Payload:
+<payload text>
+```
+Address agents by the canonical task paths returned by `spawn`.
+"#
+    )
+}
+
+pub(crate) fn execute(
+    surface: &AgentSurface,
+    name: &str,
+    arguments: &str,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> ToolResult {
+    if name != AGENT_TOOL {
+        return failure(format!("Unknown tool: {name}"));
+    }
+    let mut value: Value = match serde_json::from_str(arguments) {
+        Ok(value) => value,
+        Err(error) => return failure(format!("{AGENT_TOOL}: invalid arguments: {error}")),
+    };
+    let Some(object) = value.as_object_mut() else {
+        return failure(format!(
+            "{AGENT_TOOL}: invalid arguments: expected an object"
+        ));
+    };
+    let Some(action) = object
+        .remove("action")
+        .and_then(|action| action.as_str().map(str::to_owned))
+    else {
+        return failure(format!("{AGENT_TOOL}: missing required `action` argument"));
+    };
+    if !AGENT_ACTIONS.contains(&action.as_str()) {
+        return failure(format!(
+            "{AGENT_TOOL}: unknown action `{action}` (expected {})",
+            AGENT_ACTIONS.join(", ")
+        ));
+    }
+    let args = Value::Object(std::mem::take(object));
+    let result = match action.as_str() {
+        "spawn" => spawn_tool(surface, args, environment),
+        "message" => send_message_tool(surface, args),
+        "wait" => wait_tool(surface, args, cancelled),
+        "list" => list_tool(surface, args),
+        "stop" => stop_tool(surface, args),
+        _ => unreachable!("validated action"),
+    };
+    result.unwrap_or_else(|message| failure(format!("{AGENT_TOOL} {action}: {message}")))
+}
+
+fn parse_args<T>(args: Value) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(args).map_err(|error| format!("invalid arguments: {error}"))
+}
+
+fn spawn_tool(
+    surface: &AgentSurface,
+    args: Value,
+    environment: &ToolEnvironment<'_>,
+) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        task_name: String,
+        message: String,
+        fork_turns: Option<String>,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    }
+
+    let args: Args = parse_args(args)?;
+    let fork_history = match args
+        .fork_turns
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => true,
+        Some(value) if value.eq_ignore_ascii_case("all") => true,
+        Some(value) if value.eq_ignore_ascii_case("none") => false,
+        Some(value) if value.parse::<std::num::NonZeroUsize>().is_ok() => true,
+        Some(_) => return Err("`fork_turns` must be `none` or `all`".into()),
+    };
+    let path = surface.hub.spawn(
+        surface,
+        environment,
+        SpawnRequest {
+            task_name: args.task_name,
+            message: args.message,
+            fork_history,
+            model: args.model,
+            thinking_level: args.thinking_level,
+        },
+    )?;
+    Ok(ok(json!({
+        "task_name": path,
+        "status": "running"
+    })))
+}
+
+fn send_message_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        target: String,
+        message: String,
+    }
+
+    let args: Args = parse_args(args)?;
+    let (target, status) = surface
+        .hub
+        .send_message(&surface.path, &args.target, &args.message)?;
+    Ok(ok(json!({
+        "target": target,
+        "status": status.label(),
+        "delivered": true
+    })))
+}
+
+fn wait_tool(
+    surface: &AgentSurface,
+    args: Value,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        timeout_ms: Option<i64>,
+    }
+
+    let args: Args = parse_args(args)?;
+    let requested = args.timeout_ms;
+    let timeout_ms = match requested {
+        Some(ms) if ms > MAX_WAIT_TIMEOUT_MS => {
+            return Err(format!("timeout_ms must be at most {MAX_WAIT_TIMEOUT_MS}"));
+        }
+        Some(ms) => ms.max(MIN_WAIT_TIMEOUT_MS),
+        None => DEFAULT_WAIT_TIMEOUT_MS,
+    };
+    let (timed_out, updates) = surface.hub.wait_mailbox(
+        &surface.path,
+        Duration::from_millis(timeout_ms as u64),
+        cancelled,
+    )?;
+    let message = if timed_out {
+        if let Some(requested) = requested
+            && requested < timeout_ms
+        {
+            format!(
+                "Wait timed out.\n\nRequested timeout of {requested}ms was clamped to the minimum of {timeout_ms}ms."
+            )
+        } else {
+            "Wait timed out.".to_owned()
+        }
+    } else {
+        "Wait completed.".to_owned()
+    };
+    let updates = updates
+        .into_iter()
+        .map(|incoming| {
+            json!({
+                "type": incoming.kind.message_type(),
+                "sender": incoming.from
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(ok(json!({
+        "message": message,
+        "timed_out": timed_out,
+        "updates": updates
+    })))
+}
+
+fn list_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        path_prefix: Option<String>,
+    }
+
+    let args: Args = parse_args(args)?;
+    Ok(ok(surface
+        .hub
+        .list_agents(&surface.path, args.path_prefix.as_deref())))
+}
+
+fn stop_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        target: String,
+    }
+
+    let args: Args = parse_args(args)?;
+    let previous = surface.hub.stop(&surface.path, &args.target)?;
+    Ok(ok(json!({ "previous_status": previous.label() })))
+}
+
+fn ok(value: Value) -> ToolResult {
+    ToolResult {
+        output: value.to_string(),
+        images: Vec::new(),
+        is_error: false,
+    }
+}
+
+fn failure(message: String) -> ToolResult {
+    ToolResult {
+        output: message,
+        images: Vec::new(),
+        is_error: true,
+    }
+}
+
+fn spawn_path(caller: &str, task_name: &str) -> Result<String, String> {
+    let task_name = task_name.trim();
+    if task_name.is_empty()
+        || task_name.len() > MAX_TASK_NAME_CHARS
+        || !task_name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return Err("task_name must be 1-32 lowercase letters, digits, or underscores".into());
+    }
+    let path = join_relative(caller, task_name);
+    if path == ROOT {
+        return Err("task_name `root` is reserved for the root agent".into());
+    }
+    if path.len() > MAX_PATH_CHARS {
+        return Err(format!("agent path exceeds {MAX_PATH_CHARS} characters"));
+    }
+    Ok(path)
+}
+
+fn join_relative(caller: &str, relative: &str) -> String {
+    let relative = relative.trim_start_matches('/');
+    if caller == ROOT {
+        relative.to_owned()
+    } else {
+        format!("{}/{}", caller.trim_end_matches('/'), relative)
+    }
+}
+
+/// Normalize legacy `/root/worker` and `/worker` spellings to `worker`, while
+/// keeping the root agent itself as `root`.
+fn normalize_path_reference(value: &str) -> String {
+    let trimmed = value.trim().trim_start_matches('/');
+    if trimmed == ROOT {
+        ROOT.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("root/") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_target(state: &HubState, caller: &str, target: &str) -> Result<String, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("target must not be empty".into());
+    }
+    let normalized = normalize_path_reference(target);
+    if target.starts_with('/') || normalized == ROOT {
+        if normalized == ROOT || state.agent_index(&normalized).is_some() {
+            return Ok(normalized);
+        }
+        return Err(format!("Agent {target} was not found."));
+    }
+    if normalized != target && state.agent_index(&normalized).is_some() {
+        return Ok(normalized);
+    }
+    let mut candidates = vec![join_relative(caller, &normalized)];
+    if caller != ROOT {
+        let parent = caller.rsplit_once('/').map_or(ROOT, |(parent, _)| parent);
+        candidates.push(join_relative(parent, &normalized));
+    }
+    for candidate in &candidates {
+        if state.agent_index(candidate).is_some() {
+            return Ok(candidate.clone());
+        }
+    }
+    let suffix = format!("/{normalized}");
+    let mut matches = state
+        .agents
+        .iter()
+        .filter(|record| record.path == normalized || record.path.ends_with(&suffix));
+    if let Some(record) = matches.next()
+        && matches.next().is_none()
+    {
+        return Ok(record.path.clone());
+    }
+    Err(format!("Agent {target} was not found."))
+}
+
+fn resolve_model(
+    parent: &ModelChoice,
+    requested: Option<&str>,
+    data_dir: &Path,
+) -> Result<ModelChoice, String> {
+    let Some(query) = requested.map(str::trim).filter(|query| !query.is_empty()) else {
+        return Ok(parent.clone());
+    };
+    let choices = providers::models(data_dir);
+    let choice = if let Some((provider, id)) = query.split_once('/') {
+        choices
+            .into_iter()
+            .find(|model| model.provider == provider && model.id == id)
+    } else {
+        let mut matches = choices
+            .into_iter()
+            .filter(|model| model.id == query || model.name.eq_ignore_ascii_case(query));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(format!(
+                "Model {query} is ambiguous; use provider/id to choose one."
+            ));
+        }
+        first
+    };
+    choice.ok_or_else(|| {
+        format!("Unknown model {query}. Use /models to see available cached models.")
+    })
+}
+
+fn available_thinking_levels(model: &ModelChoice) -> Vec<String> {
+    let mut levels = if model.thinking_levels.is_empty() {
+        providers::DEFAULT_THINKING_LEVELS
+            .iter()
+            .map(|level| (*level).to_owned())
+            .collect()
+    } else {
+        model.thinking_levels.clone()
+    };
+    levels.sort_by_key(|level| match level.as_str() {
+        "off" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => usize::MAX,
+    });
+    levels
+}
+
+fn resolve_thinking_level(
+    model: &ModelChoice,
+    requested: Option<&str>,
+    inherited: &str,
+) -> Result<String, String> {
+    let levels = available_thinking_levels(model);
+    if let Some(requested) = requested.map(str::trim).filter(|level| !level.is_empty()) {
+        if levels.iter().any(|level| level == requested) {
+            return Ok(requested.to_owned());
+        }
+        return Err(format!(
+            "Unknown thinking_level {requested} for {}/{} (available: {}).",
+            model.provider,
+            model.id,
+            levels.join(", ")
+        ));
+    }
+    if levels.iter().any(|level| level == inherited) {
+        return Ok(inherited.to_owned());
+    }
+    let preferred = [model.default_thinking_level.as_str(), "medium", "high"]
+        .into_iter()
+        .find(|level| !level.is_empty() && levels.iter().any(|available| available == level));
+    Ok(preferred
+        .or_else(|| levels.first().map(String::as_str))
+        .unwrap_or(inherited)
+        .to_owned())
+}
+
+fn fork_conversation(conversation: &[ChatMessage], same_model: bool) -> Vec<ChatMessage> {
+    let mut history = conversation.to_vec();
+    if !same_model {
+        for message in &mut history {
+            message.thinking.clear();
+            message.thinking_signature = None;
+        }
+    }
+    // The current in-flight tool batch has no results yet; do not fork an
+    // unresolved assistant tool-call turn into the child.
+    if history
+        .last()
+        .is_some_and(|message| message.role == "assistant" && !message.tool_calls.is_empty())
+    {
+        history.pop();
+    }
+    history
+}
+
+fn format_context(recipient: &str, incoming: &Incoming) -> String {
+    format!(
+        "Message Type: {}\nTask name: {recipient}\nSender: {}\nPayload:\n{}",
+        incoming.kind.message_type(),
+        incoming.from,
+        incoming.text
+    )
+}
+
+fn delivery_notice(incoming: &Incoming) -> ChatItem {
+    let status = match incoming.kind {
+        IncomingKind::Message => "message",
+        IncomingKind::Completion { failed: false } => "completed",
+        IncomingKind::Completion { failed: true } => "failed",
+    };
+    ChatItem::System {
+        name: "agent".into(),
+        params: format!("{} {status}", incoming.from),
+        body: incoming.text.clone(),
+        timing: Timing::new(0, 0),
+    }
+}
+
+fn preview_line(text: &str, max_chars: usize) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    limit_text(first, max_chars)
+}
+
+fn limit_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut output = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        output.push_str(SUMMARY_LINES);
+    }
+    output
+}
+
+fn add_usage(left: Usage, right: Usage) -> Usage {
+    Usage {
+        input_tokens: left.input_tokens.saturating_add(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_add(right.output_tokens),
+        cache_read_tokens: left
+            .cache_read_tokens
+            .saturating_add(right.cache_read_tokens),
+        cache_write_tokens: left
+            .cache_write_tokens
+            .saturating_add(right.cache_write_tokens),
+    }
+}
+
+fn usage_cost(model: &ModelChoice, usage: &Usage) -> f64 {
+    (usage.input_tokens as f64 * model.input_cost
+        + usage.output_tokens as f64 * model.output_cost
+        + usage.cache_read_tokens as f64 * model.cache_read_cost
+        + usage.cache_write_tokens as f64 * model.cache_write_cost)
+        / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::session::SessionManager;
+
+    use std::sync::Condvar;
+
+    fn test_model() -> ModelChoice {
+        ModelChoice {
+            provider: "test".into(),
+            provider_name: "Test".into(),
+            id: "model".into(),
+            name: "Test Model".into(),
+            context_window: Some(100_000),
+            max_tokens: None,
+            input_cost: 1_000_000.0,
+            output_cost: 2_000_000.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: std::collections::BTreeMap::new(),
+            input: Vec::new(),
+        }
+    }
+
+    fn root_surface(hub: &SubagentHub) -> AgentSurface {
+        AgentSurface::root(hub.clone(), test_model(), "medium".into())
+    }
+
+    fn spawn_agent(
+        hub: &SubagentHub,
+        directory: &Path,
+        surface: &AgentSurface,
+        task_name: &str,
+        message: &str,
+    ) -> Result<String, String> {
+        let environment = ToolEnvironment {
+            cwd: directory,
+            data_dir: directory,
+            session_id: "session",
+            session_file: None,
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        hub.spawn(
+            surface,
+            &environment,
+            SpawnRequest {
+                task_name: task_name.into(),
+                message: message.into(),
+                fork_history: true,
+                model: None,
+                thinking_level: None,
+            },
+        )
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for subagent state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[derive(Debug)]
+    struct ImmediateExecutor {
+        result: String,
+        usage: Usage,
+    }
+
+    impl TurnExecutor for ImmediateExecutor {
+        fn run(
+            &self,
+            mut task: TurnTask,
+            _hub: SubagentHub,
+            _cancel: Arc<AtomicBool>,
+        ) -> TurnOutcome {
+            task.messages
+                .push(ChatMessage::assistant(self.result.clone()));
+            TurnOutcome::completed(task.messages, self.usage, self.result.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingExecutor {
+        started: Mutex<Vec<Vec<ChatMessage>>>,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    impl Default for BlockingExecutor {
+        fn default() -> Self {
+            Self {
+                started: Mutex::new(Vec::new()),
+                released: Mutex::new(false),
+                wake: Condvar::new(),
+            }
+        }
+    }
+
+    impl BlockingExecutor {
+        fn started_count(&self) -> usize {
+            self.started.lock().unwrap().len()
+        }
+
+        fn started_messages(&self, index: usize) -> Vec<ChatMessage> {
+            self.started.lock().unwrap()[index].clone()
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+    }
+
+    impl TurnExecutor for BlockingExecutor {
+        fn run(&self, task: TurnTask, _hub: SubagentHub, cancel: Arc<AtomicBool>) -> TurnOutcome {
+            self.started.lock().unwrap().push(task.messages.clone());
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                if cancel.load(Ordering::Relaxed) {
+                    return TurnOutcome::stopped(task.messages, Usage::default());
+                }
+                let (next, _) = self
+                    .wake
+                    .wait_timeout(released, Duration::from_millis(5))
+                    .unwrap();
+                released = next;
+            }
+            let mut messages = task.messages;
+            messages.push(ChatMessage::assistant("finished"));
+            TurnOutcome::completed(messages, Usage::default(), "finished".into())
+        }
+    }
+
+    #[test]
+    fn spawn_completes_and_delivers_a_final_answer_with_cost() {
+        let hub = SubagentHub::with_executor(Arc::new(ImmediateExecutor {
+            result: "answer".into(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+        }));
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        let path = spawn_agent(&hub, directory.path(), &surface, "worker", "inspect").unwrap();
+        assert_eq!(path, "worker");
+
+        wait_until(|| {
+            hub.lock()
+                .mailbox_entries(ROOT)
+                .is_some_and(|mailbox| !mailbox.entries.is_empty())
+        });
+        assert_eq!(hub.running_count(), 0);
+        assert!((hub.total_cost_usd() - 20.0).abs() < 1e-9);
+
+        let delivered = hub.take_delivered(ROOT);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0].context,
+            "Message Type: FINAL_ANSWER\nTask name: root\nSender: worker\nPayload:\nanswer"
+        );
+        let ChatItem::System {
+            name, params, body, ..
+        } = &delivered[0].notice
+        else {
+            panic!("expected a system notice");
+        };
+        assert_eq!(name, "agent");
+        assert_eq!(params, "worker completed");
+        assert_eq!(body, "answer");
+
+        let status = hub.status_text();
+        assert!(status.contains("worker  idle"), "{status}");
+        assert!(status.contains("1 turn"), "{status}");
+        assert!(status.contains("test/model"), "{status}");
+        assert!(status.contains("result: answer"), "{status}");
+    }
+
+    #[test]
+    fn mailbox_delivery_uses_codex_message_format_for_messages() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "wait").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        let (target, status) = hub.send_message(ROOT, "worker", "hello").unwrap();
+        assert_eq!(target, "worker");
+        assert_eq!(status, AgentState::Running);
+
+        let delivered = hub.take_delivered("worker");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0].context,
+            "Message Type: MESSAGE\nTask name: worker\nSender: root\nPayload:\nhello"
+        );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn wait_returns_mailbox_summaries_and_times_out_without_consuming() {
+        let hub = SubagentHub::new();
+        let (timed_out, updates) = hub
+            .wait_mailbox(ROOT, Duration::from_millis(10), None)
+            .unwrap();
+        assert!(timed_out);
+        assert!(updates.is_empty());
+
+        hub.send_message("worker", ROOT, "done").unwrap();
+        let (timed_out, updates) = hub
+            .wait_mailbox(ROOT, Duration::from_millis(100), None)
+            .unwrap();
+        assert!(!timed_out);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].from, "worker");
+        assert_eq!(updates[0].kind.message_type(), "MESSAGE");
+        // Waiting does not consume the mailbox; the next model request drains it.
+        let delivered = hub.take_delivered(ROOT);
+        assert_eq!(delivered.len(), 1);
+
+        let cancel = AtomicBool::new(true);
+        assert!(
+            hub.wait_mailbox(ROOT, Duration::from_millis(100), Some(&cancel))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn running_cap_and_mode_count_include_nested_children() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        for index in 0..MAX_RUNNING_SUBAGENTS {
+            spawn_agent(
+                &hub,
+                directory.path(),
+                &surface,
+                &format!("worker_{index}"),
+                "work",
+            )
+            .unwrap();
+        }
+        assert_eq!(hub.running_count(), MAX_RUNNING_SUBAGENTS);
+        let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
+        assert!(error.contains("No free subagent slots"), "{error}");
+
+        let mut app = App::new("root".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.subagents = hub.clone();
+        app.poll_subagents();
+        assert!(
+            app.status
+                .active_modes
+                .contains(&format!("{MAX_RUNNING_SUBAGENTS}subagent"))
+        );
+
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+        app.poll_subagents();
+        assert!(app.status.active_modes.is_empty());
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::Context(_)))
+                .count(),
+            MAX_RUNNING_SUBAGENTS,
+            "each child delivers one completion"
+        );
+
+        let path = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap();
+        assert_eq!(path, "extra");
+        wait_until(|| hub.running_count() == 0);
+        app.poll_subagents();
+        assert_eq!(
+            app.chat
+                .iter()
+                .filter(|item| matches!(item, ChatItem::Context(_)))
+                .count(),
+            MAX_RUNNING_SUBAGENTS + 1
+        );
+    }
+
+    #[test]
+    fn send_message_wakes_idle_agents_and_running_inputs_continue_the_same_turn() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "first").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        let (_, status) = hub.send_message(ROOT, "worker", "while running").unwrap();
+        assert_eq!(status, AgentState::Running);
+        assert_eq!(
+            executor.started_count(),
+            1,
+            "running agents only queue input"
+        );
+        let (_, status) = hub.send_message(ROOT, "worker", "note").unwrap();
+        assert_eq!(status, AgentState::Running);
+
+        executor.release();
+        wait_until(|| executor.started_count() == 2);
+        wait_until(|| hub.running_count() == 0);
+        assert_eq!(
+            hub.take_delivered(ROOT).len(),
+            1,
+            "one completion after the queued work"
+        );
+        assert_eq!(hub.status_text().matches("2 turns").count(), 1);
+        let second = executor.started_messages(1);
+        let roles = second
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["user", "assistant", "user", "user"]);
+        assert_eq!(second[0].content, "first");
+        assert_eq!(second[1].content, "finished");
+        assert!(
+            second[2].content.contains("Message Type: MESSAGE")
+                && second[2].content.contains("while running")
+        );
+        assert!(
+            second[3]
+                .content
+                .contains("Message Type: MESSAGE\nTask name: worker\nSender: root\nPayload:\nnote")
+        );
+
+        // An idle worker starts a new turn from the message action with its saved history.
+        let (target, status) = hub.send_message(ROOT, "worker", "next task").unwrap();
+        assert_eq!(target, "worker");
+        assert_eq!(status, AgentState::Running);
+        wait_until(|| executor.started_count() == 3);
+        wait_until(|| hub.running_count() == 0);
+        let third = executor.started_messages(2);
+        assert_eq!(third.len(), 6);
+        assert!(
+            third
+                .last()
+                .unwrap()
+                .content
+                .contains("Message Type: MESSAGE")
+        );
+        assert!(third.last().unwrap().content.contains("next task"));
+        assert_eq!(hub.status_text().matches("3 turns").count(), 1);
+    }
+
+    #[test]
+    fn stop_ends_a_running_turn_without_sending_a_completion_and_message_resumes_it() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        let previous = hub.stop(ROOT, "worker").unwrap();
+        assert_eq!(previous, AgentState::Running);
+        wait_until(|| hub.lock().agents[0].state == AgentState::Stopped);
+        assert!(hub.take_delivered(ROOT).is_empty());
+        let status = hub.status_text();
+        assert!(status.contains("worker  stopped"), "{status}");
+        assert!(hub.stop(ROOT, "worker").unwrap() == AgentState::Stopped);
+
+        executor.release();
+        let (_, state) = hub.send_message(ROOT, "worker", "try again").unwrap();
+        assert_eq!(state, AgentState::Running);
+        wait_until(|| hub.running_count() == 0);
+        assert_eq!(hub.take_delivered(ROOT).len(), 1);
+    }
+
+    #[test]
+    fn shutdown_cancels_running_agents_and_clears_the_team() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        hub.shutdown();
+        assert_eq!(hub.running_count(), 0);
+        assert_eq!(hub.status_text(), "No subagents.");
+        assert!(
+            hub.spawn(
+                &surface,
+                &ToolEnvironment {
+                    cwd: directory.path(),
+                    data_dir: directory.path(),
+                    session_id: "session",
+                    session_file: None,
+                    model: &surface.model.id,
+                    thinking_level: &surface.thinking_level,
+                    conversation: &[],
+                },
+                SpawnRequest {
+                    task_name: "later".into(),
+                    message: "work".into(),
+                    fork_history: false,
+                    model: None,
+                    thinking_level: None,
+                }
+            )
+            .is_err()
+        );
+        executor.release();
+        wait_until(|| hub.lock().closed);
+    }
+
+    #[test]
+    fn tool_handlers_validate_arguments_and_round_trip_json() {
+        let executor = Arc::new(ImmediateExecutor {
+            result: "done".into(),
+            usage: Usage::default(),
+        });
+        let hub = SubagentHub::with_executor(executor);
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "session",
+            session_file: None,
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        let result = execute(
+            &surface,
+            AGENT_TOOL,
+            r#"{"action":"spawn","task_name":"worker","message":"do work"}"#,
+            &environment,
+            None,
+        );
+        assert!(!result.is_error, "{}", result.output);
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["task_name"], "worker");
+        wait_until(|| {
+            hub.lock()
+                .mailbox_entries(ROOT)
+                .is_some_and(|mailbox| !mailbox.entries.is_empty())
+        });
+
+        let listed: Value = serde_json::from_str(
+            &execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"list","path_prefix":"worker"}"#,
+                &environment,
+                None,
+            )
+            .output,
+        )
+        .unwrap();
+        assert_eq!(
+            listed["agents"],
+            json!([{"agent_name": "worker", "agent_status": "idle"}])
+        );
+        let waited: Value = serde_json::from_str(
+            &execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"wait","timeout_ms":10000}"#,
+                &environment,
+                None,
+            )
+            .output,
+        )
+        .unwrap();
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(waited["updates"][0]["type"], "FINAL_ANSWER");
+        assert_eq!(waited["updates"][0]["sender"], "worker");
+
+        let stopped: Value = serde_json::from_str(
+            &execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"stop","target":"worker"}"#,
+                &environment,
+                None,
+            )
+            .output,
+        )
+        .unwrap();
+        assert_eq!(stopped["previous_status"], "idle");
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"spawn","task_name":"Bad-Name","message":"x"}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"spawn","task_name":"x","message":"x","fork_turns":"partial"}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"followup_task","target":"root","message":"x"}"#,
+                &environment,
+                None
+            )
+            .output
+            .contains("unknown action")
+        );
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"message","target":"missing","message":"x"}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"wait","timeout_ms":3600001}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"list","path_prefix":"missing"}"#,
+                &environment,
+                None
+            )
+            .output
+            .contains("[]")
+        );
+        assert!(execute(&surface, AGENT_TOOL, r#"{}"#, &environment, None).is_error);
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"missing"}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
+        assert!(execute(&surface, "agent_spawn", r#"{}"#, &environment, None).is_error);
+    }
+
+    #[test]
+    fn root_and_child_prompts_follow_the_codex_guidance() {
+        let root = root_prompt();
+        assert!(root.contains("You are `root`"));
+        assert!(root.contains("available concurrency slots"));
+        assert!(root.contains("Use the single `agent` tool with `action`"));
+        assert!(!root.contains("`agent_spawn`"));
+        assert!(root.contains("Message Type: MESSAGE | FINAL_ANSWER"));
+        let child = subagent_prompt("worker", ROOT);
+        assert!(child.contains("Your task path is `worker`"));
+        assert!(child.contains("delivered back to your parent agent automatically"));
+        assert!(child.contains("Message Type: MESSAGE | FINAL_ANSWER"));
+    }
+
+    #[test]
+    fn fork_history_drops_an_unresolved_trailing_tool_round() {
+        let conversation = vec![
+            ChatMessage::user("parent"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::assistant_tools(
+                "spawning",
+                vec![providers::ToolCall {
+                    id: "call".into(),
+                    name: AGENT_TOOL.into(),
+                    arguments: r#"{"action":"spawn"}"#.into(),
+                }],
+            ),
+        ];
+        assert_eq!(fork_conversation(&conversation, true).len(), 2);
+        assert_eq!(fork_conversation(&conversation[..2], true).len(), 2);
+        let mut with_thinking = conversation[..2].to_vec();
+        with_thinking[1].thinking = "plan".into();
+        with_thinking[1].thinking_signature = Some("sig".into());
+        let forked = fork_conversation(&with_thinking, false);
+        assert!(forked[1].thinking.is_empty());
+        assert!(forked[1].thinking_signature.is_none());
+        assert_eq!(fork_conversation(&with_thinking, true)[1].thinking, "plan");
+    }
+
+    #[test]
+    fn status_is_empty_without_agents_and_cost_and_usage_accumulate() {
+        let hub = SubagentHub::with_executor(Arc::new(BlockingExecutor::default()));
+        assert_eq!(hub.status_text(), "No subagents.");
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "session",
+            session_file: None,
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        hub.spawn(
+            &surface,
+            &environment,
+            SpawnRequest {
+                task_name: "worker".into(),
+                message: "work".into(),
+                fork_history: false,
+                model: None,
+                thinking_level: None,
+            },
+        )
+        .unwrap();
+        hub.shutdown();
+        assert_eq!(hub.status_text(), "No subagents.");
+        assert_eq!(hub.total_cost_usd(), 0.0);
+    }
+
+    #[test]
+    fn subagents_command_reports_status_without_a_modal() {
+        let mut app = App::new("root".into());
+        crate::commands::find("subagents")
+            .unwrap()
+            .execute(&mut app, "/subagents");
+        assert!(app.tree_view.is_none());
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::System { name, params, body, .. })
+                if name == "subagents" && params == "status" && body == "No subagents."
+        ));
+        crate::commands::find("subagents")
+            .unwrap()
+            .execute(&mut app, "/subagents nonsense");
+        assert!(app.chat.iter().any(|item| {
+            matches!(item, ChatItem::System { name, body, .. }
+                if name == "subagents" && body.contains("Usage: /subagents"))
+        }));
+    }
+
+    #[test]
+    fn agent_tools_are_always_declared_stably_when_a_team_is_present() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        let mut tools = RunTools::with_subagents(directory.path(), directory.path(), surface);
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "session",
+            session_file: None,
+            model: "model",
+            thinking_level: "medium",
+            conversation: &[],
+        };
+        let expected = vec!["bash".to_owned(), AGENT_TOOL.to_owned()];
+        let names = |tools: &mut RunTools| {
+            tools
+                .specifications(&environment)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>()
+        };
+        let initial = names(&mut tools);
+        assert_eq!(initial, expected);
+        assert_eq!(crate::subagents::specs().len(), 1);
+        let spec = crate::subagents::specs().remove(0);
+        assert_eq!(spec.name, AGENT_TOOL);
+        assert_eq!(
+            spec.parameters["properties"]["action"]["enum"],
+            json!(AGENT_ACTIONS)
+        );
+
+        let mut plain = crate::tools::RunTools::new(directory.path(), directory.path());
+        assert!(!names(&mut plain).iter().any(|name| is_tool(name)));
+
+        let calls = vec![providers::ToolCall {
+            id: "call_1".into(),
+            name: AGENT_TOOL.into(),
+            arguments: r#"{"action":"spawn","task_name":"worker","message":"do work"}"#.into(),
+        }];
+        let results = crate::tools::execute_batch(
+            &mut tools,
+            &calls,
+            &environment,
+            &AtomicBool::new(false),
+            &|_| {},
+            &|_, _| {},
+            &mut |_, _, _| {},
+        );
+        assert!(!results[0].0.is_error, "{}", results[0].0.output);
+        wait_until(|| executor.started_count() == 1);
+        assert_eq!(
+            names(&mut tools),
+            expected,
+            "declarations stay stable while an agent runs"
+        );
+
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+        hub.take_delivered(ROOT);
+        assert_eq!(
+            names(&mut tools),
+            expected,
+            "declarations stay stable after an agent idles"
+        );
+    }
+
+    #[test]
+    fn idle_parent_wakes_for_delivery_and_accounts_cost_once() {
+        let executor = Arc::new(ImmediateExecutor {
+            result: "finished work".into(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+        });
+        let hub = SubagentHub::with_executor(executor);
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("root".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.subagents = hub.clone();
+        app.current_model = Some(test_model());
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "inspect").unwrap();
+        wait_until(|| {
+            hub.lock()
+                .mailbox_entries(ROOT)
+                .is_some_and(|mailbox| !mailbox.entries.is_empty())
+        });
+
+        app.poll_subagents();
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::Context(text) if text.contains("FINAL_ANSWER") && text.contains("finished work")
+        )));
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::System { name, params, body, .. }
+                if name == "agent" && params == "worker completed" && body == "finished work"
+        )));
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::Assistant(text) if text.contains("dummy response")
+        )));
+        assert!((app.status.cost_usd - 20.0).abs() < 1e-9);
+        assert_eq!(app.session.usage_totals().cost_usd, app.status.cost_usd);
+        let count = app.chat.len();
+        app.poll_subagents();
+        assert_eq!(app.chat.len(), count, "mailbox is delivered only once");
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Value {
+        use std::io::Read;
+        let mut buffer = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0);
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buffer.len() < header_end + length {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0);
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        serde_json::from_slice(&buffer[header_end..header_end + length]).unwrap()
+    }
+
+    fn respond_sse(stream: &mut std::net::TcpStream, chunks: &[Value]) {
+        use std::io::Write;
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn default_executor_runs_a_tool_round_and_delivers_the_child_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let base = format!("http://{address}/openai/v1");
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(
+                request["messages"].as_array().unwrap().last().unwrap()["content"],
+                "inspect repo"
+            );
+            assert!(request["tools"].as_array().unwrap().iter().any(
+                |tool| tool["function"]["name"] == AGENT_TOOL
+                    && tool["function"]["parameters"]["properties"]["action"]["enum"]
+                        == json!(AGENT_ACTIONS)
+            ));
+            respond_sse(
+                &mut stream,
+                &[
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf hi\"}"}}]}}]}),
+                    json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                ],
+            );
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            let messages = request["messages"].as_array().unwrap();
+            let tool_result = messages
+                .iter()
+                .find(|message| message["role"] == "tool")
+                .unwrap();
+            assert_eq!(tool_result["content"], "hi");
+            respond_sse(
+                &mut stream,
+                &[
+                    json!({"choices": [{"delta": {"content": "final answer"}}]}),
+                    json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+                ],
+            );
+            base
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        providers::login_with_base_url(
+            &data_dir,
+            "bifrost",
+            "",
+            Some(&format!("http://{address}")),
+        )
+        .unwrap();
+        let mut model = test_model();
+        model.provider = "bifrost".into();
+        model.provider_name = "Bifrost".into();
+        model.id = "local/model".into();
+        model.name = "Local".into();
+        model.input_cost = 0.0;
+        model.output_cost = 0.0;
+        model.apis = std::collections::BTreeMap::from([(
+            "chat-completions".into(),
+            format!("http://{address}/openai/v1"),
+        )]);
+        providers::save_cache(
+            &data_dir,
+            &providers::CachedCatalog {
+                provider: "bifrost".into(),
+                endpoint: format!("http://{address}/openai/v1/models"),
+                fetched_at: 0,
+                models: vec![providers::ModelEndpoint {
+                    input: Vec::new(),
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    apis: model.apis.clone(),
+                    context_window: model.context_window,
+                    max_tokens: model.max_tokens,
+                    input_cost: 0.0,
+                    output_cost: 0.0,
+                    cache_read_cost: 0.0,
+                    cache_write_cost: 0.0,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let hub = SubagentHub::new();
+        let surface = AgentSurface::root(hub.clone(), model, "off".into());
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            session_id: "session",
+            session_file: None,
+            model: "local/model",
+            thinking_level: "off",
+            conversation: &[],
+        };
+        hub.spawn(
+            &surface,
+            &environment,
+            SpawnRequest {
+                task_name: "worker".into(),
+                message: "inspect repo".into(),
+                fork_history: false,
+                model: None,
+                thinking_level: None,
+            },
+        )
+        .unwrap();
+        wait_until(|| {
+            hub.lock()
+                .mailbox_entries(ROOT)
+                .is_some_and(|mailbox| !mailbox.entries.is_empty())
+        });
+        let delivered = hub.take_delivered(ROOT);
+        assert!(
+            delivered[0].context.ends_with("Payload:\nfinal answer"),
+            "{}",
+            delivered[0].context
+        );
+        assert!(
+            hub.status_text().contains("worker  idle"),
+            "{}",
+            hub.status_text()
+        );
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn send_message_to_idle_parent_wakes_the_agent() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("root".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.subagents = hub.clone();
+        app.current_model = Some(test_model());
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        hub.send_message("worker", ROOT, "queued note").unwrap();
+        app.poll_subagents();
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::Context(text) if text.contains("Message Type: MESSAGE") && text.contains("queued note")
+        )));
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::System { name, params, body, .. }
+                if name == "agent" && params == "worker message" && body == "queued note"
+        )));
+        assert!(app.chat.iter().any(|item| matches!(
+            item,
+            ChatItem::Assistant(text) if text.contains("dummy response")
+        )));
+        executor.release();
+        hub.shutdown();
+    }
+
+    #[test]
+    fn failed_or_stopped_turns_restart_for_a_pending_message() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        hub.send_message(ROOT, "worker", "queued message").unwrap();
+        let previous = hub.stop(ROOT, "worker").unwrap();
+        assert_eq!(previous, AgentState::Running);
+        wait_until(|| executor.started_count() == 2);
+        let restarted = executor.started_messages(1);
+        assert!(
+            restarted
+                .iter()
+                .any(|message| message.content.contains("queued message"))
+        );
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+        let delivered = hub.take_delivered(ROOT);
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].context.contains("finished"));
+    }
+
+    #[derive(Debug)]
+    struct NestedExecutor {
+        release_grandchild: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        spawned: Mutex<Vec<String>>,
+    }
+
+    impl TurnExecutor for NestedExecutor {
+        fn run(&self, task: TurnTask, hub: SubagentHub, _cancel: Arc<AtomicBool>) -> TurnOutcome {
+            let mut messages = task.messages.clone();
+            if task.path == "parent/child" {
+                if let Some(receiver) = self.release_grandchild.lock().unwrap().take() {
+                    let _ = receiver.recv_timeout(Duration::from_secs(3));
+                }
+                messages.push(ChatMessage::assistant("grandchild answer"));
+                return TurnOutcome::completed(
+                    messages,
+                    Usage::default(),
+                    "grandchild answer".into(),
+                );
+            }
+            if task.path == "parent" {
+                if messages
+                    .iter()
+                    .any(|message| message.content.contains("grandchild answer"))
+                {
+                    messages.push(ChatMessage::assistant("parent handled grandchild"));
+                    return TurnOutcome::completed(
+                        messages,
+                        Usage::default(),
+                        "parent handled grandchild".into(),
+                    );
+                }
+                let surface = AgentSurface {
+                    hub: hub.clone(),
+                    path: task.path.clone(),
+                    model: task.model.clone(),
+                    thinking_level: task.thinking_level.clone(),
+                };
+                let environment = ToolEnvironment {
+                    cwd: &task.cwd,
+                    data_dir: &task.data_dir,
+                    session_id: &task.session_id,
+                    session_file: None,
+                    model: &task.model.id,
+                    thinking_level: &task.thinking_level,
+                    conversation: &task.messages,
+                };
+                let child = hub
+                    .spawn(
+                        &surface,
+                        &environment,
+                        SpawnRequest {
+                            task_name: "child".into(),
+                            message: "child work".into(),
+                            fork_history: false,
+                            model: None,
+                            thinking_level: None,
+                        },
+                    )
+                    .unwrap();
+                self.spawned.lock().unwrap().push(child);
+                messages.push(ChatMessage::assistant("parent first"));
+                return TurnOutcome::completed(messages, Usage::default(), "parent first".into());
+            }
+            messages.push(ChatMessage::assistant("root answer"));
+            TurnOutcome::completed(messages, Usage::default(), "root answer".into())
+        }
+    }
+
+    #[test]
+    fn idle_non_root_parent_wakes_when_a_nested_child_completes() {
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let executor = Arc::new(NestedExecutor {
+            release_grandchild: Mutex::new(Some(release_receiver)),
+            spawned: Mutex::new(Vec::new()),
+        });
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "parent", "parent task").unwrap();
+        wait_until(|| {
+            hub.lock()
+                .agents
+                .iter()
+                .any(|record| record.path == "parent/child")
+        });
+        wait_until(|| {
+            hub.lock()
+                .agents
+                .iter()
+                .any(|record| record.path == "parent" && record.state == AgentState::Idle)
+        });
+        assert_eq!(
+            executor.spawned.lock().unwrap().as_slice(),
+            ["parent/child"]
+        );
+        assert_eq!(hub.take_delivered(ROOT).len(), 1);
+        assert!(hub.lock().agents.iter().any(|record| {
+            record.path == "parent/child" && record.state == AgentState::Running
+        }));
+
+        release_sender.send(()).unwrap();
+        let direct = wait_for_root_delivery(&hub);
+        assert!(
+            direct.context.contains("parent handled grandchild"),
+            "{}",
+            direct.context
+        );
+        assert_eq!(hub.running_count(), 0);
+    }
+
+    fn wait_for_root_delivery(hub: &SubagentHub) -> Delivered {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let delivered = hub.take_delivered(ROOT);
+            if !delivered.is_empty() {
+                return delivered.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for delivery: {}",
+                hub.status_text()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn clear_resets_subagents_for_a_new_root_in_the_same_session() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("root".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.subagents = hub.clone();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        crate::commands::find("clear")
+            .unwrap()
+            .execute(&mut app, "/clear");
+        assert_eq!(hub.running_count(), 0);
+        assert!(hub.lock().closed);
+        assert_eq!(app.subagents.running_count(), 0);
+        executor.release();
+    }
+
+    #[test]
+    fn cost_only_usage_does_not_erase_session_context_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::in_memory(directory.path());
+        session
+            .append_usage(crate::session::SessionUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 40,
+                cache_write_tokens: 0,
+                context_tokens: 80,
+                context_prompt_tokens: 100,
+                context_cache_read_tokens: 40,
+                context_cache_write_tokens: 0,
+                cost_usd: 1.0,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            })
+            .unwrap();
+        session
+            .append_usage(crate::session::SessionUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                context_tokens: 0,
+                context_prompt_tokens: 0,
+                context_cache_read_tokens: 0,
+                context_cache_write_tokens: 0,
+                cost_usd: 2.0,
+                missed_tokens: 0,
+                missed_cost: 0.0,
+            })
+            .unwrap();
+        assert_eq!(session.context_tokens(), 80);
+        assert_eq!(session.cache_hit_rate(), Some(40.0));
+        assert_eq!(session.cache_baseline(), Some((100, true)));
+        assert!((session.usage_totals().cost_usd - 3.0).abs() < 1e-9);
+    }
+}
