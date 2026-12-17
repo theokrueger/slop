@@ -217,9 +217,9 @@ keep their provider replay metadata and are sent back on later turns to the
 model that produced them: Anthropic thinking/signature blocks, Chat Completions
 reasoning fields, Responses reasoning items, and Gemini thought parts. Thinking
 from a different model is dropped. Streamed text, thinking, and tool-call
-arguments feed a rolling five-second TPS window, estimated at four characters
-per token until the provider reports the exact output count, which corrects
-the estimate. The numeric field stays five characters wide (`0.000`, `12.34`,
+arguments from the main agent and running subagents feed one rolling five-second
+TPS window, estimated at four characters per token until each provider response
+reports its exact output count, which corrects the estimate. The numeric field stays five characters wide (`0.000`, `12.34`,
 ` 1234`). Activity stops, entries age out, and the rate fades to zero.
 Provider usage updates context used and session cost using the cached base
 per-million-token rates. Chat Completions, Anthropic

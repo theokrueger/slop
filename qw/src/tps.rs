@@ -15,6 +15,11 @@ const MIN_SPAN: Duration = Duration::from_millis(150);
 /// Fallback ratio before the provider reports exact usage.
 const CHARS_PER_TOKEN: f64 = 4.0;
 
+/// Estimate tokens from streamed characters before provider usage arrives.
+pub(crate) fn estimated_tokens(chars: usize) -> f64 {
+    chars as f64 / CHARS_PER_TOKEN
+}
+
 /// How often the display refreshes while tokens are arriving.
 pub const RENDER_INTERVAL: Duration = Duration::from_millis(333);
 /// How often the display refreshes while the window fades to zero.
@@ -46,6 +51,14 @@ impl TpsMeter {
     pub fn push_chars(&mut self, text: &str, now: Instant) {
         self.chars = self.chars.saturating_add(text.chars().count());
         self.record(now);
+    }
+
+    /// Record a token delta already accounted for by another stream, such as a
+    /// subagent, without disturbing this meter's current parent-response state.
+    pub fn record_tokens(&mut self, tokens: f64, now: Instant) {
+        if tokens.is_finite() && tokens != 0.0 {
+            self.events.push(TokenEvent { at: now, tokens });
+        }
     }
 
     /// Finish the response, swapping the character estimate for the provider's
@@ -191,5 +204,17 @@ mod tests {
         // Once the entry reaches the five-second window it is pruned.
         assert_eq!(meter.rate(start + WINDOW), 0.0);
         assert!(!meter.has_events());
+    }
+
+    #[test]
+    fn external_token_events_join_the_same_rolling_window() {
+        let start = Instant::now();
+        let mut meter = TpsMeter::default();
+        meter.start_message();
+        meter.push_chars(&"a".repeat(40), start);
+        meter.record_tokens(60.0, start + Duration::from_millis(500));
+
+        // 10 parent tokens plus 60 subagent tokens over 500ms.
+        assert!((meter.rate(start + Duration::from_millis(500)) - 140.0).abs() < 1e-9);
     }
 }

@@ -2620,6 +2620,14 @@ impl App {
     /// Poll background subagents for mode/cost changes and deliver queued
     /// mailbox updates when the main agent is idle.
     pub fn poll_subagents(&mut self) {
+        let tps_events = self.subagents.take_tps_events();
+        if !tps_events.is_empty() {
+            for (at, tokens) in tps_events {
+                self.tps.record_tokens(tokens, at);
+            }
+            let now = Instant::now();
+            self.refresh_tps(now, self.status.tokens_per_second == 0.0);
+        }
         let running = self.subagents.running_count();
         if running != self.subagent_running_count {
             self.subagent_running_count = running;

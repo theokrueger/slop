@@ -120,6 +120,7 @@ struct HubState {
     mailboxes: HashMap<String, Mailbox>,
     next_message: u64,
     total_cost_usd: f64,
+    tps_events: VecDeque<(Instant, f64)>,
 }
 
 impl HubState {
@@ -133,6 +134,7 @@ impl HubState {
             mailboxes,
             next_message: 0,
             total_cost_usd: 0.0,
+            tps_events: VecDeque::new(),
         }
     }
 
@@ -224,6 +226,35 @@ impl SubagentHub {
         self.lock().total_cost_usd
     }
 
+    /// Token delta from a child stream or a provider-reported correction.
+    pub(crate) fn record_tps_chars(&self, chars: usize, at: Instant) {
+        let tokens = crate::tps::estimated_tokens(chars);
+        if tokens > 0.0 {
+            self.push_tps_event(tokens, at);
+        }
+    }
+
+    pub(crate) fn record_tps_usage(&self, output_tokens: u64, estimated_chars: usize, at: Instant) {
+        if output_tokens == 0 {
+            return;
+        }
+        let delta = output_tokens as f64 - crate::tps::estimated_tokens(estimated_chars);
+        if delta != 0.0 {
+            self.push_tps_event(delta, at);
+        }
+    }
+
+    fn push_tps_event(&self, tokens: f64, at: Instant) {
+        let mut state = self.lock();
+        if !state.closed {
+            state.tps_events.push_back((at, tokens));
+        }
+    }
+
+    pub(crate) fn take_tps_events(&self) -> Vec<(Instant, f64)> {
+        self.lock().tps_events.drain(..).collect()
+    }
+
     /// Drain an agent's mailbox into model-visible context and UI notices.
     pub(crate) fn take_delivered(&self, recipient: &str) -> Vec<Delivered> {
         let mut state = self.lock();
@@ -268,6 +299,7 @@ impl SubagentHub {
         state.mailboxes.clear();
         state.root_running = false;
         state.total_cost_usd = 0.0;
+        state.tps_events.clear();
         drop(state);
         self.inner.changed.notify_all();
     }
@@ -933,6 +965,8 @@ impl TurnExecutor for ModelExecutor {
             if cancel.load(Ordering::Relaxed) {
                 return TurnOutcome::stopped(messages, usage);
             }
+            let mut streamed_chars = 0usize;
+            let stream_hub = hub.clone();
             let completion = providers::complete_streaming_with_options(
                 &task.data_dir,
                 &task.model,
@@ -940,7 +974,17 @@ impl TurnExecutor for ModelExecutor {
                 &messages,
                 &specifications,
                 RequestOptions::new(Some(&task.system_prompt), &task.thinking_level),
-                |_| {},
+                |event| {
+                    let text = match event {
+                        providers::StreamEvent::Text(text)
+                        | providers::StreamEvent::Thinking(text) => text,
+                    };
+                    let chars = text.chars().count();
+                    if chars > 0 {
+                        streamed_chars += chars;
+                        stream_hub.record_tps_chars(chars, Instant::now());
+                    }
+                },
             );
             let completion = match completion {
                 Ok(completion) => completion,
@@ -948,6 +992,11 @@ impl TurnExecutor for ModelExecutor {
                     return TurnOutcome::failed(messages, usage, format!("{error:#}"));
                 }
             };
+            stream_hub.record_tps_usage(
+                completion.usage.output_tokens,
+                streamed_chars,
+                Instant::now(),
+            );
             usage = add_usage(usage, completion.usage);
             if cancel.load(Ordering::Relaxed) {
                 return TurnOutcome::stopped(messages, usage);
@@ -2497,6 +2546,15 @@ mod tests {
             "{}",
             hub.status_text()
         );
+        let streamed_tokens: f64 = hub
+            .take_tps_events()
+            .into_iter()
+            .map(|(_, tokens)| tokens)
+            .sum();
+        assert!(
+            streamed_tokens > 0.0,
+            "child streaming must feed the TPS meter"
+        );
         let _ = server.join().unwrap();
     }
 
@@ -2741,5 +2799,28 @@ mod tests {
         assert_eq!(session.cache_hit_rate(), Some(40.0));
         assert_eq!(session.cache_baseline(), Some((100, true)));
         assert!((session.usage_totals().cost_usd - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subagent_tps_events_aggregate_into_the_parent_meter() {
+        let hub = SubagentHub::with_executor(Arc::new(BlockingExecutor::default()));
+        let now = Instant::now();
+        hub.record_tps_chars(400, now);
+        hub.record_tps_usage(60, 400, now);
+        let total: f64 = hub
+            .take_tps_events()
+            .into_iter()
+            .map(|(_, tokens)| tokens)
+            .sum();
+        assert!(
+            (total - 60.0).abs() < 1e-9,
+            "provider usage replaces the character estimate"
+        );
+
+        let mut app = App::new("root".into());
+        app.subagents = hub.clone();
+        hub.record_tps_chars(400, Instant::now());
+        app.poll_subagents();
+        assert!(app.status.tokens_per_second > 0.0);
     }
 }
