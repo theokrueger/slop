@@ -390,6 +390,9 @@ model changes, thinking levels, and session names are restored on resume. Branch
 points reuse the stored tree, so branching never rewrites earlier
 entries.
 
+If qw is started from the home directory, it switches its working directory to
+`/tmp` before resolving sessions or running tools.
+
 Startup flags:
 
 - `--continue`, `-c`: continue the most recent session for this directory

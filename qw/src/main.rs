@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use qw::app::App;
 use qw::config::{Config, InitConfigStatus};
@@ -58,7 +58,7 @@ fn main() -> Result<()> {
 
     let config = Config::load()?;
     let theme = Theme::from(&config);
-    let cwd = std::env::current_dir()?;
+    let cwd = working_directory()?;
     let custom_session_dir = cli.session_dir.as_deref();
     let session = if cli.no_session {
         SessionManager::in_memory(&cwd)
@@ -90,6 +90,35 @@ fn main() -> Result<()> {
     result
 }
 
+fn working_directory() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let home = directories::BaseDirs::new()
+        .map(|directories| directories.home_dir().to_owned())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let target = working_directory_for(&cwd, home.as_deref());
+    if target != cwd {
+        std::env::set_current_dir(target).with_context(|| {
+            format!(
+                "failed to switch working directory from {} to {}",
+                cwd.display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(target.to_owned())
+}
+
+fn working_directory_for<'a>(cwd: &'a Path, home: Option<&Path>) -> &'a Path {
+    if let Some(home) = home
+        && cwd == home
+        && home != Path::new("/")
+    {
+        Path::new("/tmp")
+    } else {
+        cwd
+    }
+}
+
 fn project_directory() -> String {
     std::env::current_dir()
         .map(|directory| project_directory_from(&directory))
@@ -118,6 +147,17 @@ mod tests {
             project_directory_from(Path::new("/home/me/code/slop/qw")),
             "slop/qw"
         );
+    }
+
+    #[test]
+    fn moves_home_working_directory_to_tmp() {
+        let home = Path::new("/home/me");
+        assert_eq!(working_directory_for(home, Some(home)), Path::new("/tmp"));
+        let project = Path::new("/home/me/code");
+        assert_eq!(working_directory_for(project, Some(home)), project);
+        let root = Path::new("/");
+        assert_eq!(working_directory_for(root, Some(root)), root);
+        assert_eq!(working_directory_for(home, None), home);
     }
 
     #[test]
