@@ -2054,6 +2054,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::User("pinned prompt".into())]);
         app.extend_chat((0..20).map(|index| ChatItem::ToolCall {
+            images: Vec::new(),
             id: String::new(),
             is_error: false,
             name: format!("tool{index}"),
@@ -2430,6 +2431,7 @@ mod tests {
         app.show_tool_content = true;
         app.set_chat(vec![
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: String::new(),
                 is_error: false,
                 name: "read".into(),
@@ -2547,6 +2549,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: String::new(),
                 is_error: false,
                 name: "bash".into(),
@@ -2577,6 +2580,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_0".into(),
             is_error: false,
             name: "bash".into(),
@@ -2599,6 +2603,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: String::new(),
             is_error: false,
             name: "bash".into(),
@@ -2620,6 +2625,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: String::new(),
             name: "read".into(),
             arguments: "src/main.rs".into(),
@@ -2687,6 +2693,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: String::new(),
             is_error: false,
             name: "bash".into(),
@@ -2734,6 +2741,7 @@ mod tests {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: String::new(),
             is_error: false,
             name: "bash".into(),
@@ -2769,6 +2777,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "first".into(),
                 is_error: false,
                 name: "bash".into(),
@@ -2777,6 +2786,7 @@ mod tests {
                 timing: Timing::new(100, 100),
             },
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "second".into(),
                 is_error: false,
                 name: "bash".into(),
@@ -2857,6 +2867,7 @@ mod tests {
         app.set_chat(vec![
             ChatItem::User("question".into()),
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: String::new(),
                 is_error: false,
                 name: "bash".into(),
@@ -3004,6 +3015,39 @@ third"
         assert!(row(&terminal, 3).starts_with("answer"));
         assert!(row(&terminal, 4).trim().is_empty());
         assert!(row(&terminal, 5).starts_with("  follow up"));
+    }
+
+    #[test]
+    fn image_attachments_render_markers() {
+        let theme = Theme::from(&Config::default());
+        let image = crate::images::ImageBlock::new("image/png", "QUJD");
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::UserWithImages {
+                text: "what is this?".into(),
+                images: vec![image.clone()],
+            },
+            ChatItem::ToolCall {
+                id: "call_1".into(),
+                name: "mcp__screen__capture".into(),
+                arguments: "{}".into(),
+                result: "captured".into(),
+                images: vec![image],
+                is_error: false,
+                timing: Timing::new(1, 1),
+            },
+        ]);
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let screen = (0..10)
+            .map(|y| row(&terminal, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("[image 1: image/png"));
+        assert!(screen.contains("what is this?"));
     }
 
     #[test]
@@ -3825,6 +3869,7 @@ third"
         let mut app = App::new("qw".into());
         app.show_tool_content = true;
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_1".into(),
             name: "bash".into(),
             arguments: r#"{"command":"printf 'one\ntwo'"}"#.into(),
@@ -3855,6 +3900,7 @@ third"
             .collect::<Vec<_>>()
             .join("\n");
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_1".into(),
             name: "bash".into(),
             arguments: r#"{"command":"print lines"}"#.into(),
@@ -3881,6 +3927,7 @@ third"
         let mut app = App::new("qw".into());
         app.set_chat(vec![
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call_1".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"printf hi"}"#.into(),
@@ -3889,6 +3936,7 @@ third"
                 timing: Timing::new(10, 10),
             },
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call_2".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"exit 2"}"#.into(),

@@ -114,6 +114,7 @@ fn bash(
         Ok(arguments) => arguments,
         Err(error) => {
             return ToolResult {
+                images: Vec::new(),
                 output: format!("bash: invalid JSON arguments: {error}"),
                 is_error: true,
             };
@@ -123,6 +124,7 @@ fn bash(
         Ok(timeout) => timeout,
         Err(error) => {
             return ToolResult {
+                images: Vec::new(),
                 output: error,
                 is_error: true,
             };
@@ -130,6 +132,7 @@ fn bash(
     };
     let Some(command) = arguments["command"].as_str() else {
         return ToolResult {
+            images: Vec::new(),
             output: "bash: missing required `command` argument".into(),
             is_error: true,
         };
@@ -152,6 +155,7 @@ fn run(
 ) -> ToolResult {
     if !environment.cwd.exists() {
         return ToolResult {
+            images: Vec::new(),
             output: format!(
                 "Working directory does not exist: {}\nCannot execute bash commands.",
                 environment.cwd.display()
@@ -189,6 +193,7 @@ fn run(
         Ok(child) => child,
         Err(error) => {
             return ToolResult {
+                images: Vec::new(),
                 output: format!("bash: failed to start command: {error}"),
                 is_error: true,
             };
@@ -253,6 +258,7 @@ fn run(
                     terminate(&mut child);
                     let _ = child.wait();
                     return ToolResult {
+                        images: Vec::new(),
                         output: format!("bash: failed while waiting for command: {error}"),
                         is_error: true,
                     };
@@ -325,6 +331,7 @@ fn run(
     if was_cancelled {
         let text = format_output(&snapshot, "");
         return ToolResult {
+            images: Vec::new(),
             output: append_status(&text, "Command aborted"),
             is_error: true,
         };
@@ -346,6 +353,7 @@ fn run(
             ));
         }
         return ToolResult {
+            images: Vec::new(),
             output: append_status(&text, &status),
             is_error: true,
         };
@@ -354,11 +362,13 @@ fn run(
     let text = format_output(&snapshot, "(no output)");
     if exit.code != 0 {
         return ToolResult {
+            images: Vec::new(),
             output: append_status(&text, &format!("$?={}", exit.code)),
             is_error: true,
         };
     }
     ToolResult {
+        images: Vec::new(),
         output: text,
         is_error: false,
     }

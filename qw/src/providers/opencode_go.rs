@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::{ModelEndpoint, Provider};
+use crate::images::{inferred_input_modalities, normalize_input_modalities};
 
 #[derive(Debug)]
 pub struct OpenCodeGo;
@@ -38,6 +39,16 @@ impl Provider for OpenCodeGo {
             .into_iter()
             .map(|entry| {
                 let levels = thinking_levels(entry.capabilities.as_ref());
+                let raw_input = entry
+                    .modalities
+                    .as_ref()
+                    .map(|modalities| modalities.input.clone())
+                    .unwrap_or_default();
+                let input = if raw_input.is_empty() {
+                    inferred_input_modalities("opencode-go", &entry.id)
+                } else {
+                    normalize_input_modalities(&raw_input)
+                };
                 ModelEndpoint {
                     id: entry.id,
                     name: entry.name.unwrap_or_default(),
@@ -66,6 +77,7 @@ impl Provider for OpenCodeGo {
                         .map_or(0.0, |value| value.value()),
                     thinking_levels: levels.0,
                     default_thinking_level: levels.1,
+                    input,
                 }
             })
             .collect())
@@ -91,6 +103,14 @@ struct Entry {
     cost: Cost,
     #[serde(default)]
     capabilities: Option<Capabilities>,
+    #[serde(default)]
+    modalities: Option<Modalities>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Modalities {
+    #[serde(default)]
+    input: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -275,6 +295,7 @@ mod tests {
                     "id":"kimi-k3",
                     "name":"Kimi K3",
                     "limit":{"context":256000,"output":32000},
+                    "modalities":{"input":["text","image/png"],"output":["text"]},
                     "api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}
                 }]}"#,
                 "https://opencode.ai/inference/go/v1/models",
@@ -288,5 +309,6 @@ mod tests {
             models[0].apis["chat-completions"],
             "https://opencode.ai/inference/go/openai/v1"
         );
+        assert_eq!(models[0].input, ["text", "image"]);
     }
 }

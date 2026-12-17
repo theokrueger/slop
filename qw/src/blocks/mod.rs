@@ -54,7 +54,8 @@ impl ChatBlock for HiddenBlock {
 
 pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
     match item {
-        ChatItem::User(text) => Box::new(user::UserBlock { text }),
+        ChatItem::User(text) => Box::new(user::UserBlock { text, images: &[] }),
+        ChatItem::UserWithImages { text, images } => Box::new(user::UserBlock { text, images }),
         ChatItem::Context(_) => Box::new(HiddenBlock),
         ChatItem::Assistant(text) => Box::new(assistant::AssistantBlock { text }),
         ChatItem::Thinking(thinking) => Box::new(thinking::ThinkingBlock {
@@ -84,6 +85,7 @@ pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
             name,
             arguments,
             result,
+            images,
             is_error,
             timing,
             ..
@@ -91,6 +93,7 @@ pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
             name,
             arguments,
             result,
+            images,
             is_error: *is_error,
             timing: *timing,
         }),

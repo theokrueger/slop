@@ -33,6 +33,7 @@ pub static TOOLS: &[&dyn Tool] = &[&bash::Bash];
 
 pub struct ToolResult {
     pub output: String,
+    pub images: Vec<crate::images::ImageBlock>,
     pub is_error: bool,
 }
 
@@ -175,6 +176,7 @@ fn run_one(
 fn panic_result() -> (ToolResult, Duration) {
     (
         ToolResult {
+            images: Vec::new(),
             output: "Tool panicked".into(),
             is_error: true,
         },
@@ -213,6 +215,7 @@ fn execute_inner(
             crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
         }
         None => ToolResult {
+            images: Vec::new(),
             output: format!("Unknown tool: {}", call.name),
             is_error: true,
         },

@@ -923,6 +923,7 @@ impl App {
                 name,
                 arguments,
                 result,
+                images,
                 is_error,
                 mut timing,
             }) = self.chat.get(index).cloned()
@@ -940,6 +941,7 @@ impl App {
                     name,
                     arguments,
                     result,
+                    images,
                     is_error,
                     timing,
                 },
@@ -958,6 +960,7 @@ impl App {
             name,
             arguments,
             mut result,
+            images,
             is_error,
             mut timing,
         }) = self.chat.get(index).cloned()
@@ -976,6 +979,7 @@ impl App {
                 name,
                 arguments,
                 result,
+                images,
                 is_error,
                 timing,
             },
@@ -1859,6 +1863,7 @@ impl App {
                         thinking_levels: Vec::new(),
                         default_thinking_level: String::new(),
                         apis: std::collections::BTreeMap::new(),
+                        input: Vec::new(),
                     });
                 }
             }
@@ -2152,7 +2157,7 @@ impl App {
         let start = self
             .chat
             .iter()
-            .rposition(|item| matches!(item, ChatItem::User(_) | ChatItem::Context(_)))
+            .rposition(|item| item.user_text().is_some() || matches!(item, ChatItem::Context(_)))
             .map_or(0, |index| index + 1);
         let mut parts = self
             .chat
@@ -2756,6 +2761,7 @@ impl App {
                 thinking_levels: Vec::new(),
                 default_thinking_level: String::new(),
                 apis: std::collections::BTreeMap::new(),
+                input: Vec::new(),
             });
         self.default_model = Some((provider.clone(), id.clone()));
         self.select_model(model);
@@ -3010,6 +3016,9 @@ impl App {
                 self.pending_actions
                     .push_back(AppAction::OpenExternalEditor);
             }
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.paste_clipboard();
+            }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_thinking = !self.show_thinking;
                 self.sync_active_modes();
@@ -3136,6 +3145,53 @@ impl App {
         }
     }
 
+    fn paste_clipboard(&mut self) {
+        let Some(paste) = crate::images::read_clipboard_paste() else {
+            return;
+        };
+        let text = match paste {
+            crate::images::ClipboardPaste::Text(text) => text,
+            crate::images::ClipboardPaste::Image { bytes, mime_type } => {
+                let extension = match mime_type.as_str() {
+                    "image/png" => "png",
+                    "image/jpeg" | "image/jpg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                let path = std::env::temp_dir().join(format!(
+                    "qw-clipboard-{}-{nanos}.{extension}",
+                    std::process::id()
+                ));
+                if let Err(error) = std::fs::write(&path, bytes) {
+                    self.push_chat(ChatItem::Error {
+                        source: "clipboard".into(),
+                        body: format!("Could not save pasted image: {error}"),
+                        timing: Timing::new(0, 0),
+                    });
+                    return;
+                }
+                path.to_string_lossy().into_owned()
+            }
+        };
+        let cursor = self.editor.cursor();
+        let before = self.editor.text()[..cursor].chars().next_back();
+        let after = self.editor.text()[cursor..].chars().next();
+        let mut insertion = String::new();
+        if before.is_some_and(|character| !character.is_whitespace()) {
+            insertion.push(' ');
+        }
+        insertion.push_str(&text);
+        if after.is_some_and(|character| !character.is_whitespace()) {
+            insertion.push(' ');
+        }
+        self.reset_prompt_history();
+        self.editor.insert_str(&insertion);
+    }
+
     fn reset_prompt_history(&mut self) {
         self.prompt_history_index = None;
         self.prompt_history_draft = None;
@@ -3145,7 +3201,9 @@ impl App {
         self.chat
             .iter()
             .filter_map(|item| match item {
-                ChatItem::User(prompt) => Some(prompt.clone()),
+                ChatItem::User(prompt) | ChatItem::UserWithImages { text: prompt, .. } => {
+                    Some(prompt.clone())
+                }
                 _ => None,
             })
             .collect()
@@ -4138,6 +4196,7 @@ impl App {
                 thinking_levels: Vec::new(),
                 default_thinking_level: String::new(),
                 apis: std::collections::BTreeMap::new(),
+                input: Vec::new(),
             });
         self.select_model(model);
         self.editor.clear();
@@ -4208,8 +4267,22 @@ impl App {
         self.clear_selection();
         let prompt = self.editor.take();
         let prompt = prompt.trim_end().to_owned();
-        self.push_chat(ChatItem::User(prompt.clone()));
-        self.dispatch_prompt(&prompt);
+        let cwd = self.session.cwd().to_owned();
+        let extracted = crate::images::extract_prompt_images(&prompt, &cwd);
+        let prompt_text = if extracted.hints.is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n\n{}", extracted.hints.join("\n"))
+        };
+        if extracted.images.is_empty() {
+            self.push_chat(ChatItem::User(prompt_text.clone()));
+        } else {
+            self.push_chat(ChatItem::UserWithImages {
+                text: prompt_text.clone(),
+                images: extracted.images,
+            });
+        }
+        self.dispatch_prompt(&prompt_text);
     }
 
     fn dispatch_prompt(&mut self, prompt: &str) {
@@ -4261,7 +4334,7 @@ impl App {
         let Some(last_user) = self
             .chat
             .iter()
-            .rposition(|item| matches!(item, ChatItem::User(_)))
+            .rposition(|item| item.user_text().is_some())
         else {
             return false;
         };
@@ -4279,7 +4352,12 @@ impl App {
                 .iter()
                 .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. })),
             Some(ChatItem::ToolCall { .. } | ChatItem::Thinking(_)) | None => true,
-            Some(ChatItem::User(_) | ChatItem::Context(_) | ChatItem::System { .. }) => false,
+            Some(
+                ChatItem::User(_)
+                | ChatItem::UserWithImages { .. }
+                | ChatItem::Context(_)
+                | ChatItem::System { .. },
+            ) => false,
         }
     }
 
@@ -4290,10 +4368,12 @@ impl App {
         if !self.last_request_failed_or_aborted() {
             return;
         }
-        let Some(prompt) = self.chat.iter().rev().find_map(|item| match item {
-            ChatItem::User(text) => Some(text.clone()),
-            _ => None,
-        }) else {
+        let Some(prompt) = self
+            .chat
+            .iter()
+            .rev()
+            .find_map(|item| item.user_text().map(str::to_owned))
+        else {
             return;
         };
         // Re-issue the model request against the transcript as it stands. The
@@ -4337,6 +4417,7 @@ fn mark_tool_aborted(item: ChatItem) -> ChatItem {
         name,
         arguments,
         mut result,
+        images,
         timing,
         ..
     } = item
@@ -4354,6 +4435,7 @@ fn mark_tool_aborted(item: ChatItem) -> ChatItem {
         name,
         arguments,
         result,
+        images,
         is_error: true,
         timing,
     }
@@ -5075,6 +5157,7 @@ mod tests {
     #[test]
     fn aborting_persists_partial_live_tool_output() {
         let tool = |result: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_live".into(),
             name: "bash".into(),
             arguments: r#"{"command":"printf partial"}"#.into(),
@@ -5176,6 +5259,7 @@ mod tests {
     #[test]
     fn new_tools_and_responses_do_not_snap_a_scrolled_view() {
         let tool = |result: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
@@ -5912,6 +5996,7 @@ mod tests {
         assert_eq!(app.status.state.abbreviation(), "thnk");
 
         let tool = |result: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
@@ -5952,6 +6037,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.install_session(populated_session(&cwd, &sessions));
         let model = ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -6000,6 +6086,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -6057,6 +6144,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -6136,6 +6224,7 @@ mod tests {
         );
         app.install_session(SessionManager::new(&cwd, Some(&sessions), true));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -6191,6 +6280,7 @@ mod tests {
         );
         app.install_session(SessionManager::new(&cwd, Some(&sessions), true));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -6437,6 +6527,7 @@ mod tests {
                 fetched_at: 1,
                 models: vec![
                     providers::ModelEndpoint {
+                        input: Vec::new(),
                         id: "alpha".into(),
                         name: "Alpha Model".into(),
                         apis: std::collections::BTreeMap::new(),
@@ -6450,6 +6541,7 @@ mod tests {
                         default_thinking_level: String::new(),
                     },
                     providers::ModelEndpoint {
+                        input: Vec::new(),
                         id: "beta".into(),
                         name: "Beta Model".into(),
                         apis: std::collections::BTreeMap::new(),
@@ -6764,6 +6856,36 @@ mod tests {
     }
 
     #[test]
+    fn submit_attaches_image_file_mentions() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let mut tiny_png = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiny_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(directory.path().join("shot.png"), tiny_png).unwrap();
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::in_memory(directory.path()));
+        app.handle_event(Event::Paste("@shot.png what is this?".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let first = &app.chat[0];
+        let ChatItem::UserWithImages { text, images } = first else {
+            panic!("expected image attachment, got {first:?}");
+        };
+        assert!(text.contains("@shot.png"));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert!(!images[0].data.is_empty());
+    }
+
+    #[test]
     fn mcp_login_input_pastes_submits_and_cancels() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
@@ -7003,6 +7125,7 @@ mod tests {
     #[test]
     fn live_tool_output_updates_one_visible_item_and_persists_completion_once() {
         let tool = |result: &str, elapsed| ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_live".into(),
             name: "bash".into(),
             arguments: r#"{"command":"printf live"}"#.into(),
@@ -7052,6 +7175,7 @@ mod tests {
     fn live_tool_timing_counts_up_and_clears_on_completion() {
         let mut app = App::new("qw".into());
         app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_live".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5","timeout":30}"#.into(),
@@ -7071,6 +7195,7 @@ mod tests {
         assert!(timing.current >= std::time::Duration::from_millis(1_200));
 
         app.complete_live_tool(ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_live".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5","timeout":30}"#.into(),
@@ -7088,6 +7213,7 @@ mod tests {
     #[test]
     fn concurrent_live_tools_tick_and_complete_independently() {
         let tool = |id: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: id.into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7114,6 +7240,7 @@ mod tests {
         ));
 
         app.complete_live_tool(ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_0".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7129,6 +7256,7 @@ mod tests {
         ));
 
         app.complete_live_tool(ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_1".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7142,6 +7270,7 @@ mod tests {
     #[test]
     fn ctrl_c_marks_every_live_tool_failed() {
         let tool = |id: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: id.into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7155,6 +7284,7 @@ mod tests {
         app.live_tools.insert("call_0".into(), started);
         app.live_tools.insert("call_1".into(), started);
         let queued = ChatItem::ToolCall {
+            images: Vec::new(),
             id: "call_2".into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7184,6 +7314,7 @@ mod tests {
     #[test]
     fn queued_tools_render_before_starting_and_do_not_tick_until_started() {
         let tool = |id: &str| ChatItem::ToolCall {
+            images: Vec::new(),
             id: id.into(),
             name: "bash".into(),
             arguments: r#"{"command":"sleep 5"}"#.into(),
@@ -7344,6 +7475,7 @@ mod tests {
                 updates: std::collections::VecDeque::from([
                     StreamUpdate::Thinking("planning".into()),
                     StreamUpdate::Item(ChatItem::ToolCall {
+                        images: Vec::new(),
                         id: "call_1".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
@@ -7388,6 +7520,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -7420,6 +7553,7 @@ mod tests {
         let mut app = App::new("qw".into());
         app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
         app.current_model = Some(ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -7811,6 +7945,7 @@ mod tests {
                 models: models
                     .iter()
                     .map(|(id, name)| providers::ModelEndpoint {
+                        input: Vec::new(),
                         id: (*id).into(),
                         name: (*name).into(),
                         apis: std::collections::BTreeMap::new(),

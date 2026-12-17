@@ -260,7 +260,9 @@ pub fn serialize_conversation(items: &[ChatItem]) -> String {
     let mut parts = Vec::new();
     for item in items {
         match item {
-            ChatItem::User(text) | ChatItem::Context(text) => {
+            ChatItem::User(text)
+            | ChatItem::UserWithImages { text, .. }
+            | ChatItem::Context(text) => {
                 parts.push(format!("[User]: {text}"));
             }
             ChatItem::Assistant(text) => {
@@ -414,6 +416,7 @@ mod tests {
             ChatItem::Thinking(crate::chat::Thinking::new("secret")),
             ChatItem::Assistant("working".into()),
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"ls"}"#.into(),
@@ -475,6 +478,7 @@ mod tests {
         };
         let messages = vec![
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"same"}"#.into(),
@@ -483,6 +487,7 @@ mod tests {
                 timing: crate::chat::Timing::new(0, 0),
             },
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call2".into(),
                 name: "edit".into(),
                 arguments: r#"{"path":"same"}"#.into(),

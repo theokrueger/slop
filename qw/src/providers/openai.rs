@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::{DEFAULT_THINKING_LEVELS, ModelEndpoint, Provider};
+use crate::images::inferred_input_modalities;
 
 const BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
@@ -46,6 +47,7 @@ impl Provider for OpenAI {
                     return None;
                 }
                 let reasoning = is_reasoning_model(&id);
+                let input = inferred_input_modalities("openai", &id);
                 Some(ModelEndpoint {
                     name: id.clone(),
                     id,
@@ -65,6 +67,7 @@ impl Provider for OpenAI {
                         vec!["off".to_owned()]
                     },
                     default_thinking_level: if reasoning { "medium" } else { "off" }.to_owned(),
+                    input,
                 })
             })
             .collect())

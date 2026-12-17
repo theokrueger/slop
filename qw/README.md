@@ -139,6 +139,7 @@ above whatever is already typed; press it repeatedly to recover the rest.
 - **Mouse wheel**: scroll chat
 - **Left mouse drag**: select chat text; click a tool block to toggle its expansion
 - **Ctrl+X**: copy the selected text using OSC 52 clipboard integration
+- **Ctrl+V**: paste an image, file paths, or text from the system clipboard; pasted images are saved to a temp file path that attaches on submit
 - **Ctrl+Left / Ctrl+Right**: move by one word
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle the selected model's available thinking levels
@@ -336,6 +337,41 @@ list, and `R` reconnects all enabled servers and refreshes their caches.
 OAuth authorization-server discovery metadata is cached in `mcp-auth.json` and
 reused for token refreshes.
 
+## Vision and images
+
+qw sends images to vision-capable models as content blocks alongside text,
+following pi's behavior:
+
+- Image files referenced with `@path` in a prompt (for example `@shot.png`) are
+  attached as images on submit. Text-only models receive
+  `(image omitted: model does not support images)` instead.
+- `Ctrl+V` reads an image from the Wayland or X11 clipboard, saves it under the
+  temp directory as `qw-clipboard-*.png` (or jpg/gif/webp), and inserts its path
+  so submitting the prompt attaches it. Clipboard text and copied file paths
+  fall back to plain insertion.
+- MCP tool results and image resources are forwarded as image blocks; binary
+  non-image resources still save to `~/.local/share/qw/tool-output/`.
+- Tool results with images reach the model as image content (or a tool image
+  placeholder for text-only models).
+
+Images are detected by magic bytes (`png`, `jpeg`, `gif`, `webp`, `bmp`).
+Unsupported formats are converted to PNG when possible. Large images are
+resized to fit 2000×2000 and a 4.5 MiB base64 payload (JPEG quality 80, trying
+PNG/JPEG and shrinking until they fit), with a dimension hint appended when
+coordinates need mapping back to the original. Images are encoded once when
+they enter history and stored as base64 content blocks in the session JSONL;
+`/export` includes image markers. The chat transcript renders image markers
+(`[image 1: image/png · 12KB]`) rather than inline terminal graphics.
+
+Provider catalogs supply model input modalities: OpenRouter's
+`architecture.input_modalities`, OpenCode Go's `modalities.input`, and
+Bifrost's `architecture.input_modalities`, with model-family fallbacks for
+OpenAI/Plan and older cached catalogs. Providers serialize images natively:
+Anthropic image/source blocks, Chat Completions `image_url` data URLs,
+Responses `input_image` blocks, and Gemini `inlineData` parts (including
+multimodal function responses for Gemini 3+).
+
+## Sessions
 ## Sessions
 
 Sessions are append-only JSONL trees stored under

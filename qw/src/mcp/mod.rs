@@ -660,6 +660,7 @@ pub fn execute_tool(
             Ok(arguments) => arguments,
             Err(error) => {
                 return ToolResult {
+                    images: Vec::new(),
                     output: format!("MCP tool {exposed_name}: invalid JSON arguments: {error}"),
                     is_error: true,
                 };
@@ -708,12 +709,14 @@ pub fn execute_tool(
     }
     let Some((server, slot, tool)) = target else {
         return ToolResult {
+            images: Vec::new(),
             output: format!("Unknown MCP tool: {exposed_name}"),
             is_error: true,
         };
     };
     let Some(connected) = connected(&slot) else {
         return ToolResult {
+            images: Vec::new(),
             output: format!("MCP server {} is not connected", server.name),
             is_error: true,
         };
@@ -728,6 +731,7 @@ pub fn execute_tool(
             if let Some(required) = error.downcast_ref::<OAuthRequiredError>() {
                 mark_needs_auth(&slot, required.challenge.clone());
                 ToolResult {
+                    images: Vec::new(),
                     output: format!(
                         "MCP server {} requires sign-in. Run /mcp to sign in.",
                         server.name
@@ -739,6 +743,7 @@ pub fn execute_tool(
                 // A dropped or timed-out connection is reconnected on a later turn.
                 forget_key(&key);
                 ToolResult {
+                    images: Vec::new(),
                     output: format!("MCP tool {exposed_name} failed: {error:#}"),
                     is_error: true,
                 }
@@ -753,47 +758,67 @@ fn format_call_result(result: &Value, data_dir: &Path) -> ToolResult {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut pieces = Vec::new();
+    let mut images = Vec::new();
     if let Some(content) = result.get("content").and_then(Value::as_array) {
         for block in content {
-            if let Some(text) = format_content_block(block, data_dir) {
-                pieces.push(text);
-            }
+            format_content_block(block, data_dir, &mut pieces, &mut images);
         }
     }
     if pieces.is_empty()
+        && images.is_empty()
         && let Some(structured) = result.get("structuredContent")
     {
         pieces.push(
             serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string()),
         );
     }
-    let output = pieces.join("\n");
-    let output = limit_output(output, data_dir);
-    ToolResult { output, is_error }
+    let output = limit_output(pieces.join("\n"), data_dir);
+    let images = crate::images::normalize_tool_images(images, true);
+    ToolResult {
+        output,
+        images,
+        is_error,
+    }
 }
 
-fn format_content_block(block: &Value, data_dir: &Path) -> Option<String> {
-    let kind = block.get("type").and_then(Value::as_str)?;
-    Some(match kind {
-        "text" => block
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        "image" => format!(
-            "[image {} omitted]",
-            block
+fn format_content_block(
+    block: &Value,
+    data_dir: &Path,
+    pieces: &mut Vec<String>,
+    images: &mut Vec<crate::images::ImageBlock>,
+) {
+    let Some(kind) = block.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "text" => {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                pieces.push(text.to_owned());
+            }
+        }
+        "image" => {
+            let mime = block
                 .get("mimeType")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown type")
-        ),
-        "audio" => format!(
+                .filter(|mime| mime.starts_with("image/"))
+                .unwrap_or("image/png");
+            if let Some(data) = block
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|data| !data.is_empty())
+            {
+                images.push(crate::images::ImageBlock::new(mime, data));
+            } else {
+                pieces.push(format!("[image {mime} omitted]"));
+            }
+        }
+        "audio" => pieces.push(format!(
             "[audio {} omitted]",
             block
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown type")
-        ),
+        )),
         "resource_link" => {
             let uri = block.get("uri").and_then(Value::as_str).unwrap_or_default();
             let name = block
@@ -821,11 +846,12 @@ fn format_content_block(block: &Value, data_dir: &Path) -> Option<String> {
             } else {
                 format!(" ({})", details.join(", "))
             };
-            format!("[Resource {uri} \"{name}\"{details}{description}]")
+            pieces.push(format!("[Resource {uri} \"{name}\"{details}{description}]"));
         }
         "resource" => {
             let Some(resource) = block.get("resource") else {
-                return Some("[resource missing]".into());
+                pieces.push("[resource missing]".into());
+                return;
             };
             let uri = resource
                 .get("uri")
@@ -833,35 +859,40 @@ fn format_content_block(block: &Value, data_dir: &Path) -> Option<String> {
                 .unwrap_or_default();
             let mime = resource.get("mimeType").and_then(Value::as_str);
             if let Some(text) = resource.get("text").and_then(Value::as_str) {
-                text.to_owned()
+                pieces.push(text.to_owned());
             } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
                 if mime.is_some_and(|mime| mime.starts_with("image/")) {
-                    format!("[image {uri} ({}) omitted]", mime.unwrap_or_default())
+                    let mime = mime.unwrap_or("image/png");
+                    if !blob.is_empty() {
+                        images.push(crate::images::ImageBlock::new(mime, blob));
+                    } else {
+                        pieces.push(format!("[image {uri} ({mime}) omitted]"));
+                    }
                 } else {
                     match BASE64.decode(blob) {
                         Ok(bytes) => {
                             if mime.is_some_and(is_text_mime) {
-                                String::from_utf8_lossy(&bytes).into_owned()
+                                pieces.push(String::from_utf8_lossy(&bytes).into_owned());
                             } else {
                                 let path = save_binary(data_dir, &bytes, extension_of(uri));
-                                format!(
+                                pieces.push(format!(
                                     "[Binary resource {uri} ({}, {}) saved to {path}]",
                                     mime.unwrap_or("unknown type"),
                                     format_size(bytes.len() as u64),
-                                )
+                                ));
                             }
                         }
-                        Err(error) => {
-                            format!("[binary resource {uri} could not be decoded: {error}]")
-                        }
+                        Err(error) => pieces.push(format!(
+                            "[binary resource {uri} could not be decoded: {error}]"
+                        )),
                     }
                 }
             } else {
-                format!("[binary resource {uri} omitted]")
+                pieces.push(format!("[binary resource {uri} omitted]"));
             }
         }
-        other => format!("[unsupported MCP content {other}]"),
-    })
+        other => pieces.push(format!("[unsupported MCP content {other}]")),
+    }
 }
 
 fn is_text_mime(mime: &str) -> bool {
@@ -1802,5 +1833,35 @@ server.serve_forever()
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn mcp_image_content_blocks_become_tool_images() {
+        let directory = tempdir().unwrap();
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let tiny_png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+        let result = json!({
+            "content": [
+                {"type": "text", "text": "screenshot attached"},
+                {"type": "image", "mimeType": "image/png", "data": tiny_png}
+            ]
+        });
+        let formatted = format_call_result(&result, directory.path());
+        assert_eq!(formatted.output, "screenshot attached");
+        assert!(!formatted.is_error);
+        assert_eq!(formatted.images.len(), 1);
+        assert_eq!(formatted.images[0].mime_type, "image/png");
+        assert_eq!(formatted.images[0].data, tiny_png);
     }
 }

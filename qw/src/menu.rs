@@ -811,6 +811,7 @@ mod tests {
     fn model_menu_filters_and_marks_the_default() {
         let models = vec![
             ModelChoice {
+                input: Vec::new(),
                 provider: "opencode-go".into(),
                 provider_name: "OpenCode Go".into(),
                 id: "kimi-k3".into(),
@@ -826,6 +827,7 @@ mod tests {
                 apis: BTreeMap::new(),
             },
             ModelChoice {
+                input: Vec::new(),
                 provider: "opencode-go".into(),
                 provider_name: "OpenCode Go".into(),
                 id: "deepseek-v4.1-flash".into(),

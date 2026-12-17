@@ -86,6 +86,7 @@ fn is_compaction_message(item: &ChatItem) -> bool {
     matches!(
         item,
         ChatItem::User(_)
+            | ChatItem::UserWithImages { .. }
             | ChatItem::Context(_)
             | ChatItem::Assistant(_)
             | ChatItem::Thinking(_)
@@ -96,7 +97,10 @@ fn is_compaction_message(item: &ChatItem) -> bool {
 fn is_cut_point_message(item: &ChatItem) -> bool {
     matches!(
         item,
-        ChatItem::User(_) | ChatItem::Assistant(_) | ChatItem::ToolCall { .. }
+        ChatItem::User(_)
+            | ChatItem::UserWithImages { .. }
+            | ChatItem::Assistant(_)
+            | ChatItem::ToolCall { .. }
     )
 }
 
@@ -718,18 +722,16 @@ impl SessionManager {
             cut_index -= 1;
         }
 
-        let starts_turn = active[cut_index]
-            .message
-            .as_ref()
-            .is_some_and(|message| matches!(message, ChatItem::User(_)));
+        let starts_turn = active[cut_index].message.as_ref().is_some_and(|message| {
+            matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
+        });
         let turn_start = if starts_turn {
             None
         } else {
             (boundary_start..cut_index).rev().find(|index| {
-                active[*index]
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| matches!(message, ChatItem::User(_)))
+                active[*index].message.as_ref().is_some_and(|message| {
+                    matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
+                })
             })
         };
         let history_end = turn_start.unwrap_or(cut_index);
@@ -845,7 +847,7 @@ impl SessionManager {
             .iter()
             .find(|entry| entry.id == entry_id)
             .with_context(|| format!("entry not found: {entry_id}"))?;
-        if let Some(ChatItem::User(text)) = &entry.message {
+        if let Some(ChatItem::User(text) | ChatItem::UserWithImages { text, .. }) = &entry.message {
             self.leaf_id = entry.parent_id.clone();
             return Ok(Some(text.clone()));
         }
@@ -860,12 +862,16 @@ impl SessionManager {
         let branch = self.branch();
         let mut points = Vec::new();
         for (index, entry) in branch.iter().enumerate() {
-            let Some(ChatItem::User(text)) = &entry.message else {
+            let Some(ChatItem::User(text) | ChatItem::UserWithImages { text, .. }) = &entry.message
+            else {
                 continue;
             };
             let mut end = index;
             for (offset, later) in branch.iter().enumerate().skip(index + 1) {
-                if matches!(later.message, Some(ChatItem::User(_))) {
+                if matches!(
+                    later.message,
+                    Some(ChatItem::User(_) | ChatItem::UserWithImages { .. })
+                ) {
                     break;
                 }
                 end = offset;
@@ -979,6 +985,16 @@ impl SessionManager {
         for item in self.chat_items() {
             match item {
                 ChatItem::User(text) => output.push_str(&format!("## User\n\n{text}\n\n")),
+                ChatItem::UserWithImages { text, images } => {
+                    output.push_str(&format!("## User\n\n{text}\n\n"));
+                    for (index, image) in images.iter().enumerate() {
+                        output.push_str(&format!(
+                            "![image {}: {}]\n\n",
+                            index + 1,
+                            image.mime_type
+                        ));
+                    }
+                }
                 ChatItem::Context(_) => {}
                 ChatItem::Assistant(text) => {
                     output.push_str(&format!("## Assistant\n\n{text}\n\n"));
@@ -988,21 +1004,28 @@ impl SessionManager {
                 }
                 ChatItem::System {
                     name, params, body, ..
-                } => output.push_str(&format!(
-                    "## System: {name}\n\n`{params}`\n\n{body}\n\n"
-                )),
+                } => output.push_str(&format!("## System: {name}\n\n`{params}`\n\n{body}\n\n")),
                 ChatItem::Error { source, body, .. } => {
                     output.push_str(&format!("## Error: {source}\n\n{body}\n\n"));
                 }
                 ChatItem::ToolCall {
-            id: _,
                     name,
                     arguments,
                     result,
+                    images,
                     ..
-                } => output.push_str(&format!(
-                    "## Tool: {name}\n\nArguments:\n\n```text\n{arguments}\n```\n\nResult:\n\n```text\n{result}\n```\n\n"
-                )),
+                } => {
+                    output.push_str(&format!(
+                        "## Tool: {name}\n\nArguments:\n\n```text\n{arguments}\n```\n\nResult:\n\n```text\n{result}\n```\n\n"
+                    ));
+                    for (index, image) in images.iter().enumerate() {
+                        output.push_str(&format!(
+                            "![image {}: {}]\n\n",
+                            index + 1,
+                            image.mime_type
+                        ));
+                    }
+                }
             }
         }
         output
@@ -1235,7 +1258,11 @@ impl SessionManager {
             entry.kind == "message"
                 && matches!(
                     entry.message,
-                    Some(ChatItem::User(_) | ChatItem::Assistant(_))
+                    Some(
+                        ChatItem::User(_)
+                            | ChatItem::UserWithImages { .. }
+                            | ChatItem::Assistant(_)
+                    )
                 )
         })
     }
@@ -1594,7 +1621,9 @@ fn read_info(path: &Path) -> Option<SessionInfo> {
         .entries
         .iter()
         .find_map(|entry| match &entry.message {
-            Some(ChatItem::User(text)) => Some(text.lines().next().unwrap_or_default().to_owned()),
+            Some(ChatItem::User(text) | ChatItem::UserWithImages { text, .. }) => {
+                Some(text.lines().next().unwrap_or_default().to_owned())
+            }
             _ => None,
         })
         .unwrap_or_else(|| "(no messages)".to_owned());
@@ -1638,7 +1667,10 @@ fn short_id() -> String {
 
 fn estimated_message_tokens(item: &ChatItem) -> u64 {
     let text = match item {
-        ChatItem::User(text) | ChatItem::Context(text) | ChatItem::Assistant(text) => text.clone(),
+        ChatItem::User(text)
+        | ChatItem::UserWithImages { text, .. }
+        | ChatItem::Context(text)
+        | ChatItem::Assistant(text) => text.clone(),
         ChatItem::Thinking(thinking) => thinking.text.clone(),
         ChatItem::System {
             name, params, body, ..
@@ -1652,7 +1684,11 @@ fn estimated_message_tokens(item: &ChatItem) -> u64 {
             ..
         } => format!("{name} {arguments} {result}"),
     };
-    (text.chars().count() as u64).div_ceil(4)
+    let image_chars = item
+        .images()
+        .len()
+        .saturating_mul(crate::images::ESTIMATED_IMAGE_CHARS);
+    ((text.chars().count() + image_chars) as u64).div_ceil(4)
 }
 
 fn estimated_context_tokens(items: &[ChatItem]) -> u64 {
@@ -2063,6 +2099,7 @@ mod tests {
             .unwrap();
         manager
             .append_message(ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"ls"}"#.into(),
@@ -2191,5 +2228,48 @@ mod tests {
         let mut manager = SessionManager::in_memory(directory.path());
         manager.append_message(message("hello")).unwrap();
         assert!(manager.file().is_none());
+    }
+
+    #[test]
+    fn image_blocks_round_trip_in_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let image = crate::images::ImageBlock::new("image/png", "QUJD");
+        let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
+        manager
+            .append_message(ChatItem::UserWithImages {
+                text: "what is this?".into(),
+                images: vec![image.clone()],
+            })
+            .unwrap();
+        manager
+            .append_message(ChatItem::Assistant("an image".into()))
+            .unwrap();
+        manager
+            .append_message(ChatItem::ToolCall {
+                id: "call_1".into(),
+                name: "mcp__screen__capture".into(),
+                arguments: "{}".into(),
+                result: "captured".into(),
+                images: vec![image.clone()],
+                is_error: false,
+                timing: crate::chat::Timing::new(1, 1),
+            })
+            .unwrap();
+        let path = manager.file().unwrap().to_owned();
+        let loaded = SessionManager::open(&path, Some(&sessions)).unwrap();
+        let items = loaded.chat_items();
+        assert_eq!(
+            items[0],
+            ChatItem::UserWithImages {
+                text: "what is this?".into(),
+                images: vec![image.clone()],
+            }
+        );
+        assert_eq!(items[2].images(), std::slice::from_ref(&image));
+        let markdown = loaded.markdown();
+        assert!(markdown.contains("![image 1: image/png]"));
+        assert!(loaded.branch_points()[0].text.starts_with("what is this?"));
     }
 }

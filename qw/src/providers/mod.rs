@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::images::{ImageBlock, inferred_input_modalities, normalize_input_modalities};
+
 use bifrost::Bifrost;
 use openai::OpenAI;
 use openai_plan::OpenAIPlan;
@@ -90,6 +92,9 @@ pub struct ModelEndpoint {
     pub thinking_levels: Vec<String>,
     #[serde(default)]
     pub default_thinking_level: String,
+    /// Input modalities, pi-style: `["text"]` or `["text", "image"]`.
+    #[serde(default)]
+    pub input: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +120,23 @@ pub struct ModelChoice {
     pub thinking_levels: Vec<String>,
     pub default_thinking_level: String,
     pub apis: BTreeMap<String, String>,
+    pub input: Vec<String>,
+}
+
+impl ModelChoice {
+    pub fn supports_images(&self) -> bool {
+        let supports = |modalities: &[String]| {
+            modalities.iter().any(|modality| {
+                let lower = modality.to_ascii_lowercase();
+                lower == "image" || lower.starts_with("image/")
+            })
+        };
+        if self.input.is_empty() {
+            supports(&inferred_input_modalities(&self.provider, &self.id))
+        } else {
+            supports(&self.input)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,20 +251,28 @@ pub fn models(data_dir: &Path) -> Vec<ModelChoice> {
         let mut provider_models = cached
             .models
             .into_iter()
-            .map(|model| ModelChoice {
-                provider: status.id.clone(),
-                provider_name: status.name.clone(),
-                id: model.id,
-                name: model.name,
-                context_window: model.context_window,
-                max_tokens: model.max_tokens,
-                input_cost: model.input_cost,
-                output_cost: model.output_cost,
-                cache_read_cost: model.cache_read_cost,
-                cache_write_cost: model.cache_write_cost,
-                thinking_levels: model.thinking_levels,
-                default_thinking_level: model.default_thinking_level,
-                apis: model.apis,
+            .map(|model| {
+                let input = if model.input.is_empty() {
+                    inferred_input_modalities(&status.id, &model.id)
+                } else {
+                    normalize_input_modalities(&model.input)
+                };
+                ModelChoice {
+                    provider: status.id.clone(),
+                    provider_name: status.name.clone(),
+                    id: model.id,
+                    name: model.name,
+                    context_window: model.context_window,
+                    max_tokens: model.max_tokens,
+                    input_cost: model.input_cost,
+                    output_cost: model.output_cost,
+                    cache_read_cost: model.cache_read_cost,
+                    cache_write_cost: model.cache_write_cost,
+                    thinking_levels: model.thinking_levels,
+                    default_thinking_level: model.default_thinking_level,
+                    apis: model.apis,
+                    input,
+                }
             })
             .collect::<Vec<_>>();
         provider_models.sort_by(|left, right| left.name.cmp(&right.name));
@@ -342,6 +372,9 @@ struct ToolCallBuilder {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Image content blocks attached to user messages or tool results.
+    pub images: Vec<ImageBlock>,
+    pub is_error: bool,
     /// Reasoning text emitted by the assistant. It is replayed to the provider
     /// along with `thinking_signature` when the same model continues a turn.
     pub thinking: String,
@@ -352,9 +385,24 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
+        Self::with_parts("user", content, Vec::new(), false)
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageBlock>) -> Self {
+        Self::with_parts("user", content, images, false)
+    }
+
+    fn with_parts(
+        role: &str,
+        content: impl Into<String>,
+        images: Vec<ImageBlock>,
+        is_error: bool,
+    ) -> Self {
         Self {
-            role: "user".into(),
+            role: role.into(),
             content: content.into(),
+            images,
+            is_error,
             thinking: String::new(),
             thinking_signature: None,
             tool_calls: Vec::new(),
@@ -363,25 +411,13 @@ impl ChatMessage {
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: content.into(),
-            thinking: String::new(),
-            thinking_signature: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }
+        Self::with_parts("assistant", content, Vec::new(), false)
     }
 
     pub fn assistant_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: content.into(),
-            thinking: String::new(),
-            thinking_signature: None,
-            tool_calls,
-            tool_call_id: None,
-        }
+        let mut message = Self::with_parts("assistant", content, Vec::new(), false);
+        message.tool_calls = tool_calls;
+        message
     }
 
     /// Build an assistant message that carries tool calls and the reasoning
@@ -392,14 +428,11 @@ impl ChatMessage {
         thinking_signature: Option<String>,
         tool_calls: Vec<ToolCall>,
     ) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: content.into(),
-            thinking: thinking.into(),
-            thinking_signature,
-            tool_calls,
-            tool_call_id: None,
-        }
+        let mut message = Self::with_parts("assistant", content, Vec::new(), false);
+        message.thinking = thinking.into();
+        message.thinking_signature = thinking_signature;
+        message.tool_calls = tool_calls;
+        message
     }
 
     /// Build an assistant message that carries a reasoning block.
@@ -408,25 +441,25 @@ impl ChatMessage {
         thinking: impl Into<String>,
         thinking_signature: Option<String>,
     ) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: content.into(),
-            thinking: thinking.into(),
-            thinking_signature,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }
+        let mut message = Self::with_parts("assistant", content, Vec::new(), false);
+        message.thinking = thinking.into();
+        message.thinking_signature = thinking_signature;
+        message
     }
 
     pub fn tool(content: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
-        Self {
-            role: "tool".into(),
-            content: content.into(),
-            thinking: String::new(),
-            thinking_signature: None,
-            tool_calls: Vec::new(),
-            tool_call_id: Some(tool_call_id.into()),
-        }
+        Self::tool_with_images(content, tool_call_id, Vec::new(), false)
+    }
+
+    pub fn tool_with_images(
+        content: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        images: Vec<ImageBlock>,
+        is_error: bool,
+    ) -> Self {
+        let mut message = Self::with_parts("tool", content, images, is_error);
+        message.tool_call_id = Some(tool_call_id.into());
+        message
     }
 }
 
@@ -778,7 +811,7 @@ fn request_body(
             let mut body = serde_json::json!({
                 "model": model.id,
                 "max_tokens": max_tokens,
-                "messages": messages_json(messages),
+                "messages": messages_json(messages, model),
             });
             if let Some(system) = system_prompt {
                 body["system"] = serde_json::json!(system);
@@ -793,7 +826,7 @@ fn request_body(
             all_messages.extend(
                 messages
                     .iter()
-                    .flat_map(|message| message_json(api, message)),
+                    .flat_map(|message| message_json(api, message, model)),
             );
             let mut body = serde_json::json!({
                 "model": model.id,
@@ -810,7 +843,7 @@ fn request_body(
             let mut body = serde_json::json!({
                 "model": model.id,
                 "max_output_tokens": max_tokens,
-                "input": messages.iter().flat_map(|message| message_json(api, message)).collect::<Vec<_>>(),
+                "input": messages.iter().flat_map(|message| message_json(api, message, model)).collect::<Vec<_>>(),
             });
             if let Some(system) = system_prompt {
                 body["instructions"] = serde_json::json!(system);
@@ -819,7 +852,7 @@ fn request_body(
         }
         "generate-content" => {
             let mut body = serde_json::json!({
-                "contents": generate_content_messages_json(messages),
+                "contents": generate_content_messages_json(messages, model),
                 "generationConfig": { "maxOutputTokens": max_tokens },
             });
             if let Some(system) = system_prompt {
@@ -906,14 +939,20 @@ fn request_body(
     Ok(body)
 }
 
-fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+fn generate_content_messages_json(
+    messages: &[ChatMessage],
+    model: &ModelChoice,
+) -> Vec<serde_json::Value> {
     let mut output = Vec::new();
     let mut tool_names = BTreeMap::<String, VecDeque<String>>::new();
     let mut index = 0;
+    let multimodal_function_response =
+        gemini_major_version(&model.id).is_none_or(|major| major >= 3);
     while index < messages.len() {
         let message = &messages[index];
         if message.role == "tool" {
             let mut parts = Vec::new();
+            let mut extra_image_parts = Vec::new();
             while index < messages.len() && messages[index].role == "tool" {
                 let message = &messages[index];
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
@@ -921,17 +960,40 @@ fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::V
                     .get_mut(id)
                     .and_then(VecDeque::pop_front)
                     .unwrap_or_else(|| id.to_owned());
+                let (text, images) = tool_content(message, model);
+                let response_value = if !text.trim().is_empty() {
+                    text.clone()
+                } else if !images.is_empty() {
+                    "(see attached image)".to_owned()
+                } else {
+                    String::new()
+                };
+                let image_parts = images
+                    .iter()
+                    .map(|image| inline_data_part(image))
+                    .collect::<Vec<_>>();
                 let mut function_response = serde_json::json!({
                     "name": name,
-                    "response": { "output": message.content },
+                    "response": { "output": response_value },
                 });
                 if !id.is_empty() {
                     function_response["id"] = serde_json::json!(id);
+                }
+                if !image_parts.is_empty() && multimodal_function_response {
+                    function_response["parts"] = serde_json::Value::Array(image_parts.clone());
+                }
+                if !image_parts.is_empty() && !multimodal_function_response {
+                    extra_image_parts.extend(image_parts);
                 }
                 parts.push(serde_json::json!({ "functionResponse": function_response }));
                 index += 1;
             }
             output.push(serde_json::json!({ "role": "user", "parts": parts }));
+            if !extra_image_parts.is_empty() {
+                let mut image_parts = vec![serde_json::json!({ "text": "Tool result image:" })];
+                image_parts.extend(extra_image_parts);
+                output.push(serde_json::json!({ "role": "user", "parts": image_parts }));
+            }
             continue;
         }
 
@@ -950,7 +1012,15 @@ fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::V
             }
             parts.push(part);
         }
-        if !message.content.is_empty() || message.tool_calls.is_empty() {
+        if message.role == "user" && !message.images.is_empty() {
+            let (text, images) = user_content(message, model);
+            if !text.is_empty() || images.is_empty() {
+                parts.push(serde_json::json!({ "text": text }));
+            }
+            for image in images {
+                parts.push(inline_data_part(image));
+            }
+        } else if !message.content.is_empty() || message.tool_calls.is_empty() {
             parts.push(serde_json::json!({ "text": message.content }));
         }
         for call in &message.tool_calls {
@@ -978,41 +1048,194 @@ fn generate_content_messages_json(messages: &[ChatMessage]) -> Vec<serde_json::V
     output
 }
 
-fn messages_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+fn gemini_major_version(id: &str) -> Option<u32> {
+    let id = id.to_ascii_lowercase();
+    let rest = id
+        .split("gemini-")
+        .nth(1)
+        .or_else(|| id.split("gemma-").nth(1))?;
+    rest.chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+fn inline_data_part(image: &ImageBlock) -> serde_json::Value {
+    serde_json::json!({
+        "inlineData": {
+            "mimeType": image.mime_type,
+            "data": image.data,
+        }
+    })
+}
+
+fn messages_json(messages: &[ChatMessage], model: &ModelChoice) -> Vec<serde_json::Value> {
     let mut output = Vec::new();
     let mut index = 0;
     while index < messages.len() {
         if messages[index].role == "tool" {
             let mut results = Vec::new();
+            let mut trailing_images = Vec::new();
             while index < messages.len() && messages[index].role == "tool" {
-                results.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": messages[index].tool_call_id,
-                    "content": [{ "type": "text", "text": messages[index].content }],
-                }));
+                let message = &messages[index];
+                let (text, images) = tool_content(message, model);
+                if message.is_error && model.supports_images() && !images.is_empty() {
+                    let content_text = if text.trim().is_empty() {
+                        "(image attached after the tool results)".to_owned()
+                    } else {
+                        format!("{text}\n\n(image attached after the tool results)")
+                    };
+                    results.push(serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": message.tool_call_id,
+                        "is_error": true,
+                        "content": [{ "type": "text", "text": content_text }],
+                    }));
+                    trailing_images.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!(
+                            "Images from the error result of tool call {}:",
+                            message.tool_call_id.as_deref().unwrap_or_default()
+                        ),
+                    }));
+                    for image in images {
+                        trailing_images.push(anthropic_image_block(image));
+                    }
+                } else {
+                    let mut content = Vec::new();
+                    if !text.is_empty() || images.is_empty() {
+                        content.push(serde_json::json!({ "type": "text", "text": text }));
+                    }
+                    if !images.is_empty() {
+                        if text.trim().is_empty() {
+                            content.push(serde_json::json!({ "type": "text", "text": "(see attached image)" }));
+                        }
+                        for image in images {
+                            content.push(anthropic_image_block(image));
+                        }
+                    }
+                    let mut result = serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": message.tool_call_id,
+                        "content": content,
+                    });
+                    if message.is_error {
+                        result["is_error"] = serde_json::json!(true);
+                    }
+                    results.push(result);
+                }
                 index += 1;
             }
+            results.extend(trailing_images);
             output.push(serde_json::json!({ "role": "user", "content": results }));
         } else {
-            output.extend(message_json("messages", &messages[index]));
+            output.extend(message_json("messages", &messages[index], model));
             index += 1;
         }
     }
     output
 }
 
-fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
+fn anthropic_image_block(image: &ImageBlock) -> serde_json::Value {
+    serde_json::json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.mime_type,
+            "data": image.data,
+        }
+    })
+}
+
+fn openai_image_url_block(image: &ImageBlock) -> serde_json::Value {
+    serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": image.data_url() },
+    })
+}
+
+fn responses_image_block(image: &ImageBlock) -> serde_json::Value {
+    serde_json::json!({
+        "type": "input_image",
+        "detail": "auto",
+        "image_url": image.data_url(),
+    })
+}
+
+fn user_content<'a>(
+    message: &'a ChatMessage,
+    model: &ModelChoice,
+) -> (String, Vec<&'a ImageBlock>) {
+    if message.images.is_empty() {
+        return (message.content.clone(), Vec::new());
+    }
+    if !model.supports_images() {
+        let placeholder = "(image omitted: model does not support images)";
+        let text = if message.content.trim().is_empty() {
+            placeholder.to_owned()
+        } else if message.content.contains(placeholder) {
+            message.content.clone()
+        } else {
+            format!("{}\n\n{placeholder}", message.content)
+        };
+        return (text, Vec::new());
+    }
+    (message.content.clone(), message.images.iter().collect())
+}
+
+fn tool_content<'a>(
+    message: &'a ChatMessage,
+    model: &ModelChoice,
+) -> (String, Vec<&'a ImageBlock>) {
+    if message.images.is_empty() {
+        return (message.content.clone(), Vec::new());
+    }
+    if !model.supports_images() {
+        let placeholder = "(tool image omitted: model does not support images)";
+        let text = if message.content.trim().is_empty() {
+            placeholder.to_owned()
+        } else if message.content.contains(placeholder) {
+            message.content.clone()
+        } else {
+            format!("{}\n\n{placeholder}", message.content)
+        };
+        return (text, Vec::new());
+    }
+    (message.content.clone(), message.images.iter().collect())
+}
+
+fn message_json(api: &str, message: &ChatMessage, model: &ModelChoice) -> Vec<serde_json::Value> {
     match api {
         "messages" => {
             if message.role == "tool" {
-                return vec![serde_json::json!({
+                let (text, images) = tool_content(message, model);
+                let mut content = Vec::new();
+                if !text.is_empty() || images.is_empty() {
+                    content.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+                if !images.is_empty() {
+                    if text.trim().is_empty() {
+                        content.push(
+                            serde_json::json!({ "type": "text", "text": "(see attached image)" }),
+                        );
+                    }
+                    for image in images {
+                        content.push(anthropic_image_block(image));
+                    }
+                }
+                let mut result = serde_json::json!({
                     "role": "user",
                     "content": [{
                         "type": "tool_result",
                         "tool_use_id": message.tool_call_id,
-                        "content": [{ "type": "text", "text": message.content }],
+                        "content": content,
                     }],
-                })];
+                });
+                if message.is_error {
+                    result["content"][0]["is_error"] = serde_json::json!(true);
+                }
+                return vec![result];
             }
             let mut content = Vec::new();
             if message.role == "assistant" && !message.thinking.trim().is_empty() {
@@ -1036,7 +1259,20 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                     }));
                 }
             }
-            if !message.content.is_empty() {
+            if message.role == "user" && !message.images.is_empty() {
+                let (text, images) = user_content(message, model);
+                if !text.is_empty() || images.is_empty() {
+                    content.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+                if !images.is_empty() && text.trim().is_empty() {
+                    content.push(
+                        serde_json::json!({ "type": "text", "text": "(see attached image)" }),
+                    );
+                }
+                for image in images {
+                    content.push(anthropic_image_block(image));
+                }
+            } else if !message.content.is_empty() {
                 content.push(serde_json::json!({ "type": "text", "text": message.content }));
             }
             for call in &message.tool_calls {
@@ -1053,38 +1289,90 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
         }
         "chat-completions" => {
             if message.role == "tool" {
-                return vec![serde_json::json!({
+                let (text, images) = tool_content(message, model);
+                let content = if !text.trim().is_empty() {
+                    text
+                } else if !images.is_empty() {
+                    "(see attached image)".to_owned()
+                } else {
+                    "(no tool output)".to_owned()
+                };
+                let mut out = vec![serde_json::json!({
                     "role": "tool",
                     "tool_call_id": message.tool_call_id,
-                    "content": message.content,
+                    "content": content,
                 })];
+                if !images.is_empty() {
+                    let mut content = vec![serde_json::json!({
+                        "type": "text",
+                        "text": "Attached image(s) from tool result:",
+                    })];
+                    for image in images {
+                        content.push(openai_image_url_block(image));
+                    }
+                    out.push(serde_json::json!({"role": "user", "content": content}));
+                }
+                return out;
             }
-            if message.tool_calls.is_empty() {
+            let mut value;
+            if message.role == "user" && !message.images.is_empty() {
+                let (text, images) = user_content(message, model);
+                if !images.is_empty() {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(serde_json::json!({ "type": "text", "text": text }));
+                    }
+                    for image in images {
+                        content.push(openai_image_url_block(image));
+                    }
+                    value = serde_json::json!({ "role": message.role, "content": content });
+                } else {
+                    value = serde_json::json!({ "role": message.role, "content": text });
+                }
+            } else if message.tool_calls.is_empty() {
                 let mut value = serde_json::json!({
                     "role": message.role,
                     "content": message.content,
                 });
                 apply_chat_reasoning(&mut value, message);
                 return vec![value];
+            } else {
+                value = serde_json::json!({
+                    "role": message.role,
+                    "content": if message.content.is_empty() { serde_json::Value::Null } else { serde_json::json!(message.content) },
+                    "tool_calls": message.tool_calls.iter().map(|call| serde_json::json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": { "name": call.name, "arguments": call.arguments },
+                    })).collect::<Vec<_>>(),
+                });
             }
-            let mut value = serde_json::json!({
-                "role": message.role,
-                "content": if message.content.is_empty() { serde_json::Value::Null } else { serde_json::json!(message.content) },
-                "tool_calls": message.tool_calls.iter().map(|call| serde_json::json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": { "name": call.name, "arguments": call.arguments },
-                })).collect::<Vec<_>>(),
-            });
             apply_chat_reasoning(&mut value, message);
             vec![value]
         }
         "responses" => {
             if message.role == "tool" {
+                let (text, images) = tool_content(message, model);
+                let output = if images.is_empty() {
+                    serde_json::json!(if !text.trim().is_empty() {
+                        text
+                    } else {
+                        "(no tool output)".to_owned()
+                    })
+                } else {
+                    let mut content = Vec::new();
+                    if !text.trim().is_empty() {
+                        content.push(serde_json::json!({ "type": "input_text", "text": text }));
+                    }
+                    for image in images {
+                        content.push(responses_image_block(image));
+                    }
+                    serde_json::Value::Array(content)
+                };
                 return vec![serde_json::json!({
                     "type": "function_call_output",
                     "call_id": message.tool_call_id,
-                    "output": message.content,
+                    "output": output,
                 })];
             }
             let mut items = Vec::new();
@@ -1094,6 +1382,22 @@ fn message_json(api: &str, message: &ChatMessage) -> Vec<serde_json::Value> {
                     serde_json::from_str::<serde_json::Value>(signature)
             {
                 items.push(reasoning);
+            }
+            if message.role == "user" && !message.images.is_empty() {
+                let (text, images) = user_content(message, model);
+                if !images.is_empty() {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(serde_json::json!({ "type": "input_text", "text": text }));
+                    }
+                    for image in images {
+                        content.push(responses_image_block(image));
+                    }
+                    items.push(serde_json::json!({ "role": "user", "content": content }));
+                } else {
+                    items.push(serde_json::json!({ "role": "user", "content": text }));
+                }
+                return items;
             }
             if message.tool_calls.is_empty() {
                 items.push(serde_json::json!({ "role": message.role, "content": message.content }));
@@ -2313,6 +2617,7 @@ mod tests {
 
     fn test_model(api: &str) -> ModelChoice {
         ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "test".into(),
@@ -2326,6 +2631,114 @@ mod tests {
             thinking_levels: Vec::new(),
             default_thinking_level: String::new(),
             apis: BTreeMap::from([(api.into(), "https://example.test/v1".into())]),
+        }
+    }
+
+    fn image_model(api: &str) -> ModelChoice {
+        let mut model = test_model(api);
+        model.input = vec!["text".into(), "image".into()];
+        model
+    }
+
+    fn tiny_image() -> ImageBlock {
+        ImageBlock::new("image/png", "QUJD")
+    }
+
+    #[test]
+    fn serializes_user_and_tool_images_for_each_api_family() {
+        let image = tiny_image();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        };
+        let messages = vec![
+            ChatMessage::user_with_images("what is this?", vec![image.clone()]),
+            ChatMessage::assistant_tools("", vec![call]),
+            ChatMessage::tool_with_images("tool text", "call_1", vec![image.clone()], false),
+        ];
+
+        let model = image_model("messages");
+        let body = request_body("messages", &model, &messages, &[], None, "off").unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["text"], "what is this?");
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(body["messages"][0]["content"][1]["source"]["data"], "QUJD");
+        let tool_result = &body["messages"][2]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["content"][1]["type"], "image");
+
+        let model = image_model("chat-completions");
+        let body = request_body("chat-completions", &model, &messages, &[], None, "off").unwrap();
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][3]["role"], "user");
+        assert_eq!(
+            body["messages"][3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
+
+        let model = image_model("responses");
+        let body = request_body("responses", &model, &messages, &[], None, "off").unwrap();
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,QUJD"
+        );
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["output"][0]["type"], "input_text");
+        assert_eq!(body["input"][2]["output"][1]["type"], "input_image");
+
+        let model = image_model("generate-content");
+        let body = request_body("generate-content", &model, &messages, &[], None, "off").unwrap();
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "what is this?");
+        assert_eq!(
+            body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
+        let function_response = &body["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(function_response["parts"][0]["inlineData"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn downgrades_images_for_non_vision_models() {
+        let image = tiny_image();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        };
+        let messages = vec![
+            ChatMessage::user_with_images("look", vec![image.clone()]),
+            ChatMessage::assistant_tools("", vec![call]),
+            ChatMessage::tool_with_images("out", "call_1", vec![image], false),
+        ];
+        for api in [
+            "messages",
+            "chat-completions",
+            "responses",
+            "generate-content",
+        ] {
+            let model = test_model(api);
+            assert!(!model.supports_images());
+            let body = request_body(api, &model, &messages, &[], None, "off").unwrap();
+            let text = body.to_string();
+            assert!(
+                text.contains("(image omitted: model does not support images)"),
+                "{api}: {text}"
+            );
+            assert!(
+                text.contains("(tool image omitted: model does not support images)"),
+                "{api}: {text}"
+            );
+            assert!(!text.contains("QUJD"), "{api} leaked image data");
         }
     }
 
@@ -2935,6 +3348,7 @@ mod tests {
                 endpoint: "https://opencode.ai/inference/go/v1/models".into(),
                 fetched_at: 1,
                 models: vec![ModelEndpoint {
+                    input: Vec::new(),
                     id: "kimi-k3".into(),
                     name: "Kimi K3".into(),
                     apis: BTreeMap::new(),
@@ -2965,6 +3379,7 @@ mod tests {
             endpoint: "https://openrouter.ai/api/v1/models".into(),
             fetched_at: 42,
             models: vec![ModelEndpoint {
+                input: Vec::new(),
                 id: "openai/test".into(),
                 name: "Test".into(),
                 apis: BTreeMap::from([(
@@ -3013,6 +3428,7 @@ mod tests {
                 endpoint: "https://openrouter.ai/api/v1/models".into(),
                 fetched_at: 42,
                 models: vec![ModelEndpoint {
+                    input: Vec::new(),
                     id: "openai/test".into(),
                     name: "Test".into(),
                     apis: BTreeMap::new(),
@@ -3064,6 +3480,7 @@ mod tests {
     fn individual_model_visibility_is_independent_and_persistent() {
         let directory = tempfile::tempdir().unwrap();
         let model = |id: &str, name: &str| ModelEndpoint {
+            input: Vec::new(),
             id: id.into(),
             name: name.into(),
             apis: BTreeMap::new(),
@@ -3107,6 +3524,7 @@ mod tests {
     fn hidden_providers_allow_individual_model_overrides() {
         let directory = tempfile::tempdir().unwrap();
         let model = |id: &str, name: &str| ModelEndpoint {
+            input: Vec::new(),
             id: id.into(),
             name: name.into(),
             apis: BTreeMap::new(),
@@ -3209,6 +3627,7 @@ mod tests {
             endpoint: "https://opencode.ai/inference/go/v1/models".into(),
             fetched_at: 42,
             models: vec![ModelEndpoint {
+                input: Vec::new(),
                 id: "kimi-k3".into(),
                 name: "Kimi K3".into(),
                 apis: BTreeMap::from([(

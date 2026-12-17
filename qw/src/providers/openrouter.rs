@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
 
 use super::{DEFAULT_THINKING_LEVELS, ModelEndpoint, Provider};
+use crate::images::{inferred_input_modalities, normalize_input_modalities};
 
 const BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_CONTEXT_WINDOW: u64 = 4_096;
@@ -60,6 +61,16 @@ impl Provider for OpenRouter {
             })
             .map(|entry| {
                 let levels = thinking_levels(&entry);
+                let raw_input = entry
+                    .architecture
+                    .as_ref()
+                    .map(|architecture| architecture.input_modalities.clone())
+                    .unwrap_or_default();
+                let input = if raw_input.is_empty() {
+                    inferred_input_modalities("openrouter", &entry.id)
+                } else {
+                    normalize_input_modalities(&raw_input)
+                };
                 ModelEndpoint {
                     name: entry
                         .name
@@ -102,6 +113,7 @@ impl Provider for OpenRouter {
                     ),
                     thinking_levels: levels.0,
                     default_thinking_level: levels.1,
+                    input,
                 }
             })
             .collect())
@@ -130,6 +142,8 @@ struct Entry {
 
 #[derive(Debug, Deserialize)]
 struct Architecture {
+    #[serde(default)]
+    input_modalities: Vec<String>,
     #[serde(default)]
     output_modalities: Vec<String>,
 }
@@ -257,7 +271,7 @@ mod tests {
                     "id":"openai/gpt-test",
                     "name":"OpenAI: GPT Test",
                     "context_length":200000,
-                    "architecture":{"output_modalities":["text"]},
+                    "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
                     "pricing":{"prompt":"0.0000025","completion":"0.00001","input_cache_read":"0.00000025","input_cache_write":0.000003},
                     "top_provider":{"max_completion_tokens":32000},
                     "supported_parameters":["tools","reasoning"],
@@ -285,6 +299,7 @@ mod tests {
         assert_eq!(models[0].thinking_levels, ["low", "high", "xhigh"]);
         assert_eq!(models[0].default_thinking_level, "high");
         assert_eq!(models[0].apis["chat-completions"], BASE_URL);
+        assert_eq!(models[0].input, ["text", "image"]);
         assert_eq!(models[1].context_window, Some(DEFAULT_CONTEXT_WINDOW));
         assert_eq!(models[1].thinking_levels, ["off"]);
     }

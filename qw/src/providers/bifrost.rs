@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::{DEFAULT_THINKING_LEVELS, ModelEndpoint, Provider, load_auth};
+use crate::images::{inferred_input_modalities, normalize_input_modalities};
 
 pub const DEFAULT_BASE_URL: &str = "http://localhost:8080/openai/v1";
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
@@ -80,6 +81,16 @@ impl Provider for Bifrost {
                     .unwrap_or(DEFAULT_MAX_TOKENS)
                     .min(context_window);
                 let reasoning = is_reasoning_model(&entry, &id);
+                let raw_input = entry
+                    .architecture
+                    .as_ref()
+                    .map(|architecture| architecture.input_modalities.clone())
+                    .unwrap_or_default();
+                let input = if raw_input.is_empty() {
+                    inferred_input_modalities("bifrost", &id)
+                } else {
+                    normalize_input_modalities(&raw_input)
+                };
                 Some(ModelEndpoint {
                     name: entry
                         .normalized_name
@@ -107,6 +118,7 @@ impl Provider for Bifrost {
                     } else {
                         "off".to_owned()
                     },
+                    input,
                 })
             })
             .collect())
@@ -135,6 +147,8 @@ struct Entry {
 
 #[derive(Debug, Deserialize)]
 struct Architecture {
+    #[serde(default)]
+    input_modalities: Vec<String>,
     #[serde(default)]
     output_modalities: Vec<String>,
 }

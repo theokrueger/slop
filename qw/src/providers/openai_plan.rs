@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::{ModelEndpoint, Provider};
+use crate::images::inferred_input_modalities;
 
 const BASE: &str = "https://chatgpt.com/backend-api";
 const CODEX_CLIENT_VERSION: &str = "0.177.3";
@@ -58,6 +59,7 @@ impl Provider for OpenAIPlan {
                     cache_write_cost: 0.0,
                     thinking_levels,
                     default_thinking_level,
+                    input: inferred_input_modalities("openai-plan", &entry.slug),
                 })
             })
             .collect())

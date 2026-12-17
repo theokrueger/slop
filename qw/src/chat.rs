@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::images::ImageBlock;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timing {
     pub current: Duration,
@@ -146,6 +148,12 @@ impl<'de> Deserialize<'de> for Thinking {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatItem {
     User(String),
+    /// A user message with attached image blocks.
+    UserWithImages {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageBlock>,
+    },
     /// Model-visible context that was not typed by the user (for example a
     /// goal continuation prompt). It is sent to the model as a user message but
     /// is hidden from the chat and prompt history.
@@ -169,10 +177,28 @@ pub enum ChatItem {
         name: String,
         arguments: String,
         result: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageBlock>,
         #[serde(default)]
         is_error: bool,
         timing: Timing,
     },
+}
+
+impl ChatItem {
+    pub fn user_text(&self) -> Option<&str> {
+        match self {
+            Self::User(text) | Self::UserWithImages { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn images(&self) -> &[ImageBlock] {
+        match self {
+            Self::UserWithImages { images, .. } | Self::ToolCall { images, .. } => images,
+            _ => &[],
+        }
+    }
 }
 
 /// Chat contents with an explicit revision for layout-cache invalidation.

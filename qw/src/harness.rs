@@ -490,6 +490,7 @@ impl Harness for LiveHarness {
                                 name: call.name.clone(),
                                 arguments: call.arguments.clone(),
                                 result: String::new(),
+                                images: Vec::new(),
                                 is_error: false,
                                 timing: Timing::new(0, 0),
                             }));
@@ -505,6 +506,7 @@ impl Harness for LiveHarness {
                                     name: call.name.clone(),
                                     arguments: call.arguments.clone(),
                                     result: String::new(),
+                                    images: Vec::new(),
                                     is_error: false,
                                     timing: Timing::new(0, 0),
                                 }));
@@ -534,6 +536,7 @@ impl Harness for LiveHarness {
                                             name: call.name.clone(),
                                             arguments: call.arguments.clone(),
                                             result: result.output.clone(),
+                                            images: result.images.clone(),
                                             is_error: result.is_error,
                                             timing: Timing::new(elapsed_ms, elapsed_ms),
                                         }));
@@ -548,8 +551,12 @@ impl Harness for LiveHarness {
                             );
                             for (index, (result, _)) in results.into_iter().enumerate() {
                                 if let Some(call) = tool_calls.get(index) {
-                                    messages
-                                        .push(ChatMessage::tool(result.output, call.id.clone()));
+                                    messages.push(ChatMessage::tool_with_images(
+                                        result.output,
+                                        call.id.clone(),
+                                        result.images,
+                                        result.is_error,
+                                    ));
                                 }
                             }
                         }
@@ -783,6 +790,12 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                 messages.push(ChatMessage::user(text.clone()));
                 index += 1;
             }
+            ChatItem::UserWithImages { text, images } => {
+                pending_thinking.clear();
+                pending_signature = None;
+                messages.push(ChatMessage::user_with_images(text.clone(), images.clone()));
+                index += 1;
+            }
             ChatItem::Assistant(text) => {
                 let thinking = std::mem::take(&mut pending_thinking);
                 let signature = pending_signature.take();
@@ -794,6 +807,8 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     name,
                     arguments,
                     result,
+                    images,
+                    is_error,
                     ..
                 }) = history.get(next)
                 {
@@ -802,7 +817,7 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
-                    results.push((id.clone(), result.clone()));
+                    results.push((id.clone(), result.clone(), images.clone(), *is_error));
                     next += 1;
                 }
                 if calls.is_empty() {
@@ -820,8 +835,8 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                         signature,
                         calls,
                     ));
-                    for (id, result) in results {
-                        messages.push(ChatMessage::tool(result, id));
+                    for (id, result, images, is_error) in results {
+                        messages.push(ChatMessage::tool_with_images(result, id, images, is_error));
                     }
                 }
                 index = next;
@@ -831,6 +846,8 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                 name,
                 arguments,
                 result,
+                images,
+                is_error,
                 ..
             } => {
                 let thinking = std::mem::take(&mut pending_thinking);
@@ -840,13 +857,15 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     name: name.clone(),
                     arguments: arguments.clone(),
                 }];
-                let mut results = vec![(id.clone(), result.clone())];
+                let mut results = vec![(id.clone(), result.clone(), images.clone(), *is_error)];
                 let mut next = index + 1;
                 while let Some(ChatItem::ToolCall {
                     id,
                     name,
                     arguments,
                     result,
+                    images,
+                    is_error,
                     ..
                 }) = history.get(next)
                 {
@@ -855,14 +874,14 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
-                    results.push((id.clone(), result.clone()));
+                    results.push((id.clone(), result.clone(), images.clone(), *is_error));
                     next += 1;
                 }
                 messages.push(ChatMessage::assistant_tools_with_thinking(
                     "", thinking, signature, calls,
                 ));
-                for (id, result) in results {
-                    messages.push(ChatMessage::tool(result, id));
+                for (id, result, images, is_error) in results {
+                    messages.push(ChatMessage::tool_with_images(result, id, images, is_error));
                 }
                 index = next;
             }
@@ -971,6 +990,7 @@ mod tests {
     #[test]
     fn context_items_are_replayed_as_user_messages() {
         let model = ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "deepseek-v4.1-flash".into(),
@@ -994,6 +1014,7 @@ mod tests {
     #[test]
     fn history_replays_thinking_only_to_the_model_that_produced_it() {
         let model = ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "deepseek-v4.1-flash".into(),
@@ -1043,6 +1064,7 @@ mod tests {
     #[test]
     fn history_replays_parallel_tool_calls_in_one_assistant_message() {
         let model = ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "deepseek-v4.1-flash-1214".into(),
@@ -1060,6 +1082,7 @@ mod tests {
         let history = [
             ChatItem::User("check both".into()),
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call_0".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"pwd"}"#.into(),
@@ -1068,6 +1091,7 @@ mod tests {
                 timing: Timing::new(0, 0),
             },
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call_1".into(),
                 name: "bash".into(),
                 arguments: r#"{"command":"ls"}"#.into(),
@@ -1091,6 +1115,7 @@ mod tests {
     #[test]
     fn history_attaches_thinking_to_tool_call_rounds() {
         let model = ModelChoice {
+            input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
             id: "deepseek-v4.1-flash".into(),
@@ -1114,6 +1139,7 @@ mod tests {
                 "deepseek-v4.1-flash",
             )),
             ChatItem::ToolCall {
+                images: Vec::new(),
                 id: "call_1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),

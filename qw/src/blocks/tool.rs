@@ -11,6 +11,7 @@ pub(super) struct ToolBlock<'a> {
     pub name: &'a str,
     pub arguments: &'a str,
     pub result: &'a str,
+    pub images: &'a [crate::images::ImageBlock],
     pub is_error: bool,
     pub timing: Timing,
 }
@@ -50,6 +51,17 @@ impl ChatBlock for ToolBlock<'_> {
             }
         } else {
             lines.push(styled_heading(self.name, self.arguments, theme));
+        }
+        for (index, image) in self.images.iter().enumerate() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "[image {}: {} · {}KB]",
+                    index + 1,
+                    image.mime_type,
+                    image.expected_bytes().div_ceil(1024)
+                ),
+                Style::default().fg(theme.fg_light),
+            )));
         }
         if show_tool_content && !self.result.is_empty() {
             let output = self.result.trim_end_matches(['\n', '\r']);
