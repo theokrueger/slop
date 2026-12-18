@@ -24,7 +24,7 @@ use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolSpec,
 use crate::tools::{RunTools, ToolEnvironment, ToolResult};
 
 pub const ROOT: &str = "root";
-pub(crate) const MAX_RUNNING_AGENTS: usize = 3;
+pub(crate) const MAX_RUNNING_AGENTS: usize = 4;
 const MAX_TASK_NAME_CHARS: usize = 32;
 const MAX_PATH_CHARS: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 12_000;
@@ -53,6 +53,31 @@ impl AgentState {
             Self::Failed => "failed",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentActivity {
+    Working,
+    Thinking,
+    Tool,
+}
+
+impl AgentActivity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Thinking => "thinking",
+            Self::Tool => "in tool call",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTool {
+    slot: usize,
+    name: String,
+    arguments: String,
+    started_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +115,8 @@ struct AgentRecord {
     parent: String,
     task: String,
     state: AgentState,
+    activity: AgentActivity,
+    active_tools: Vec<ActiveTool>,
     model: ModelChoice,
     thinking_level: String,
     cwd: PathBuf,
@@ -113,12 +140,33 @@ impl AgentRecord {
                 .active_since
                 .map_or(Duration::ZERO, |started| started.elapsed())
     }
+
+    fn waiting(&self) -> bool {
+        self.active_tools.iter().any(|tool| {
+            tool_action(&tool.arguments).is_some_and(|action| match tool.name.as_str() {
+                AGENT_TOOL => action == "wait",
+                crate::processes::BACKGROUND_TOOL => action == "await",
+                _ => false,
+            })
+        })
+    }
+
+    fn display_state(&self) -> &'static str {
+        match self.state {
+            AgentState::Running if self.waiting() => "waiting",
+            AgentState::Running => self.activity.label(),
+            AgentState::Idle => "idle",
+            AgentState::Stopped => "stopped",
+            AgentState::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug)]
 struct HubState {
     closed: bool,
     root_running: bool,
+    root_active_tools: Vec<ActiveTool>,
     agents: Vec<AgentRecord>,
     mailboxes: HashMap<String, Mailbox>,
     next_agent_id: u64,
@@ -135,6 +183,7 @@ impl HubState {
         Self {
             closed: false,
             root_running: false,
+            root_active_tools: Vec::new(),
             agents: Vec::new(),
             mailboxes,
             next_agent_id: 0,
@@ -157,7 +206,7 @@ impl HubState {
     }
 
     fn running_agents(&self) -> usize {
-        self.running_children() + usize::from(self.root_running)
+        self.running_children()
     }
 
     fn enqueue(&mut self, recipient: &str, incoming: Incoming) -> bool {
@@ -254,6 +303,7 @@ struct Inner {
     changed: Condvar,
     executor: Arc<dyn TurnExecutor>,
     store: Option<TeamStore>,
+    processes: crate::processes::ProcessHub,
 }
 
 /// Cloneable handle shared by the app, the parent harness worker, and every
@@ -289,6 +339,7 @@ impl SubagentHub {
                 changed: Condvar::new(),
                 executor,
                 store: None,
+                processes: crate::processes::ProcessHub::new(),
             }),
         }
     }
@@ -325,6 +376,7 @@ impl SubagentHub {
                 changed: Condvar::new(),
                 executor,
                 store: Some(store),
+                processes: crate::processes::ProcessHub::new(),
             }),
         };
         {
@@ -336,6 +388,11 @@ impl SubagentHub {
 
     pub(crate) fn tree_id(&self) -> Option<String> {
         self.inner.store.as_ref().map(|store| store.tree_id.clone())
+    }
+
+    /// Background shell processes shared by the root agent and every child.
+    pub(crate) fn processes(&self) -> crate::processes::ProcessHub {
+        self.inner.processes.clone()
     }
 
     pub(crate) fn accounted_cost_usd(&self) -> f64 {
@@ -423,12 +480,95 @@ impl SubagentHub {
         let mut state = self.lock();
         if !state.closed {
             state.root_running = running;
+            if !running {
+                state.root_active_tools.clear();
+            }
+        }
+    }
+
+    pub(crate) fn root_tool_started(&self, slot: usize, call: &providers::ToolCall) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.root_active_tools.push(ActiveTool {
+            slot,
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            started_at: Instant::now(),
+        });
+    }
+
+    pub(crate) fn root_tool_finished(&self, slot: usize) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.root_active_tools.retain(|tool| tool.slot != slot);
+    }
+
+    /// Number of foreground `bash` tool calls currently running across the root
+    /// and all subagents.
+    pub(crate) fn running_bash_count(&self) -> usize {
+        let state = self.lock();
+        if state.closed {
+            return 0;
+        }
+        let root = state
+            .root_active_tools
+            .iter()
+            .filter(|tool| tool.name == "bash")
+            .count();
+        let agents = state
+            .agents
+            .iter()
+            .flat_map(|record| record.active_tools.iter())
+            .filter(|tool| tool.name == "bash")
+            .count();
+        root + agents
+    }
+
+    fn set_activity(&self, path: &str, activity: AgentActivity) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        if let Some(index) = state.agent_index(path) {
+            state.agents[index].activity = activity;
+        }
+    }
+
+    fn tool_started(&self, path: &str, slot: usize, call: &providers::ToolCall) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        if let Some(index) = state.agent_index(path) {
+            state.agents[index].active_tools.push(ActiveTool {
+                slot,
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                started_at: Instant::now(),
+            });
+        }
+    }
+
+    fn tool_finished(&self, path: &str, slot: usize) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        if let Some(index) = state.agent_index(path) {
+            state.agents[index]
+                .active_tools
+                .retain(|tool| tool.slot != slot);
         }
     }
 
     /// Stop all running agents and discard team state. Running provider
     /// requests observe cancellation at their next checkpoint.
     pub(crate) fn shutdown(&self) {
+        self.inner.processes.shutdown();
         let mut state = self.lock();
         if state.closed {
             return;
@@ -443,6 +583,7 @@ impl SubagentHub {
                     .take()
                     .map_or(Duration::ZERO, |started| started.elapsed());
                 record.state = AgentState::Stopped;
+                record.active_tools.clear();
                 record.cancel = None;
                 if record.last_error.is_none() {
                     record.last_error = Some("Turn stopped when the team closed.".into());
@@ -457,6 +598,7 @@ impl SubagentHub {
         state.agents.clear();
         state.mailboxes.clear();
         state.root_running = false;
+        state.root_active_tools.clear();
         state.total_cost_usd = 0.0;
         state.tps_events.clear();
         drop(state);
@@ -516,6 +658,8 @@ impl SubagentHub {
             parent: surface.path.clone(),
             task: message.to_owned(),
             state: AgentState::Running,
+            activity: AgentActivity::Working,
+            active_tools: Vec::new(),
             model,
             thinking_level,
             cwd: environment.cwd.to_owned(),
@@ -714,6 +858,7 @@ impl SubagentHub {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn status_text(&self) -> String {
         let state = self.lock();
         let root_pending = state
@@ -772,6 +917,107 @@ impl SubagentHub {
             ));
         }
         lines.join("\n")
+    }
+
+    /// Unified `/ps` listing: background processes at the top, then the
+    /// subagent tree with each agent's active tools, processes, and children.
+    pub(crate) fn process_status_text(&self) -> String {
+        let state = self.lock();
+        let view = self.inner.processes.status_view();
+        let mut lines = Vec::new();
+        let root_processes = view
+            .processes
+            .iter()
+            .filter(|process| process.owner == ROOT)
+            .map(|process| process_status_line(process, ""))
+            .collect::<Vec<_>>();
+        if !root_processes.is_empty() {
+            lines.extend(root_processes);
+            lines.push(String::new());
+        }
+        let mut agent_lines = Vec::new();
+        let mut visited = Vec::new();
+        self.append_agent_tree(&state, ROOT, 0, &view, &mut agent_lines, &mut visited);
+        if !agent_lines.is_empty() {
+            lines.extend(agent_lines);
+            lines.push(String::new());
+        }
+        lines.push(format!(
+            "& ({}/{}) {} running, {} exited, {} stopped, {} timed out, {} failed",
+            view.running,
+            view.max,
+            view.running,
+            view.exited,
+            view.stopped,
+            view.timed_out,
+            view.failed
+        ));
+        let running = state.running_children();
+        let idle = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Idle)
+            .count();
+        let stopped = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Stopped)
+            .count();
+        let failed = state
+            .agents
+            .iter()
+            .filter(|record| record.state == AgentState::Failed)
+            .count();
+        let active = state.running_agents();
+        lines.push(format!(
+            "> ({}/{}) {} running, {} idle, {} stopped, {} failed",
+            active, MAX_RUNNING_AGENTS, running, idle, stopped, failed
+        ));
+        lines.join("\n")
+    }
+
+    fn append_agent_tree(
+        &self,
+        state: &HubState,
+        parent: &str,
+        depth: usize,
+        view: &crate::processes::ProcessStatusView,
+        lines: &mut Vec<String>,
+        visited: &mut Vec<String>,
+    ) {
+        let indent = "  ".repeat(depth);
+        let child_indent = "  ".repeat(depth + 1);
+        for record in state.agents.iter().filter(|record| record.parent == parent) {
+            if visited.iter().any(|path| path == &record.path) {
+                continue;
+            }
+            visited.push(record.path.clone());
+            lines.push(format!(
+                "{indent}>{} {} {} {} turn{} ${:.3}",
+                record.path,
+                record.display_state(),
+                crate::blocks::format_duration(record.elapsed_now()),
+                record.turns,
+                if record.turns == 1 { "" } else { "s" },
+                record.cost_usd,
+            ));
+            for tool in &record.active_tools {
+                if tool.name == AGENT_TOOL || tool.name == crate::processes::BACKGROUND_TOOL {
+                    continue;
+                }
+                let time =
+                    elapsed_with_budget(tool.started_at.elapsed(), tool_budget(&tool.arguments));
+                lines.push(format!("{child_indent}${} running {time}", tool.name));
+            }
+            for process in view
+                .processes
+                .iter()
+                .filter(|process| process.owner == record.path)
+            {
+                lines.push(process_status_line(process, &child_indent));
+            }
+            self.append_agent_tree(state, &record.path, depth + 1, view, lines, visited);
+        }
     }
 
     fn run_worker_thread(&self, path: String, history: Vec<ChatMessage>, initial: InitialInput) {
@@ -839,6 +1085,8 @@ impl SubagentHub {
             messages,
         };
         let record = &mut state.agents[index];
+        record.activity = AgentActivity::Working;
+        record.active_tools.clear();
         record.conversation = task.messages.clone();
         self.write_transcript_for(record);
         self.persist_manifest_locked(&state);
@@ -867,6 +1115,8 @@ impl SubagentHub {
         {
             let record = &mut state.agents[index];
             record.state = AgentState::Running;
+            record.activity = AgentActivity::Working;
+            record.active_tools.clear();
             record.active_since = Some(Instant::now());
             record.cancel = Some(Arc::clone(&cancel));
             record.last_result = None;
@@ -918,6 +1168,8 @@ impl SubagentHub {
             let cost = usage_cost(&record.model, &outcome.usage);
             record.cost_usd += cost;
             record.turns = record.turns.saturating_add(1);
+            record.activity = AgentActivity::Working;
+            record.active_tools.clear();
             record.active_since = Some(Instant::now());
             state.total_cost_usd += cost;
             self.write_transcript_for(&state.agents[index]);
@@ -939,6 +1191,7 @@ impl SubagentHub {
             record.cost_usd += cost;
             record.turns = record.turns.saturating_add(1);
             record.cancel = None;
+            record.active_tools.clear();
             let parent = record.parent.clone();
             let path = record.path.clone();
             let incoming = match outcome.end {
@@ -1133,6 +1386,8 @@ fn load_state(store: &TeamStore) -> HubState {
             } else {
                 stored.state
             },
+            activity: AgentActivity::Working,
+            active_tools: Vec::new(),
             model: stored.model,
             thinking_level: stored.thinking_level,
             cwd: PathBuf::from(stored.cwd),
@@ -1454,6 +1709,8 @@ impl TurnExecutor for ModelExecutor {
             }
             let mut streamed_chars = 0usize;
             let stream_hub = hub.clone();
+            let stream_path = task.path.clone();
+            hub.set_activity(&task.path, AgentActivity::Working);
             let completion = providers::complete_streaming_with_options(
                 &task.data_dir,
                 &task.model,
@@ -1462,14 +1719,22 @@ impl TurnExecutor for ModelExecutor {
                 &specifications,
                 RequestOptions::new(Some(&task.system_prompt), &task.thinking_level),
                 |event| {
-                    let text = match event {
-                        providers::StreamEvent::Text(text)
-                        | providers::StreamEvent::Thinking(text) => text,
+                    let (text, thinking) = match event {
+                        providers::StreamEvent::Text(text) => (text, false),
+                        providers::StreamEvent::Thinking(text) => (text, true),
                     };
                     let chars = text.chars().count();
                     if chars > 0 {
                         streamed_chars += chars;
                         stream_hub.record_tps_chars(chars, Instant::now());
+                        stream_hub.set_activity(
+                            &stream_path,
+                            if thinking {
+                                AgentActivity::Thinking
+                            } else {
+                                AgentActivity::Working
+                            },
+                        );
                     }
                 },
             );
@@ -1505,6 +1770,7 @@ impl TurnExecutor for ModelExecutor {
                 completion.thinking_signature,
                 completion.tool_calls,
             ));
+            hub.set_activity(&task.path, AgentActivity::Tool);
             let results = {
                 let environment = ToolEnvironment {
                     cwd: &task.cwd,
@@ -1515,14 +1781,21 @@ impl TurnExecutor for ModelExecutor {
                     thinking_level: &task.thinking_level,
                     conversation: &messages,
                 };
+                let tool_hub = hub.clone();
+                let tool_path = task.path.clone();
+                let start_calls = calls.clone();
                 crate::tools::execute_batch(
                     &mut tools,
                     &calls,
                     &environment,
                     &cancel,
-                    &|_| {},
+                    &|index| {
+                        if let Some(call) = start_calls.get(index) {
+                            tool_hub.tool_started(&tool_path, index, call);
+                        }
+                    },
                     &|_, _| {},
-                    &mut |_, _, _| {},
+                    &mut |index, _, _| tool_hub.tool_finished(&tool_path, index),
                 )
             };
             if cancel.load(Ordering::Relaxed) || results.len() != calls.len() {
@@ -1537,6 +1810,7 @@ impl TurnExecutor for ModelExecutor {
                     result.is_error,
                 ));
             }
+            hub.set_activity(&task.path, AgentActivity::Working);
             hub.checkpoint_conversation(&task.path, &messages);
         }
     }
@@ -1592,7 +1866,7 @@ Do not spawn sub-agents unless the user or applicable project instructions expli
 
 All agents share the same directory and filesystem as you, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
 
-There are {concurrency} available concurrency slots, meaning that up to {concurrency} agents can be active at once, including you.
+There are {concurrency} available subagent slots; the root agent does not consume a slot, so up to {concurrency} subagents can be active at once.
 When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling. If a subagent's result is needed before you can answer, use `action: "wait"` or continue other work while it runs.
 Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
 
@@ -1625,7 +1899,7 @@ Do not spawn sub-agents unless the user or applicable project instructions expli
 
 All agents share the same directory and filesystem, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
 
-There are {concurrency} available concurrency slots, meaning that up to {concurrency} agents can be active at once, including you.
+There are {concurrency} available subagent slots; the root agent does not consume a slot, so up to {concurrency} subagents can be active at once.
 When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling.
 Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
 
@@ -2054,6 +2328,51 @@ fn delivery_notice(incoming: &Incoming) -> ChatItem {
     }
 }
 
+fn tool_action(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(arguments).ok()?;
+    value
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn elapsed_with_budget(elapsed: Duration, budget: Option<Duration>) -> String {
+    match budget {
+        Some(budget) => format!(
+            "{}/{}",
+            crate::blocks::format_duration(elapsed),
+            crate::blocks::format_duration(budget)
+        ),
+        None => crate::blocks::format_duration(elapsed),
+    }
+}
+
+fn tool_budget(arguments: &str) -> Option<Duration> {
+    let value = serde_json::from_str::<Value>(arguments).ok()?;
+    if let Some(seconds) = value
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+    {
+        return Duration::try_from_secs_f64(seconds).ok();
+    }
+    value
+        .get("timeout_ms")
+        .and_then(Value::as_f64)
+        .filter(|milliseconds| milliseconds.is_finite() && *milliseconds > 0.0)
+        .and_then(|milliseconds| Duration::try_from_secs_f64(milliseconds / 1_000.0).ok())
+}
+
+fn process_status_line(process: &crate::processes::ProcessInfo, indent: &str) -> String {
+    format!(
+        "{indent}&{} {} {}",
+        process.handle,
+        process.status.label(),
+        elapsed_with_budget(process.elapsed, process.timeout)
+    )
+}
+
+#[cfg(test)]
 fn preview_line(text: &str, max_chars: usize) -> String {
     let first = text.lines().next().unwrap_or_default().trim();
     limit_text(first, max_chars)
@@ -2383,13 +2702,13 @@ mod tests {
     }
 
     #[test]
-    fn running_cap_counts_the_root_agent() {
+    fn running_cap_does_not_count_the_root_agent() {
         let executor = Arc::new(BlockingExecutor::default());
         let hub = SubagentHub::with_executor(executor.clone());
         let directory = tempfile::tempdir().unwrap();
         let surface = root_surface(&hub);
         let root = RootRunGuard::new(hub.clone());
-        for index in 0..MAX_RUNNING_AGENTS - 1 {
+        for index in 0..MAX_RUNNING_AGENTS {
             spawn_agent(
                 &hub,
                 directory.path(),
@@ -2399,12 +2718,16 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS - 1);
+        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
         let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
         assert!(error.contains("No free subagent slots"), "{error}");
         drop(root);
+        let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
+        assert!(error.contains("No free subagent slots"), "{error}");
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
         spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap();
-        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
+        assert_eq!(hub.running_count(), 1);
         executor.release();
         wait_until(|| hub.running_count() == 0);
     }
@@ -2689,7 +3012,7 @@ mod tests {
     fn root_and_child_prompts_follow_the_codex_guidance() {
         let root = root_prompt();
         assert!(root.contains("You are `root`"));
-        assert!(root.contains("available concurrency slots"));
+        assert!(root.contains("available subagent slots"));
         assert!(root.contains("Use the single `agent` tool with `action`"));
         assert!(!root.contains("`agent_spawn`"));
         assert!(root.contains("Message Type: MESSAGE | FINAL_ANSWER"));
@@ -2757,24 +3080,168 @@ mod tests {
     }
 
     #[test]
-    fn subagents_command_reports_status_without_a_modal() {
+    fn unified_ps_status_lists_processes_agents_tools_and_timeouts() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        let child_surface = AgentSurface {
+            hub: hub.clone(),
+            path: "worker".into(),
+            model: test_model(),
+            thinking_level: "medium".into(),
+        };
+        spawn_agent(&hub, directory.path(), &child_surface, "child", "subwork").unwrap();
+        wait_until(|| executor.started_count() == 2);
+
+        let processes = hub.processes();
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "session",
+            session_file: None,
+            model: "model",
+            thinking_level: "medium",
+            conversation: &[],
+        };
+        let start = |owner: &str, arguments: Value| {
+            let result = crate::processes::execute_with_owner(
+                &processes,
+                owner,
+                crate::processes::BACKGROUND_TOOL,
+                &arguments.to_string(),
+                &environment,
+                None,
+            );
+            assert!(!result.is_error, "{}", result.output);
+        };
+        start(
+            ROOT,
+            json!({"action":"run","handle":"bash_one","command":"sleep 30","timeout":5}),
+        );
+        start(
+            ROOT,
+            json!({"action":"run","handle":"bash_two","command":"sleep 30"}),
+        );
+        start(
+            "worker",
+            json!({"action":"run","handle":"agent_one_async","command":"sleep 30","timeout":2}),
+        );
+        wait_until(|| processes.running_count() == 3);
+
+        hub.set_activity("worker", AgentActivity::Thinking);
+        hub.tool_started(
+            "worker",
+            0,
+            &crate::providers::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"sleep 1","timeout":4}"#.into(),
+            },
+        );
+        hub.set_activity("worker/child", AgentActivity::Tool);
+        hub.tool_started(
+            "worker/child",
+            0,
+            &crate::providers::ToolCall {
+                id: "call_2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"sleep 1"}"#.into(),
+            },
+        );
+
+        assert_eq!(hub.running_bash_count(), 2);
+        hub.root_tool_started(
+            0,
+            &crate::providers::ToolCall {
+                id: "call_root".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"sleep 1"}"#.into(),
+            },
+        );
+        assert_eq!(hub.running_bash_count(), 3);
+        hub.root_tool_finished(0);
+        assert_eq!(hub.running_bash_count(), 2);
+
+        let status = hub.process_status_text();
+        let lines = status.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("&bash_one running "), "{status}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| { line.starts_with("&bash_one running ") && line.ends_with("/5.0s") }),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| { line.starts_with("&bash_two running ") && !line.contains('/') }),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(">worker thinking ")),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  $bash running ") && line.ends_with("/4.0s")),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  &agent_one_async running ")
+                    && line.ends_with("/2.0s")),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  >worker/child in tool call ")),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("    $bash running ") && !line.contains('/')),
+            "{status}"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with("& (3/64) 3 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
+            }),
+            "{status}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| { line.starts_with("> (2/4) 2 running, 0 idle, 0 stopped, 0 failed") }),
+            "{status}"
+        );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn ps_command_reports_combined_status_and_subagents_command_is_gone() {
         let mut app = App::new("root".into());
-        crate::commands::find("subagents")
+        assert!(crate::commands::find("subagents").is_none());
+        crate::commands::find("ps")
             .unwrap()
-            .execute(&mut app, "/subagents");
+            .execute(&mut app, "/ps");
         assert!(app.tree_view.is_none());
         assert!(matches!(
             app.chat.last(),
             Some(ChatItem::System { name, params, body, .. })
-                if name == "subagents" && params == "status" && body == "No subagents."
+                if name == "process list"
+                    && params == "$0 &0 >0"
+                    && body.contains("& (0/64) 0 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
+                    && body.contains("> (0/4) 0 running, 0 idle, 0 stopped, 0 failed")
         ));
-        crate::commands::find("subagents")
-            .unwrap()
-            .execute(&mut app, "/subagents nonsense");
-        assert!(app.chat.iter().any(|item| {
-            matches!(item, ChatItem::System { name, body, .. }
-                if name == "subagents" && body.contains("Usage: /subagents"))
-        }));
     }
 
     #[test]
@@ -2793,7 +3260,11 @@ mod tests {
             thinking_level: "medium",
             conversation: &[],
         };
-        let expected = vec!["bash".to_owned(), AGENT_TOOL.to_owned()];
+        let expected = vec![
+            "bash".to_owned(),
+            AGENT_TOOL.to_owned(),
+            crate::processes::BACKGROUND_TOOL.to_owned(),
+        ];
         let names = |tools: &mut RunTools| {
             tools
                 .specifications(&environment)

@@ -19,13 +19,17 @@ impl ChatBlock for SystemBlock<'_> {
 
     fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
         let agent_notice = self.name == "agent";
+        let process_notice = self.name == "&";
+        let collapsible = agent_notice || process_notice;
         let heading = if agent_notice {
             styled_heading(">", self.params, theme)
+        } else if process_notice {
+            styled_heading("&", self.params, theme)
         } else {
             styled_heading(self.name, self.params, theme)
         };
         let mut lines = vec![heading];
-        if !self.body.is_empty() && (!agent_notice || show_tool_content) {
+        if !self.body.is_empty() && (!collapsible || show_tool_content) {
             lines.extend(self.body.split('\n').map(|text| {
                 Line::from(Span::styled(
                     text.to_owned(),
@@ -41,6 +45,7 @@ impl ChatBlock for SystemBlock<'_> {
     }
 
     fn single_line(&self, index: usize, show_tool_content: bool) -> bool {
-        index == 0 && (self.name != "agent" || !show_tool_content)
+        let collapsible = self.name == "agent" || self.name == "&";
+        index == 0 && (!collapsible || !show_tool_content)
     }
 }

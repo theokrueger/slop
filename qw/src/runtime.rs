@@ -124,6 +124,7 @@ impl TerminalSession {
             app.poll_goal();
             app.poll_asides();
             app.poll_subagents();
+            app.poll_processes();
             app.poll_mcp();
             self.draw(app, theme)?;
             if event::poll(Duration::from_millis(50)).context("failed to poll terminal input")? {

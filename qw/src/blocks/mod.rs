@@ -137,12 +137,5 @@ pub(crate) fn timed_counter(timing: crate::chat::Timing) -> Option<String> {
 }
 
 pub(crate) fn format_duration(duration: std::time::Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds < 60 {
-        format!("{:.1}s", duration.as_secs_f64().max(0.1))
-    } else if seconds < 3_600 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h{:02}m", seconds / 3_600, seconds % 3_600 / 60)
-    }
+    format!("{:.1}s", duration.as_secs_f64().max(0.1))
 }

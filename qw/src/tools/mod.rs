@@ -1,6 +1,7 @@
 //! Built-in model tools.
 
-mod bash;
+pub(crate) mod bash;
+pub(crate) mod output;
 mod search;
 
 use std::collections::{HashMap, HashSet};
@@ -84,6 +85,7 @@ pub(crate) struct RunTools {
     declared: HashMap<String, (usize, Exposure)>,
     search_declared: bool,
     subagents: Option<crate::subagents::AgentSurface>,
+    processes: Option<crate::processes::ProcessHub>,
 }
 
 impl RunTools {
@@ -98,6 +100,7 @@ impl RunTools {
             declared: HashMap::new(),
             search_declared: false,
             subagents: None,
+            processes: None,
         }
     }
 
@@ -107,7 +110,18 @@ impl RunTools {
         surface: crate::subagents::AgentSurface,
     ) -> Self {
         let mut tools = Self::new(data_dir, cwd);
+        tools.processes = Some(surface.hub.processes());
         tools.subagents = Some(surface);
+        tools
+    }
+
+    pub(crate) fn with_processes(
+        data_dir: &Path,
+        cwd: &Path,
+        processes: crate::processes::ProcessHub,
+    ) -> Self {
+        let mut tools = Self::new(data_dir, cwd);
+        tools.processes = Some(processes);
         tools
     }
 
@@ -121,6 +135,9 @@ impl RunTools {
         let mut specs = specs();
         if self.subagents.is_some() {
             specs.extend(crate::subagents::specs());
+        }
+        if self.processes.is_some() {
+            specs.extend(crate::processes::specs());
         }
         if self.catalog.tools.is_empty() {
             return specs;
@@ -249,6 +266,23 @@ pub(crate) fn execute_batch(
                 let result = match &tools.subagents {
                     Some(surface) => crate::subagents::execute(
                         surface,
+                        &call.name,
+                        &call.arguments,
+                        environment,
+                        Some(cancelled),
+                    ),
+                    None => error_result(format!("Unknown tool: {}", call.name)),
+                };
+                (result, started.elapsed())
+            } else if crate::processes::is_tool(&call.name) {
+                let owner = tools
+                    .subagents
+                    .as_ref()
+                    .map_or(crate::subagents::ROOT, |surface| surface.path.as_str());
+                let result = match &tools.processes {
+                    Some(hub) => crate::processes::execute_with_owner(
+                        hub,
+                        owner,
                         &call.name,
                         &call.arguments,
                         environment,

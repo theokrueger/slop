@@ -82,12 +82,13 @@ the system-prompt state at the boundary.
 `/aside <question>` asks a side question with a snapshot of the current
 conversation. It runs in parallel with no tools, and its answer is displayed in
 the chat without becoming part of the main model context.
-`/export` writes a Markdown transcript under the qw data directory. `/subagents`
-or `/subagents status` shows running and idle background subagents without
-opening a separate screen. Left/Right still move through the prompt while a
-command menu is open, and the prompt cursor remains visible. The tree,
-providers, mcp, resume, and branch screens render over the chat area, leaving
-the status bar and prompt line visible.
+`/export` writes a Markdown transcript under the qw data directory. `/ps`
+shows the unified process list: background shell processes, the subagent tree
+with each agent's activity, active tools, nested agents, and per-agent
+processes, followed by process and subagent totals. Left/Right still move
+through the prompt while a command menu is open, and the prompt cursor remains
+visible. The tree, providers, mcp, resume, and branch screens render over the
+chat area, leaving the status bar and prompt line visible.
 
 Type `@` anywhere in the prompt to open the file selector. It fuzzy-searches
 project files and directories with `fd` (falling back to a directory walk),
@@ -113,7 +114,8 @@ cannot spin, and `/goal resume` can restart it.
 The parenthesized mode list after the cost shows enabled modes: `goal` while a
 goal is active, `vthink` when thinking traces are shown with Ctrl+T, `vtools`
 when tool output is expanded with Ctrl+O, `Naside` while N side questions
-are in flight, and `Nsubagent` while N subagents are running.
+are in flight, `Nps` while N background shell processes are running, and
+`Nsubagent` while N subagents are running.
 
 ### Subagents
 
@@ -131,21 +133,50 @@ thinking level by default, with optional `model` and `thinking_level`
 overrides. The single tool declaration stays unchanged between requests,
 keeping the request prefix stable for provider prompt caching.
 
-At most three agents can run at once including the main agent, with no cap on
-the total number of subagents retained per session.
+At most four subagents can run at once; the root agent does not consume a
+slot. There is no cap on the total number of subagents retained per session.
 `action: "message"` sends a message to an agent and wakes an idle worker,
 starting a new turn in its existing conversation. `action: "stop"` stops a
 worker's current turn and releases its slot; a later message resumes it, and
 queued input can reclaim the slot immediately. Final
 answers, errors, and inter-agent messages are delivered as hidden model-visible
 context in Codex's `Message Type` format; the main chat shows a short
-`subagents` system notice. If the main agent is idle, a delivered result wakes
-it for another turn unless the run was cancelled, compaction is active, or a
-goal evaluation is pending. Child transcripts and team state are in memory only
-and are not written to the session file. Switching to another session or quitting
-stops running agents cooperatively.
+`agent` system notice (`>`). If the main agent is idle, a delivered result
+wakes it for another turn unless the run was cancelled, compaction is active,
+or a goal evaluation is pending. `/ps` lists each subagent's state
+(`thinking`, `working`, `in tool call`, `waiting`, `idle`, `stopped`, or
+`failed`), active tools, nested subagents, and async processes it owns. The
+`/ps` header shows bold `process list` followed by `$N &N >N` running
+foreground bash tool, process, and subagent counts; root is not counted as a subagent slot. Child
+transcripts and team state are in memory only and are not written to the
+session file. Switching to another session or quitting stops running agents
+cooperatively. Subagents, including nested ones, share the global three-agent
+slot limit and the global background-process limit.
 
+### Background processes
 
+The model also gets one stable `bash_background` tool for named asynchronous
+shell processes. Its `action` field selects `run`, `list`, `await`, `output`,
+or `stop`. `run` takes a lowercase handle (1-32 letters, digits, underscores,
+or hyphens), a command, and an optional timeout in seconds; it starts the
+command in its own process group and returns immediately with the handle.
+`await` waits for exit or a timeout (default 30 seconds, up to one hour) and
+returns status, exit code, elapsed time, and output produced since the last
+read. `output` reads new output without waiting, `list` reports tracked
+processes including their status, and `stop` terminates a running process and
+returns remaining output. Successful tool results are hidden like `agent`
+results; the tool's expanded view shows the command under its `&` heading.
+Output is retained up to 50 KiB per read and full output is saved to a temp
+file when it grows larger. Up to 64 processes are tracked per session, with
+finished processes pruned oldest-first when full.
+
+Background process completions appear as collapsible `&` system notices.
+`/ps` lists root and subagent-owned processes with their handle, state, and
+elapsed time, appending `/budget` when a timeout is set. Subagents spawned by
+other subagents and async processes started inside subagents count against their shared
+global limits. Switching sessions, `/clear`, or quitting terminates running
+processes. Background processes and their output are in memory only; they are
+not persisted across qw restarts.
 
 ## Keys
 
@@ -264,9 +295,10 @@ shown incrementally while the command runs, and expanded logs display only the
 last 15 lines with an omitted-line count. The completed output is persisted
 once the command finishes. A command that is aborted reports `Command aborted` and is
 marked as a failed tool, and a timeout reports `Command timed out after <seconds> seconds`. Tool calls
-show a right-aligned counter: `elapsed/timeout` when a timeout is set, or just
-the elapsed time when none is. The elapsed side counts up while the command
-runs, and the right side is the command's configured timeout. Bash entries
+show a right-aligned counter: `elapsed/timeout` when a timeout budget is set,
+or just the elapsed time when none is. Calls that finish in under 0.25 seconds
+omit the elapsed time unless a budget is set. The elapsed side counts up while
+the command runs, and the right side is the command's configured timeout. Bash entries
 render as `$ <command>` and use the error
 background when the command exits nonzero.
 The bash tool's `parallel` flag (default false) tells qw a call is safe to run

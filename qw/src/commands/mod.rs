@@ -14,9 +14,9 @@ mod models;
 mod name;
 mod new;
 mod providers;
+mod ps;
 mod resume;
 mod retry;
-mod subagents;
 mod tree;
 
 /// One prompt command.
@@ -136,9 +136,9 @@ pub static COMMANDS: &[&dyn Command] = &[
     &name::Name,
     &new::New,
     &providers::Providers,
+    &ps::Ps,
     &resume::Resume,
     &retry::Retry,
-    &subagents::Subagents,
     &tree::Tree,
 ];
 

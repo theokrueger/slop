@@ -2794,7 +2794,7 @@ mod tests {
     }
 
     #[test]
-    fn duration_format_uses_tenths_seconds_minutes_and_hours() {
+    fn duration_format_is_always_in_tenths_of_seconds() {
         assert_eq!(
             crate::blocks::format_duration(std::time::Duration::ZERO),
             "0.1s"
@@ -2805,15 +2805,15 @@ mod tests {
         );
         assert_eq!(
             crate::blocks::format_duration(std::time::Duration::from_secs(61)),
-            "1m01s"
+            "61.0s"
         );
         assert_eq!(
             crate::blocks::format_duration(std::time::Duration::from_secs(3_600)),
-            "1h00m"
+            "3600.0s"
         );
         assert_eq!(
             crate::blocks::format_duration(std::time::Duration::from_secs(7_380)),
-            "2h03m"
+            "7380.0s"
         );
     }
 
@@ -4331,6 +4331,38 @@ third"
     }
 
     #[test]
+    fn agent_list_details_are_shown_when_expanded() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_1".into(),
+            name: "agent".into(),
+            arguments: r#"{"action":"list"}"#.into(),
+            result: r#"{"agents":[{"agent_name":"worker","agent_status":"running"}]}"#.into(),
+            is_error: false,
+            timing: Timing::new(300, 300),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim_end(), "> list");
+        assert!(row(&terminal, 1).trim().is_empty(), "list starts collapsed");
+
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let expanded = (0..8)
+            .map(|row_index| row(&terminal, row_index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("worker"), "{expanded}");
+        assert!(expanded.contains("running"), "{expanded}");
+    }
+
+    #[test]
     fn agent_instant_actions_hide_timers_but_wait_keeps_its_timer() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -4373,7 +4405,156 @@ third"
         assert_eq!(row(&terminal, 1).trim_end(), "> list");
         assert!(!row(&terminal, 1).contains("1.2s"));
         assert!(row(&terminal, 2).starts_with("> wait"));
-        assert!(row(&terminal, 2).trim_end().ends_with("1.2s"));
+        assert!(row(&terminal, 2).trim_end().ends_with("1.2s/10s"));
+    }
+
+    #[test]
+    fn fast_tool_calls_hide_timing_unless_a_budget_is_set() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "fast".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"fast"}"#.into(),
+                result: "done".into(),
+                is_error: false,
+                timing: Timing::new(100, 100),
+            },
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "budget".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"budget","timeout":5}"#.into(),
+                result: "done".into(),
+                is_error: false,
+                timing: Timing::new(100, 100),
+            },
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "await".into(),
+                name: "bash_background".into(),
+                arguments: r#"{"action":"await","handle":"job","timeout_ms":10000}"#.into(),
+                result: r#"{"status":"exited"}"#.into(),
+                is_error: false,
+                timing: Timing::new(100, 100),
+            },
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "slow".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"slow"}"#.into(),
+                result: "done".into(),
+                is_error: false,
+                timing: Timing::new(300, 300),
+            },
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(!row(&terminal, 0).contains("0.1s"), "{}", row(&terminal, 0));
+        assert!(
+            row(&terminal, 1).ends_with("0.1s/5s"),
+            "{}",
+            row(&terminal, 1)
+        );
+        assert!(
+            row(&terminal, 2).ends_with("0.1s/10s"),
+            "{}",
+            row(&terminal, 2)
+        );
+        assert!(row(&terminal, 3).ends_with("0.3s"), "{}", row(&terminal, 3));
+    }
+
+    #[test]
+    fn background_tool_and_status_use_ampersand_heading() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_1".into(),
+            name: "bash_background".into(),
+            arguments: r#"{"action":"run","handle":"build","command":"cargo test\necho done"}"#
+                .into(),
+            result: r#"{"handle":"build","status":"running"}"#.into(),
+            is_error: false,
+            timing: Timing::new(1_200, 1_200),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "& run build");
+        assert!(!row(&terminal, 0).contains("1.2s"));
+        assert!(row(&terminal, 1).trim().is_empty());
+
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "cargo test");
+        assert_eq!(row(&terminal, 2).trim_end(), "echo done");
+        let all = (0..8)
+            .map(|row_index| row(&terminal, row_index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all.contains("\"status\""),
+            "successful result JSON is hidden"
+        );
+
+        app.show_tool_content = false;
+        app.set_chat(vec![ChatItem::System {
+            name: "process list".into(),
+            params: "$2 &1 >2".into(),
+            body: "&build running 1.2s/5.0s\n\n& (1/64) 1 running\n> (2/4) 2 running".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim_end(), "process list $2 &1 >2");
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((0, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .cell((13, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(row(&terminal, 1).trim_end(), "&build running 1.2s/5.0s");
+
+        app.set_chat(vec![ChatItem::System {
+            name: "&".into(),
+            params: "build exited".into(),
+            body: "cargo test passed".into(),
+            timing: Timing::new(0, 0),
+        }]);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim_end(), "& build exited");
+        assert!(row(&terminal, 1).trim().is_empty());
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 1).trim_end(), "cargo test passed");
     }
 
     #[test]

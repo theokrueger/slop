@@ -608,6 +608,7 @@ pub struct App {
     pub(crate) subagents: crate::subagents::SubagentHub,
     subagent_running_count: usize,
     subagent_cost_accounted: f64,
+    process_running_count: usize,
     subagent_wake_suppressed: bool,
     pub(crate) steer_queue: VecDeque<String>,
     pub(crate) follow_up_queue: VecDeque<String>,
@@ -682,6 +683,7 @@ impl App {
             subagents: crate::subagents::SubagentHub::new(),
             subagent_running_count: 0,
             subagent_cost_accounted: 0.0,
+            process_running_count: 0,
             subagent_wake_suppressed: false,
             steer_queue: VecDeque::new(),
             follow_up_queue: VecDeque::new(),
@@ -1857,6 +1859,7 @@ impl App {
         self.subagents = crate::subagents::SubagentHub::new();
         self.subagent_running_count = 0;
         self.subagent_cost_accounted = 0.0;
+        self.process_running_count = 0;
         self.subagent_wake_suppressed = false;
         self.sync_active_modes();
     }
@@ -1908,6 +1911,7 @@ impl App {
             self.subagent_cost_accounted = 0.0;
         }
         self.subagent_running_count = 0;
+        self.process_running_count = 0;
         self.subagent_wake_suppressed = false;
         self.sync_active_modes();
     }
@@ -2223,6 +2227,10 @@ impl App {
         let asides = self.aside_runs.len();
         if asides > 0 {
             self.status.active_modes.push(format!("{asides}aside"));
+        }
+        let processes = self.subagents.processes().running_count();
+        if processes > 0 {
+            self.status.active_modes.push(format!("{processes}ps"));
         }
         let subagents = self.subagents.running_count();
         if subagents > 0 {
@@ -2778,22 +2786,33 @@ impl App {
         }
     }
 
-    pub(crate) fn show_subagents_status(&mut self) {
-        let body = self.subagents.status_text();
-        self.push_chat(ChatItem::System {
-            name: "subagents".into(),
-            params: "status".into(),
-            body,
-            timing: Timing::new(0, 0),
-        });
-        self.follow_bottom();
+    /// Poll background shell processes for mode changes and completion notices.
+    pub fn poll_processes(&mut self) {
+        let processes = self.subagents.processes();
+        for notice in processes.take_notices() {
+            self.push_chat(ChatItem::System {
+                name: "&".into(),
+                params: notice.params,
+                body: notice.body,
+                timing: Timing::new(0, 0),
+            });
+        }
+        let running = processes.running_count();
+        if running != self.process_running_count {
+            self.process_running_count = running;
+            self.sync_active_modes();
+        }
     }
 
-    pub(crate) fn show_subagents_usage(&mut self) {
+    pub(crate) fn show_processes_status(&mut self) {
+        let running_processes = self.subagents.processes().running_count();
+        let running_bash = self.subagents.running_bash_count();
+        let running_subagents = self.subagents.running_count();
+        let body = self.subagents.process_status_text();
         self.push_chat(ChatItem::System {
-            name: "subagents".into(),
-            params: "usage".into(),
-            body: "Usage: /subagents [status]".into(),
+            name: "process list".into(),
+            params: format!("${running_bash} &{running_processes} >{running_subagents}"),
+            body,
             timing: Timing::new(0, 0),
         });
         self.follow_bottom();

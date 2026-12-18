@@ -15,6 +15,7 @@ pub mod highlight;
 pub mod images;
 pub mod mcp;
 pub mod menu;
+pub mod processes;
 pub mod providers;
 pub mod runtime;
 pub mod session;

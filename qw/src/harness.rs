@@ -401,6 +401,7 @@ impl Harness for LiveHarness {
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
             let mut last_usage = providers::Usage::default();
+            let root_hub = subagents.clone();
             let (mut tools, request_system_prompt, _root_guard) = match subagents {
                 Some(hub) => {
                     let surface = crate::subagents::AgentSurface::root(
@@ -421,7 +422,11 @@ impl Harness for LiveHarness {
                     )
                 }
                 None => (
-                    crate::tools::RunTools::new(&data_dir, &cwd),
+                    crate::tools::RunTools::with_processes(
+                        &data_dir,
+                        &cwd,
+                        crate::processes::ProcessHub::new(),
+                    ),
                     system_prompt,
                     None,
                 ),
@@ -554,10 +559,14 @@ impl Harness for LiveHarness {
                         }
                         {
                             let output_sender = Arc::new(Mutex::new(sender.clone()));
+                            let start_hub = root_hub.clone();
                             let on_start = |index: usize| {
                                 let Some(call) = tool_calls.get(index) else {
                                     return;
                                 };
+                                if let Some(hub) = &start_hub {
+                                    hub.root_tool_started(index, call);
+                                }
                                 let _ = sender.send(LiveEvent::ToolStart(ChatItem::ToolCall {
                                     id: call.id.clone(),
                                     name: call.name.clone(),
@@ -579,6 +588,7 @@ impl Harness for LiveHarness {
                                     });
                                 }
                             };
+                            let complete_hub = root_hub.clone();
                             let mut on_complete =
                                 |index: usize,
                                  result: &crate::tools::ToolResult,
@@ -586,6 +596,9 @@ impl Harness for LiveHarness {
                                     let Some(call) = tool_calls.get(index) else {
                                         return;
                                     };
+                                    if let Some(hub) = &complete_hub {
+                                        hub.root_tool_finished(index);
+                                    }
                                     let elapsed_ms = (elapsed.as_millis() as u64).max(1);
                                     let _ =
                                         sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {

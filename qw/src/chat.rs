@@ -193,10 +193,11 @@ impl ChatItem {
         }
     }
 
-    /// Tool calls and subagent status notices have expandable details.
+    /// Tool calls and subagent/background status notices have expandable details.
     pub(crate) fn is_collapsible(&self) -> bool {
         matches!(self, Self::ToolCall { .. })
             || matches!(self, Self::System { name, .. } if name == "agent")
+            || matches!(self, Self::System { name, .. } if name == "&")
     }
 
     /// A textless assistant turn separates tool batches on history replay.
