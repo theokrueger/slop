@@ -8,12 +8,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{ChatItem, Timing};
@@ -34,7 +37,7 @@ const SUMMARY_LINES: &str = "... (truncated)";
 pub(crate) const AGENT_TOOL: &str = "agent";
 const AGENT_ACTIONS: [&str; 5] = ["spawn", "message", "wait", "list", "stop"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum AgentState {
     Running,
     Idle,
@@ -53,7 +56,7 @@ impl AgentState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum IncomingKind {
     Message,
     Completion { failed: bool },
@@ -68,7 +71,7 @@ impl IncomingKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Incoming {
     from: String,
     kind: IncomingKind,
@@ -83,6 +86,7 @@ struct Mailbox {
 
 #[derive(Debug)]
 struct AgentRecord {
+    id: String,
     path: String,
     parent: String,
     task: String,
@@ -118,8 +122,10 @@ struct HubState {
     root_running: bool,
     agents: Vec<AgentRecord>,
     mailboxes: HashMap<String, Mailbox>,
+    next_agent_id: u64,
     next_message: u64,
     total_cost_usd: f64,
+    cost_accounted_usd: f64,
     tps_events: VecDeque<(Instant, f64)>,
 }
 
@@ -132,8 +138,10 @@ impl HubState {
             root_running: false,
             agents: Vec::new(),
             mailboxes,
+            next_agent_id: 0,
             next_message: 0,
             total_cost_usd: 0.0,
+            cost_accounted_usd: 0.0,
             tps_events: VecDeque::new(),
         }
     }
@@ -164,11 +172,85 @@ impl HubState {
     }
 }
 
+const TEAM_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+struct TeamStore {
+    dir: PathBuf,
+    tree_id: String,
+    owner_session_id: String,
+}
+
+impl TeamStore {
+    fn new(dir: &Path, tree_id: &str, owner_session_id: &str) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            tree_id: tree_id.to_owned(),
+            owner_session_id: owner_session_id.to_owned(),
+        }
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.manifest.json", self.tree_id))
+    }
+
+    fn transcript_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{}.{id}.jsonl", self.tree_id))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TeamManifest {
+    version: u32,
+    tree_id: String,
+    owner_session_id: String,
+    #[serde(default)]
+    next_agent_id: u64,
+    #[serde(default)]
+    next_message: u64,
+    #[serde(default)]
+    total_cost_usd: f64,
+    #[serde(default)]
+    cost_accounted_usd: f64,
+    #[serde(default)]
+    agents: Vec<StoredAgent>,
+    #[serde(default)]
+    mailboxes: HashMap<String, Vec<Incoming>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredAgent {
+    id: String,
+    path: String,
+    parent: String,
+    task: String,
+    state: AgentState,
+    model: ModelChoice,
+    thinking_level: String,
+    cwd: String,
+    #[serde(default)]
+    data_dir: String,
+    session_id: String,
+    #[serde(default)]
+    turns: u64,
+    #[serde(default)]
+    elapsed_ms: u64,
+    #[serde(default)]
+    usage: Usage,
+    #[serde(default)]
+    cost_usd: f64,
+    #[serde(default)]
+    last_result: Option<String>,
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
 #[derive(Debug)]
 struct Inner {
     state: Mutex<HubState>,
     changed: Condvar,
     executor: Arc<dyn TurnExecutor>,
+    store: Option<TeamStore>,
 }
 
 /// Cloneable handle shared by the app, the parent harness worker, and every
@@ -203,8 +285,67 @@ impl SubagentHub {
                 state: Mutex::new(HubState::new()),
                 changed: Condvar::new(),
                 executor,
+                store: None,
             }),
         }
+    }
+
+    pub(crate) fn open(
+        session_dir: &Path,
+        tree_id: &str,
+        owner_session_id: &str,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_executor(
+            session_dir,
+            tree_id,
+            owner_session_id,
+            Arc::new(ModelExecutor),
+        )
+    }
+
+    pub(crate) fn open_with_executor(
+        session_dir: &Path,
+        tree_id: &str,
+        owner_session_id: &str,
+        executor: Arc<dyn TurnExecutor>,
+    ) -> anyhow::Result<Self> {
+        let mut store = TeamStore::new(session_dir, tree_id, owner_session_id);
+        if let Some(manifest) = read_manifest(&store)
+            && manifest.owner_session_id != owner_session_id
+        {
+            store = clone_tree_store(&store, owner_session_id)?;
+        }
+        let state = load_state(&store);
+        let hub = Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                executor,
+                store: Some(store),
+            }),
+        };
+        {
+            let state = hub.lock();
+            hub.persist_manifest_locked(&state);
+        }
+        Ok(hub)
+    }
+
+    pub(crate) fn tree_id(&self) -> Option<String> {
+        self.inner.store.as_ref().map(|store| store.tree_id.clone())
+    }
+
+    pub(crate) fn accounted_cost_usd(&self) -> f64 {
+        self.lock().cost_accounted_usd
+    }
+
+    pub(crate) fn mark_cost_accounted(&self, accounted: f64) {
+        let mut state = self.lock();
+        if state.cost_accounted_usd == accounted {
+            return;
+        }
+        state.cost_accounted_usd = accounted;
+        self.persist_manifest_locked(&state);
     }
 
     fn lock(&self) -> MutexGuard<'_, HubState> {
@@ -289,12 +430,27 @@ impl SubagentHub {
         if state.closed {
             return;
         }
-        state.closed = true;
         for record in &mut state.agents {
             if let Some(cancel) = &record.cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
+            if record.state == AgentState::Running {
+                record.elapsed += record
+                    .active_since
+                    .take()
+                    .map_or(Duration::ZERO, |started| started.elapsed());
+                record.state = AgentState::Stopped;
+                record.cancel = None;
+                if record.last_error.is_none() {
+                    record.last_error = Some("Turn stopped when the team closed.".into());
+                }
+            }
         }
+        for record in &state.agents {
+            self.write_transcript_for(record);
+        }
+        self.persist_manifest_locked(&state);
+        state.closed = true;
         state.agents.clear();
         state.mailboxes.clear();
         state.root_running = false;
@@ -352,7 +508,12 @@ impl SubagentHub {
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let agent_id = format!("agent-{}", state.next_agent_id);
+        state.next_agent_id = state.next_agent_id.saturating_add(1);
+        let mut initial_conversation = history.clone();
+        initial_conversation.push(ChatMessage::user(message.to_owned()));
         let record = AgentRecord {
+            id: agent_id,
             path: path.clone(),
             parent: surface.path.clone(),
             task: message.to_owned(),
@@ -362,7 +523,7 @@ impl SubagentHub {
             cwd: environment.cwd.to_owned(),
             data_dir: environment.data_dir.to_owned(),
             session_id: environment.session_id.to_owned(),
-            conversation: Vec::new(),
+            conversation: initial_conversation,
             turns: 0,
             elapsed: Duration::ZERO,
             active_since: Some(Instant::now()),
@@ -374,6 +535,10 @@ impl SubagentHub {
         };
         state.agents.push(record);
         state.mailboxes.insert(path.clone(), Mailbox::default());
+        if let Some(record) = state.agents.last() {
+            self.write_transcript_for(record);
+        }
+        self.persist_manifest_locked(&state);
         let hub = self.clone();
         let thread_path = path.clone();
         let initial_task = message.to_owned();
@@ -387,6 +552,7 @@ impl SubagentHub {
             state.mailboxes.remove(&path);
             return Err(format!("could not start subagent: {error}"));
         }
+        self.persist_manifest_locked(&state);
         drop(state);
         self.inner.changed.notify_all();
         Ok(path)
@@ -420,6 +586,7 @@ impl SubagentHub {
             ) {
                 return Err(format!("Agent {target} was not found."));
             }
+            self.persist_manifest_locked(&state);
             drop(state);
             self.inner.changed.notify_all();
             return Ok((target, status));
@@ -449,6 +616,7 @@ impl SubagentHub {
             }
             return Err(format!("could not start subagent {target}"));
         }
+        self.persist_manifest_locked(&state);
         let status = AgentState::Running;
         drop(state);
         self.inner.changed.notify_all();
@@ -652,23 +820,30 @@ impl SubagentHub {
             InitialInput::Plain(text) => messages.push(ChatMessage::user(text)),
             InitialInput::Continue => {}
         }
-        let mut system_prompt =
-            crate::system_prompt::build(&record.cwd, &record.data_dir, Some(&record.model));
+        let model_label = record.model.clone();
+        let thinking_level = record.thinking_level.clone();
+        let cwd = record.cwd.clone();
+        let data_dir = record.data_dir.clone();
+        let session_id = record.session_id.clone();
+        let parent = record.parent.clone();
+        let mut system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model_label));
         system_prompt.push_str("\n\n");
-        system_prompt.push_str(&subagent_prompt(path, &record.parent));
-        Some((
-            TurnTask {
-                path: path.to_owned(),
-                model: record.model.clone(),
-                thinking_level: record.thinking_level.clone(),
-                system_prompt,
-                cwd: record.cwd.clone(),
-                data_dir: record.data_dir.clone(),
-                session_id: record.session_id.clone(),
-                messages,
-            },
-            cancel,
-        ))
+        system_prompt.push_str(&subagent_prompt(path, &parent));
+        let task = TurnTask {
+            path: path.to_owned(),
+            model: model_label,
+            thinking_level,
+            system_prompt,
+            cwd,
+            data_dir,
+            session_id,
+            messages,
+        };
+        let record = &mut state.agents[index];
+        record.conversation = task.messages.clone();
+        self.write_transcript_for(record);
+        self.persist_manifest_locked(&state);
+        Some((task, cancel))
     }
 
     /// Start a queued continuation for an agent that already has wake-worthy
@@ -690,16 +865,15 @@ impl SubagentHub {
         let previous_result = state.agents[index].last_result.clone();
         let previous_error = state.agents[index].last_error.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let history = {
+        {
             let record = &mut state.agents[index];
             record.state = AgentState::Running;
             record.active_since = Some(Instant::now());
             record.cancel = Some(Arc::clone(&cancel));
             record.last_result = None;
             record.last_error = None;
-            std::mem::take(&mut record.conversation)
-        };
-        let history_for_thread = history.clone();
+        }
+        let history_for_thread = state.agents[index].conversation.clone();
         let hub = self.clone();
         let target = path.to_owned();
         let path_for_thread = target.clone();
@@ -715,11 +889,11 @@ impl SubagentHub {
                 record.last_error = previous_error;
                 record.active_since = None;
                 record.cancel = None;
-                record.conversation = history;
             }
             let _ = error;
             return false;
         }
+        self.persist_manifest_locked(state);
         true
     }
 
@@ -740,12 +914,15 @@ impl SubagentHub {
                 .active_since
                 .take()
                 .map_or(Duration::ZERO, |started| started.elapsed());
+            record.conversation = outcome.messages.clone();
             record.usage = add_usage(record.usage, outcome.usage);
             let cost = usage_cost(&record.model, &outcome.usage);
             record.cost_usd += cost;
             record.turns = record.turns.saturating_add(1);
             record.active_since = Some(Instant::now());
             state.total_cost_usd += cost;
+            self.write_transcript_for(&state.agents[index]);
+            self.persist_manifest_locked(&state);
             drop(state);
             self.inner.changed.notify_all();
             return Some(outcome.messages);
@@ -799,6 +976,7 @@ impl SubagentHub {
             (parent, cost, incoming)
         };
         state.total_cost_usd += cost;
+        self.write_transcript_for(&state.agents[index]);
         let notified_parent = notice_incoming.is_some();
         if let Some(incoming) = notice_incoming {
             state.enqueue(&parent, incoming);
@@ -815,10 +993,322 @@ impl SubagentHub {
                 self.start_continuation_locked(&mut state, &parent);
             }
         }
+        self.persist_manifest_locked(&state);
         drop(state);
         self.inner.changed.notify_all();
         None
     }
+}
+
+impl SubagentHub {
+    fn write_transcript_for(&self, record: &AgentRecord) {
+        let Some(store) = &self.inner.store else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        for message in &record.conversation {
+            if let Ok(line) = serde_json::to_vec(message) {
+                bytes.extend_from_slice(&line);
+                bytes.push(b'\n');
+            }
+        }
+        let _ = write_atomic(&store.transcript_path(&record.id), &bytes);
+    }
+
+    fn persist_manifest_locked(&self, state: &HubState) {
+        let Some(store) = &self.inner.store else {
+            return;
+        };
+        let manifest = TeamManifest {
+            version: TEAM_VERSION,
+            tree_id: store.tree_id.clone(),
+            owner_session_id: store.owner_session_id.clone(),
+            next_agent_id: state.next_agent_id,
+            next_message: state.next_message,
+            total_cost_usd: state.total_cost_usd,
+            cost_accounted_usd: state.cost_accounted_usd,
+            agents: state.agents.iter().map(AgentRecord::stored).collect(),
+            mailboxes: state
+                .mailboxes
+                .iter()
+                .filter(|(_, mailbox)| !mailbox.entries.is_empty())
+                .map(|(recipient, mailbox)| {
+                    (recipient.clone(), mailbox.entries.iter().cloned().collect())
+                })
+                .collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+            let _ = write_atomic(&store.manifest_path(), &bytes);
+        }
+    }
+
+    /// Save the latest provider-neutral conversation checkpoint for crash/switch safety.
+    fn checkpoint_conversation(&self, path: &str, messages: &[ChatMessage]) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        let Some(index) = state.agent_index(path) else {
+            return;
+        };
+        state.agents[index].conversation = messages.to_vec();
+        self.write_transcript_for(&state.agents[index]);
+    }
+
+    /// Drain an agent mailbox directly into its active conversation under one
+    /// lock so transcript and queue removal are persisted together.
+    fn deliver_mailbox_into(&self, path: &str, messages: &mut Vec<ChatMessage>) -> bool {
+        let mut state = self.lock();
+        if state.closed {
+            return false;
+        }
+        let Some(index) = state.agent_index(path) else {
+            return false;
+        };
+        let entries: Vec<_> = state
+            .mailboxes
+            .get_mut(path)
+            .map(|mailbox| mailbox.entries.drain(..).collect())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return false;
+        }
+        for incoming in entries {
+            messages.push(ChatMessage::user(format_context(path, &incoming)));
+        }
+        state.agents[index].conversation = messages.clone();
+        self.write_transcript_for(&state.agents[index]);
+        self.persist_manifest_locked(&state);
+        true
+    }
+}
+
+impl AgentRecord {
+    fn stored(&self) -> StoredAgent {
+        StoredAgent {
+            id: self.id.clone(),
+            path: self.path.clone(),
+            parent: self.parent.clone(),
+            task: self.task.clone(),
+            state: self.state,
+            model: self.model.clone(),
+            thinking_level: self.thinking_level.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+            session_id: self.session_id.clone(),
+            turns: self.turns,
+            elapsed_ms: self.elapsed.as_millis().min(u64::MAX as u128) as u64,
+            usage: self.usage,
+            cost_usd: self.cost_usd,
+            last_result: self.last_result.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+fn read_manifest(store: &TeamStore) -> Option<TeamManifest> {
+    let bytes = fs::read(store.manifest_path()).ok()?;
+    let manifest: TeamManifest = serde_json::from_slice(&bytes).ok()?;
+    (manifest.version == TEAM_VERSION).then_some(manifest)
+}
+
+fn load_state(store: &TeamStore) -> HubState {
+    let Some(manifest) = read_manifest(store) else {
+        return HubState::new();
+    };
+    let mut state = HubState::new();
+    state.next_agent_id = manifest.next_agent_id;
+    state.next_message = manifest.next_message;
+    state.total_cost_usd = manifest.total_cost_usd;
+    state.cost_accounted_usd = manifest.cost_accounted_usd;
+    for stored in manifest.agents {
+        let conversation = load_transcript(&store.transcript_path(&stored.id));
+        let was_running = stored.state == AgentState::Running;
+        let record = AgentRecord {
+            id: stored.id,
+            path: stored.path,
+            parent: stored.parent,
+            task: stored.task,
+            state: if was_running {
+                AgentState::Stopped
+            } else {
+                stored.state
+            },
+            model: stored.model,
+            thinking_level: stored.thinking_level,
+            cwd: PathBuf::from(stored.cwd),
+            data_dir: if stored.data_dir.is_empty() {
+                store.dir.clone()
+            } else {
+                PathBuf::from(stored.data_dir)
+            },
+            session_id: stored.session_id,
+            conversation,
+            turns: stored.turns,
+            elapsed: Duration::from_millis(stored.elapsed_ms),
+            active_since: None,
+            usage: stored.usage,
+            cost_usd: stored.cost_usd,
+            last_result: stored.last_result,
+            last_error: stored
+                .last_error
+                .or_else(|| was_running.then(|| "Turn stopped when the team closed.".into())),
+            cancel: None,
+        };
+        state
+            .mailboxes
+            .insert(record.path.clone(), Mailbox::default());
+        state.agents.push(record);
+    }
+    for (recipient, entries) in manifest.mailboxes {
+        state.mailboxes.insert(
+            recipient,
+            Mailbox {
+                entries: VecDeque::from(entries),
+                version: 0,
+            },
+        );
+    }
+    state
+}
+
+fn load_transcript(path: &Path) -> Vec<ChatMessage> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+pub(crate) fn is_valid_tree_id(tree_id: &str) -> bool {
+    !tree_id.is_empty()
+        && tree_id.len() <= 128
+        && tree_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+pub(crate) fn tree_file_paths(dir: &Path, tree_id: &str) -> Vec<PathBuf> {
+    if !is_valid_tree_id(tree_id) {
+        return Vec::new();
+    }
+    let prefix = format!("{tree_id}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+pub(crate) fn rewrite_tree_manifest_file(
+    manifest_path: &Path,
+    tree_id: &str,
+    owner_session_id: &str,
+) -> anyhow::Result<()> {
+    let bytes = fs::read(manifest_path)?;
+    let mut manifest: TeamManifest = serde_json::from_slice(&bytes)?;
+    manifest.tree_id = tree_id.to_owned();
+    manifest.owner_session_id = owner_session_id.to_owned();
+    for agent in &mut manifest.agents {
+        agent.session_id = owner_session_id.to_owned();
+    }
+    let updated = serde_json::to_vec_pretty(&manifest)?;
+    write_atomic(manifest_path, &updated)
+}
+
+/// Copy all files belonging to `source_tree` into `target_dir` under
+/// `target_tree`, rewriting manifest identity/session attribution.
+pub(crate) fn clone_tree_files(
+    source_dir: &Path,
+    source_tree: &str,
+    target_dir: &Path,
+    target_tree: &str,
+    owner_session_id: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(is_valid_tree_id(source_tree), "invalid source tree id");
+    anyhow::ensure!(is_valid_tree_id(target_tree), "invalid target tree id");
+    fs::create_dir_all(target_dir)?;
+    let prefix = format!("{source_tree}.");
+    let mut copied = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        for source in tree_file_paths(source_dir, source_tree) {
+            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let suffix = &name[prefix.len()..];
+            let target = target_dir.join(format!("{target_tree}.{suffix}"));
+            fs::copy(&source, &target)?;
+            copied.push(target.clone());
+            if suffix == "manifest.json" {
+                rewrite_tree_manifest_file(&target, target_tree, owner_session_id)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in copied {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Serialized owner-only manifest for a marker whose tree has no agent state yet.
+pub(crate) fn empty_manifest_bytes(
+    tree_id: &str,
+    owner_session_id: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let manifest = TeamManifest {
+        version: TEAM_VERSION,
+        tree_id: tree_id.to_owned(),
+        owner_session_id: owner_session_id.to_owned(),
+        next_agent_id: 0,
+        next_message: 0,
+        total_cost_usd: 0.0,
+        cost_accounted_usd: 0.0,
+        agents: Vec::new(),
+        mailboxes: HashMap::new(),
+    };
+    Ok(serde_json::to_vec_pretty(&manifest)?)
+}
+
+fn clone_tree_store(source: &TeamStore, owner_session_id: &str) -> anyhow::Result<TeamStore> {
+    let tree_id = crate::session::new_agent_tree_id();
+    let target = TeamStore::new(&source.dir, &tree_id, owner_session_id);
+    clone_tree_files(
+        &source.dir,
+        &source.tree_id,
+        &target.dir,
+        &tree_id,
+        owner_session_id,
+    )?;
+    Ok(target)
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path.parent().context("path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 pub(crate) struct RootRunGuard {
@@ -947,9 +1437,7 @@ impl TurnExecutor for ModelExecutor {
             if cancel.load(Ordering::Relaxed) {
                 return TurnOutcome::stopped(messages, usage);
             }
-            for delivered in hub.take_delivered(&task.path) {
-                messages.push(ChatMessage::user(delivered.context));
-            }
+            hub.deliver_mailbox_into(&task.path, &mut messages);
             let specifications = {
                 let environment = ToolEnvironment {
                     cwd: &task.cwd,
@@ -1050,6 +1538,7 @@ impl TurnExecutor for ModelExecutor {
                     result.is_error,
                 ));
             }
+            hub.checkpoint_conversation(&task.path, &messages);
         }
     }
 }
@@ -2822,5 +3311,323 @@ mod tests {
         hub.record_tps_chars(400, Instant::now());
         app.poll_subagents();
         assert!(app.status.tokens_per_second > 0.0);
+    }
+
+    #[test]
+    fn persisted_team_restores_transcripts_mailboxes_and_resumes_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree_id = crate::session::new_agent_tree_id();
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::open_with_executor(
+            directory.path(),
+            &tree_id,
+            "session-1",
+            executor.clone(),
+        )
+        .unwrap();
+        assert_eq!(hub.tree_id().as_deref(), Some(tree_id.as_str()));
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "original task").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+        assert_eq!(hub.take_delivered(ROOT).len(), 1);
+        hub.shutdown();
+
+        let restored = SubagentHub::open_with_executor(
+            directory.path(),
+            &tree_id,
+            "session-1",
+            executor.clone(),
+        )
+        .unwrap();
+        let status = restored.status_text();
+        assert!(status.contains("worker  idle"), "{status}");
+        assert!(status.contains("result: finished"), "{status}");
+        let mut delivered = restored.take_delivered(ROOT);
+        // The earlier delivery was consumed before shutdown.
+        assert!(delivered.is_empty());
+        let (_, state) = restored.send_message(ROOT, "worker", "again").unwrap();
+        assert_eq!(state, AgentState::Running);
+        wait_until(|| restored.running_count() == 0);
+        assert_eq!(executor.started_count(), 2);
+        let second = executor.started_messages(1);
+        assert_eq!(second[0].content, "original task");
+        assert!(second.last().unwrap().content.contains("Payload:\nagain"));
+        delivered = restored.take_delivered(ROOT);
+        assert_eq!(delivered.len(), 1);
+        restored.shutdown();
+    }
+
+    #[test]
+    fn shutting_down_mid_turn_persists_stopped_checkpoint_and_pending_mail() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree_id = crate::session::new_agent_tree_id();
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::open_with_executor(
+            directory.path(),
+            &tree_id,
+            "session-2",
+            executor.clone(),
+        )
+        .unwrap();
+        let surface = root_surface(&hub);
+        spawn_agent(&hub, directory.path(), &surface, "worker", "work").unwrap();
+        wait_until(|| executor.started_count() == 1);
+        hub.send_message(ROOT, "worker", "queued message").unwrap();
+        hub.shutdown();
+        executor.release();
+
+        let restored = SubagentHub::open_with_executor(
+            directory.path(),
+            &tree_id,
+            "session-2",
+            executor.clone(),
+        )
+        .unwrap();
+        let status = restored.status_text();
+        assert!(status.contains("worker  stopped"), "{status}");
+        assert_eq!(restored.take_delivered(ROOT).len(), 0);
+        let (_, state) = restored.send_message(ROOT, "worker", "resume").unwrap();
+        assert_eq!(state, AgentState::Running);
+        wait_until(|| executor.started_count() == 2);
+        wait_until(|| restored.running_count() == 0);
+        let second = executor.started_messages(1);
+        assert_eq!(second[0].content, "work");
+        assert!(
+            second
+                .iter()
+                .any(|message| message.content.contains("queued message"))
+        );
+        assert!(second.last().unwrap().content.contains("Payload:\nresume"));
+        restored.shutdown();
+    }
+
+    #[test]
+    fn archive_restore_and_delete_include_agent_trees() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("hello".into()))
+            .unwrap();
+        let old_tree = session.begin_agent_tree().unwrap();
+        let session_id = session.id().to_owned();
+        let executor = Arc::new(ImmediateExecutor {
+            result: "answer".into(),
+            usage: Usage::default(),
+        });
+        let hub =
+            SubagentHub::open_with_executor(&sessions, &old_tree, &session_id, executor.clone())
+                .unwrap();
+        let surface = AgentSurface::root(hub.clone(), test_model(), "medium".into());
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data,
+            session_id: &session_id,
+            session_file: session.file(),
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        hub.spawn(
+            &surface,
+            &environment,
+            SpawnRequest {
+                task_name: "worker".into(),
+                message: "inspect".into(),
+                fork_history: false,
+                model: None,
+                thinking_level: None,
+            },
+        )
+        .unwrap();
+        wait_until(|| {
+            hub.lock()
+                .mailbox_entries(ROOT)
+                .is_some_and(|mailbox| !mailbox.entries.is_empty())
+        });
+        hub.shutdown();
+        drop(session);
+
+        let info = crate::session::list(&cwd, Some(&sessions), false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let archive_path = crate::session::archive(&info, &data).unwrap();
+        let sidecar = crate::session::archive_agents_dir(&archive_path);
+        assert!(archive_path.exists());
+        assert!(sidecar.join(format!("{old_tree}.manifest.json")).exists());
+        assert!(
+            crate::subagents::tree_file_paths(&sessions, &old_tree).is_empty(),
+            "live tree files were moved into the archive"
+        );
+        assert!(!info.path.exists());
+
+        let restored_path =
+            crate::session::restore_archive(&archive_path, &cwd, Some(&sessions), &data).unwrap();
+        assert!(!archive_path.exists());
+        assert!(!sidecar.exists());
+        let restored = SessionManager::open(&restored_path, Some(&sessions)).unwrap();
+        let new_tree = restored.agent_tree_id().unwrap();
+        assert_ne!(new_tree, old_tree);
+        assert_eq!(restored.id(), session_id);
+        assert!(!crate::subagents::tree_file_paths(&sessions, &new_tree).is_empty());
+
+        let loaded =
+            SubagentHub::open_with_executor(&sessions, &new_tree, &session_id, executor).unwrap();
+        let status = loaded.status_text();
+        assert!(status.contains("worker  idle"), "{status}");
+        assert!(status.contains("result: answer"), "{status}");
+        assert_eq!(loaded.take_delivered(ROOT).len(), 1);
+        loaded.shutdown();
+
+        let info = crate::session::list(&cwd, Some(&sessions), false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let archive_path = crate::session::archive(&info, &data).unwrap();
+        let sidecar = crate::session::archive_agents_dir(&archive_path);
+        assert!(sidecar.exists());
+        fs::remove_dir_all(&sidecar).unwrap();
+        assert!(
+            crate::session::restore_archive(&archive_path, &cwd, Some(&sessions), &data).is_err()
+        );
+        assert!(
+            archive_path.exists(),
+            "archive stays intact when tree data is missing"
+        );
+        crate::session::delete_archive(&archive_path).unwrap();
+        assert!(!archive_path.exists());
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn forked_sessions_clone_agent_trees_instead_of_sharing_mutable_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("hello".into()))
+            .unwrap();
+        let old_tree = session.begin_agent_tree().unwrap();
+        let owner = session.id().to_owned();
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::open_with_executor(&sessions, &old_tree, &owner, executor.clone())
+            .unwrap();
+        let surface = AgentSurface::root(hub.clone(), test_model(), "medium".into());
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data,
+            session_id: &owner,
+            session_file: session.file(),
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        hub.spawn(
+            &surface,
+            &environment,
+            SpawnRequest {
+                task_name: "worker".into(),
+                message: "inspect".into(),
+                fork_history: false,
+                model: None,
+                thinking_level: None,
+            },
+        )
+        .unwrap();
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+        hub.shutdown();
+
+        let forked = session.clone_current(&cwd, Some(&sessions)).unwrap();
+        let forked_tree = forked.agent_tree_id().unwrap();
+        assert_ne!(forked_tree, old_tree);
+        let cloned =
+            SubagentHub::open_with_executor(&sessions, &forked_tree, forked.id(), executor)
+                .unwrap();
+        assert_eq!(cloned.tree_id(), Some(forked_tree.clone()));
+        assert!(cloned.status_text().contains("worker  idle"));
+        assert!(!crate::subagents::tree_file_paths(&sessions, &old_tree).is_empty());
+        assert!(!crate::subagents::tree_file_paths(&sessions, &forked_tree).is_empty());
+        let reloaded = SessionManager::open(forked.file().unwrap(), Some(&sessions)).unwrap();
+        assert_eq!(
+            reloaded.agent_tree_id().as_deref(),
+            Some(forked_tree.as_str())
+        );
+        cloned.shutdown();
+    }
+
+    #[test]
+    fn app_loads_persisted_team_on_session_install_and_detaches_on_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let sessions = directory.path().join("sessions");
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_message(ChatItem::User("hello".into()))
+            .unwrap();
+        let tree_id = session.begin_agent_tree().unwrap();
+        let session_id = session.id().to_owned();
+        let path = session.file().unwrap().to_owned();
+        drop(session);
+        let executor = Arc::new(ImmediateExecutor {
+            result: "answer".into(),
+            usage: Usage::default(),
+        });
+        let hub =
+            SubagentHub::open_with_executor(&sessions, &tree_id, &session_id, executor).unwrap();
+        let surface = AgentSurface::root(hub.clone(), test_model(), "medium".into());
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data,
+            session_id: &session_id,
+            session_file: Some(&path),
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        hub.spawn(
+            &surface,
+            &environment,
+            SpawnRequest {
+                task_name: "worker".into(),
+                message: "inspect".into(),
+                fork_history: false,
+                model: None,
+                thinking_level: None,
+            },
+        )
+        .unwrap();
+        wait_until(|| hub.running_count() == 0);
+        hub.shutdown();
+
+        let mut app = App::new("project".into());
+        app.provider_data_dir = data.clone();
+        app.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
+        assert_eq!(app.subagents.tree_id().as_deref(), Some(tree_id.as_str()));
+        assert!(app.subagents.status_text().contains("worker  idle"));
+        assert!(app.subagents.status_text().contains("result: answer"));
+
+        app.session.reset_leaf();
+        let cleared = app.session.clone();
+        app.install_session(cleared);
+        assert!(app.subagents.tree_id().is_none());
+        assert_eq!(app.subagents.status_text(), "No subagents.");
+        assert!(!crate::subagents::tree_file_paths(&sessions, &tree_id).is_empty());
     }
 }

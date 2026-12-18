@@ -1861,9 +1861,92 @@ impl App {
         self.sync_active_modes();
     }
 
+    /// Persist/stop the current team and load the team bound to the active
+    /// session branch, if any.
+    fn reload_subagents_for_current_session(&mut self) {
+        self.subagents.shutdown();
+        let tree_id = if self.session.is_persisted() {
+            self.session.agent_tree_id()
+        } else {
+            None
+        };
+        let mut loaded = None;
+        let has_tree = tree_id.is_some();
+        if let Some(tree_id) = tree_id {
+            let session_dir = self
+                .session
+                .file()
+                .and_then(Path::parent)
+                .map(Path::to_owned)
+                .unwrap_or_else(|| self.provider_data_dir.clone());
+            match crate::subagents::SubagentHub::open(&session_dir, &tree_id, self.session.id()) {
+                Ok(hub) => {
+                    if let Some(loaded_tree) = hub.tree_id()
+                        && loaded_tree != tree_id
+                        && let Err(error) = self.session.set_agent_tree_id(&loaded_tree)
+                    {
+                        self.chat.push(ChatItem::Error {
+                            source: "subagents".into(),
+                            body: format!("Could not bind forked agent tree: {error:#}"),
+                            timing: Timing::new(0, 0),
+                        });
+                    }
+                    self.subagent_cost_accounted = hub.accounted_cost_usd();
+                    loaded = Some(hub);
+                }
+                Err(error) => {
+                    self.chat.push(ChatItem::Error {
+                        source: "subagents".into(),
+                        body: format!("Could not load agent tree: {error:#}"),
+                        timing: Timing::new(0, 0),
+                    });
+                }
+            }
+        }
+        self.subagents = loaded.unwrap_or_else(crate::subagents::SubagentHub::new);
+        if !has_tree {
+            self.subagent_cost_accounted = 0.0;
+        }
+        self.subagent_running_count = 0;
+        self.subagent_wake_suppressed = false;
+        self.sync_active_modes();
+    }
+
+    /// Ensure a persisted root has an agent tree marker before its model run.
+    fn ensure_agent_tree(&mut self) {
+        if !self.session.is_persisted() {
+            return;
+        }
+        match self.session.agent_tree_id() {
+            Some(tree_id) => {
+                if self.subagents.tree_id().as_deref() != Some(tree_id.as_str()) {
+                    self.reload_subagents_for_current_session();
+                }
+            }
+            None => match self.session.begin_agent_tree() {
+                Ok(_) => self.reload_subagents_for_current_session(),
+                Err(error) => {
+                    self.chat.push(ChatItem::Error {
+                        source: "subagents".into(),
+                        body: format!("Could not initialize agent tree: {error:#}"),
+                        timing: Timing::new(0, 0),
+                    });
+                }
+            },
+        }
+    }
+
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
         let previous_session_id = self.session.id().to_owned();
+        let previous_tree_id = self.subagents.tree_id();
+        let target_tree_id = if session.is_persisted() {
+            session.agent_tree_id()
+        } else {
+            None
+        };
+        let switched_tree =
+            session.id() != previous_session_id || target_tree_id != previous_tree_id;
         self.reset_prompt_history();
         self.harness.cancel();
         self.compaction = None;
@@ -1916,8 +1999,10 @@ impl App {
             self.goal_pending_continuation = None;
             self.goal_last_turn_used_tools = false;
             self.aside_runs.clear();
-            self.reset_subagents();
             self.sync_active_modes();
+        }
+        if switched_tree {
+            self.reload_subagents_for_current_session();
         }
         if let Some(level) = thinking {
             self.status.thinking_level = level;
@@ -2638,7 +2723,7 @@ impl App {
             let delta = total - self.subagent_cost_accounted;
             self.subagent_cost_accounted = total;
             if delta > 0.0 {
-                let _ = self.session.append_usage(SessionUsage {
+                match self.session.append_usage(SessionUsage {
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: 0,
@@ -2650,8 +2735,19 @@ impl App {
                     cost_usd: delta,
                     missed_tokens: 0,
                     missed_cost: 0.0,
-                });
-                self.status.cost_usd = (self.status.cost_usd + delta).max(0.0);
+                }) {
+                    Ok(()) => {
+                        self.status.cost_usd = (self.status.cost_usd + delta).max(0.0);
+                        self.subagents.mark_cost_accounted(total);
+                    }
+                    Err(error) => {
+                        self.chat.push(ChatItem::Error {
+                            source: "subagents".into(),
+                            body: format!("Could not record subagent cost: {error:#}"),
+                            timing: Timing::new(0, 0),
+                        });
+                    }
+                }
             }
         }
         if self.subagent_wake_suppressed
@@ -3660,6 +3756,7 @@ impl App {
                     self.branch_view = Some(view);
                     return;
                 };
+                let previous_session = self.session.clone();
                 let result = self
                     .session
                     .branch_at(&point.id)
@@ -3675,11 +3772,21 @@ impl App {
                                 timing: Timing::new(0, 0),
                             })
                             .ok();
+                        if session.is_persisted()
+                            && let Err(error) = session.begin_agent_tree()
+                        {
+                            self.session = previous_session;
+                            view.message = Some(format!("Could not branch: {error:#}"));
+                            self.branch_view = Some(view);
+                            return;
+                        }
                         self.install_session(session);
-                        self.reset_subagents();
                         return;
                     }
-                    Err(error) => view.message = Some(format!("Could not branch: {error:#}")),
+                    Err(error) => {
+                        self.session = previous_session;
+                        view.message = Some(format!("Could not branch: {error:#}"));
+                    }
                 }
             }
             _ => {}
@@ -4189,10 +4296,20 @@ impl App {
                     self.tree_view = Some(view);
                     return;
                 };
+                let previous_session = self.session.clone();
                 if let Ok(editor_text) = self.session.navigate_to(&id) {
-                    let session = self.session.clone();
+                    let mut session = self.session.clone();
+                    if session.is_persisted()
+                        && let Err(error) = session.begin_agent_tree()
+                    {
+                        self.session = previous_session;
+                        self.tree_view = Some(view);
+                        self.show_error(format!(
+                            "Could not navigate to a new agent branch: {error:#}"
+                        ));
+                        return;
+                    }
                     self.install_session(session);
-                    self.reset_subagents();
                     if let Some(text) = editor_text {
                         self.editor.set_text(&text);
                     }
@@ -4535,6 +4652,7 @@ impl App {
     }
 
     fn dispatch_prompt(&mut self, prompt: &str) {
+        self.ensure_agent_tree();
         self.subagent_wake_suppressed = false;
         self.chat_scroll.scroll_to_bottom();
         self.tps.start_message();

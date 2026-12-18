@@ -68,6 +68,8 @@ pub struct SessionEntry {
     pub details: Option<crate::compaction::CompactionDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_tree: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -143,6 +146,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -168,6 +172,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -192,6 +197,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -212,6 +218,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -232,6 +239,7 @@ impl SessionEntry {
             tokens_before: None,
             details: None,
             system_prompt: None,
+            agent_tree: None,
         }
     }
 
@@ -260,6 +268,28 @@ impl SessionEntry {
             tokens_before: Some(tokens_before),
             details: Some(details),
             system_prompt,
+            agent_tree: None,
+        }
+    }
+
+    fn agent_tree(id: String, parent_id: Option<String>, tree_id: String) -> Self {
+        Self {
+            kind: "agent_tree".into(),
+            id,
+            parent_id,
+            timestamp: now(),
+            message: None,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+            name: None,
+            usage: None,
+            summary: None,
+            first_kept_entry_id: None,
+            tokens_before: None,
+            details: None,
+            system_prompt: None,
+            agent_tree: Some(tree_id),
         }
     }
 }
@@ -840,7 +870,7 @@ impl SessionManager {
             let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
                 break;
             };
-            if entry.kind != "usage" {
+            if entry.kind != "usage" && entry.kind != "agent_tree" {
                 return Some(entry.id.clone());
             }
             current = entry.parent_id.as_deref();
@@ -850,6 +880,40 @@ impl SessionManager {
 
     pub fn reset_leaf(&mut self) {
         self.leaf_id = None;
+    }
+
+    /// The persisted subagent tree associated with the active branch, if any.
+    pub fn agent_tree_id(&self) -> Option<String> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "agent_tree")
+            .and_then(|entry| entry.agent_tree.clone())
+    }
+
+    pub fn all_agent_tree_ids(&self) -> Vec<String> {
+        let mut ids = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.agent_tree.clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Start a fresh agent tree on the active branch.
+    pub fn begin_agent_tree(&mut self) -> Result<String> {
+        let tree_id = new_agent_tree_id();
+        self.set_agent_tree_id(&tree_id)?;
+        Ok(tree_id)
+    }
+
+    /// Point the active branch at a specific persisted agent tree.
+    pub fn set_agent_tree_id(&mut self, tree_id: &str) -> Result<()> {
+        let entry =
+            SessionEntry::agent_tree(self.next_id(), self.leaf_id.clone(), tree_id.to_owned());
+        self.append(entry)
     }
 
     /// Move the leaf to an entry, returning editor text when navigating to a
@@ -915,15 +979,66 @@ impl SessionManager {
         target_cwd: &Path,
         custom_dir: Option<&Path>,
     ) -> Result<Self> {
-        let entries = self.branch_to(entry_id)?;
+        let mut entries = self.branch_to(entry_id)?;
         let mut session = Self::new(target_cwd, custom_dir, self.persist);
         session.header.parent_session = self
             .file
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
+        let owner_session_id = session.id().to_owned();
+        let source_dir = self
+            .file
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_owned);
+        let target_dir = session
+            .file
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_owned);
+        let mut remap = HashMap::new();
+        for entry in &mut entries {
+            if let Some(old) = entry.agent_tree.clone() {
+                let new = remap.entry(old).or_insert_with(new_agent_tree_id).clone();
+                entry.agent_tree = Some(new);
+            }
+        }
         session.entries = entries;
         session.leaf_id = session.entries.last().map(|entry| entry.id.clone());
-        session.flush_all()?;
+        if let (Some(source_dir), Some(target_dir)) = (source_dir.as_deref(), target_dir.as_deref())
+        {
+            let copied = (|| -> Result<()> {
+                for (old, new) in &remap {
+                    crate::subagents::clone_tree_files(
+                        source_dir,
+                        old,
+                        target_dir,
+                        new,
+                        &owner_session_id,
+                    )
+                    .with_context(|| format!("failed to copy agent tree {old}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = copied {
+                for new in remap.values() {
+                    for path in crate::subagents::tree_file_paths(target_dir, new) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        if let Err(error) = session.flush_all() {
+            if let Some(target_dir) = target_dir.as_deref() {
+                for new in remap.values() {
+                    for path in crate::subagents::tree_file_paths(target_dir, new) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+            return Err(error);
+        }
         Ok(session)
     }
 
@@ -1396,9 +1511,73 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
             .finish()
             .context("failed to finish session archive")?;
     }
+    let tree_ids = session_agent_tree_ids(&info.path)?;
+    let session_dir = info
+        .path
+        .parent()
+        .context("session path has no parent directory")?
+        .to_owned();
     let target = publish_session_file(temporary, &directory, &stem, ".jsonl.gz")?;
-    fs::remove_file(&info.path)
-        .with_context(|| format!("failed to remove archived session {}", info.path.display()))?;
+    let agents_dir = archive_agents_dir(&target);
+    let staging = directory.join(format!(".agents-{}", session_id()));
+    let mut live_files = Vec::new();
+    let staged = (|| -> Result<()> {
+        if tree_ids.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(&staging)
+            .with_context(|| format!("failed to create {}", staging.display()))?;
+        for tree_id in &tree_ids {
+            anyhow::ensure!(
+                crate::subagents::is_valid_tree_id(tree_id),
+                "invalid agent tree id in session: {tree_id}"
+            );
+            let files = crate::subagents::tree_file_paths(&session_dir, tree_id);
+            if files.is_empty() {
+                let manifest = crate::subagents::empty_manifest_bytes(tree_id, &info.id)?;
+                let path = staging.join(format!("{tree_id}.manifest.json"));
+                fs::write(&path, manifest)
+                    .with_context(|| format!("failed to stage {}", path.display()))?;
+                continue;
+            }
+            let manifest_name = format!("{tree_id}.manifest.json");
+            anyhow::ensure!(
+                files.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == manifest_name)
+                }),
+                "agent tree {tree_id} is missing its manifest"
+            );
+            for file in files {
+                let Some(name) = file.file_name() else {
+                    continue;
+                };
+                fs::copy(&file, staging.join(name))
+                    .with_context(|| format!("failed to archive {}", file.display()))?;
+                live_files.push(file);
+            }
+        }
+        fs::rename(&staging, &agents_dir)
+            .with_context(|| format!("failed to publish {}", agents_dir.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&target);
+        return Err(error);
+    }
+    if let Err(error) = fs::remove_file(&info.path) {
+        let _ = fs::remove_file(&target);
+        if agents_dir.exists() {
+            let _ = fs::remove_dir_all(&agents_dir);
+        }
+        return Err(error)
+            .with_context(|| format!("failed to remove archived session {}", info.path.display()));
+    }
+    for file in live_files {
+        let _ = fs::remove_file(file);
+    }
     Ok(target)
 }
 
@@ -1420,6 +1599,65 @@ fn slugify(name: &str) -> String {
     } else {
         slug.to_owned()
     }
+}
+
+fn session_agent_tree_ids(path: &Path) -> Result<Vec<String>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read session {}", path.display()))?;
+    let mut ids = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(tree_id) = value.get("agentTree").and_then(|value| value.as_str()) {
+            anyhow::ensure!(
+                crate::subagents::is_valid_tree_id(tree_id),
+                "invalid agent tree id in session: {tree_id}"
+            );
+            ids.push(tree_id.to_owned());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn rewrite_session_agent_trees(path: &Path, remap: &HashMap<String, String>) -> Result<()> {
+    if remap.is_empty() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read restored session {}", path.display()))?;
+    let mut output = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut value: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("failed to parse restored session {}", path.display()))?;
+        if let Some(object) = value.as_object_mut()
+            && let Some(old) = object
+                .get("agentTree")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            && let Some(new) = remap.get(&old)
+        {
+            object.insert("agentTree".into(), serde_json::Value::String(new.clone()));
+        }
+        output.push_str(&serde_json::to_string(&value)?);
+        output.push('\n');
+    }
+    fs::write(path, output)
+        .with_context(|| format!("failed to rewrite restored session {}", path.display()))
+}
+
+pub(crate) fn archive_agents_dir(archive: &Path) -> PathBuf {
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".jsonl.gz").unwrap_or(name);
+    archive.with_file_name(format!("{stem}.agents"))
 }
 
 fn publish_session_file(
@@ -1628,8 +1866,14 @@ fn read_archive_header(path: &Path) -> Option<SessionHeader> {
 }
 
 pub fn delete_archive(path: &Path) -> Result<()> {
+    let agents = archive_agents_dir(path);
     fs::remove_file(path)
-        .with_context(|| format!("failed to permanently delete {}", path.display()))
+        .with_context(|| format!("failed to permanently delete {}", path.display()))?;
+    if agents.exists() {
+        fs::remove_dir_all(&agents)
+            .with_context(|| format!("failed to permanently delete {}", agents.display()))?;
+    }
+    Ok(())
 }
 
 /// Restore an archive into the live session directory.
@@ -1658,10 +1902,101 @@ pub fn restore_archive(
     }
     let restored = SessionManager::open(temporary.path(), custom_dir)
         .with_context(|| format!("invalid transcript in archive {}", path.display()))?;
+    let tree_ids = restored.all_agent_tree_ids();
+    let sidecar = archive_agents_dir(path);
+    let mut remap = HashMap::new();
+    let mut staged_files = Vec::new();
+    let mut staging_root = None;
+    let staging_result = (|| -> Result<()> {
+        if tree_ids.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            sidecar.is_dir(),
+            "archive is missing its agent tree data for {}",
+            path.display()
+        );
+        let root = tempfile::Builder::new()
+            .prefix(".restore-agents-")
+            .tempdir_in(&directory)
+            .with_context(|| format!("failed to stage agent trees in {}", directory.display()))?
+            .keep();
+        staging_root = Some(root.clone());
+        for old_id in &tree_ids {
+            anyhow::ensure!(
+                crate::subagents::is_valid_tree_id(old_id),
+                "invalid agent tree id in session: {old_id}"
+            );
+            let manifest_name = format!("{old_id}.manifest.json");
+            let manifest_source = sidecar.join(&manifest_name);
+            anyhow::ensure!(
+                manifest_source.is_file(),
+                "archive is missing manifest for agent tree {old_id}"
+            );
+            let new_id = new_agent_tree_id();
+            let prefix = format!("{old_id}.");
+            let files = crate::subagents::tree_file_paths(&sidecar, old_id);
+            for source in files {
+                let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(suffix) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let staged = root.join(format!("{new_id}.{suffix}"));
+                fs::copy(&source, &staged).with_context(|| {
+                    format!("failed to copy agent tree file {}", source.display())
+                })?;
+                if suffix == "manifest.json" {
+                    crate::subagents::rewrite_tree_manifest_file(&staged, &new_id, restored.id())
+                        .with_context(|| format!("failed to update agent tree {old_id}"))?;
+                }
+                staged_files.push((staged, directory.join(format!("{new_id}.{suffix}"))));
+            }
+            remap.insert(old_id.clone(), new_id);
+        }
+        rewrite_session_agent_trees(temporary.path(), &remap)
+    })();
+    if let Err(error) = staging_result {
+        if let Some(root) = staging_root {
+            let _ = fs::remove_dir_all(root);
+        }
+        return Err(error);
+    }
     let stem = format!("{}_{}", restored.header.timestamp, restored.id());
-    let target = publish_session_file(temporary, &directory, &stem, ".jsonl")?;
+    let target = match publish_session_file(temporary, &directory, &stem, ".jsonl") {
+        Ok(target) => target,
+        Err(error) => {
+            if let Some(root) = staging_root {
+                let _ = fs::remove_dir_all(root);
+            }
+            return Err(error);
+        }
+    };
+    let mut restored_files = Vec::new();
+    for (staged, final_path) in &staged_files {
+        if let Err(error) = fs::rename(staged, final_path) {
+            let _ = fs::remove_file(&target);
+            for path in restored_files {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(root) = staging_root {
+                let _ = fs::remove_dir_all(root);
+            }
+            return Err(error)
+                .with_context(|| format!("failed to restore agent tree {}", final_path.display()));
+        }
+        restored_files.push(final_path.clone());
+    }
+    if let Some(root) = staging_root {
+        let _ = fs::remove_dir_all(root);
+    }
     fs::remove_file(path)
         .with_context(|| format!("failed to remove restored archive {}", path.display()))?;
+    if sidecar.exists() {
+        fs::remove_dir_all(&sidecar)
+            .with_context(|| format!("failed to remove restored agents {}", sidecar.display()))?;
+    }
     Ok(target)
 }
 
@@ -1771,6 +2106,10 @@ fn read_info(path: &Path) -> Option<SessionInfo> {
         first_message,
         archived: false,
     })
+}
+
+pub(crate) fn new_agent_tree_id() -> String {
+    format!("tree-{}", session_id())
 }
 
 fn session_id() -> String {

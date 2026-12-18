@@ -306,7 +306,7 @@ fn is_hidden(node: &SessionTreeNode, show_tools: bool) -> bool {
             .is_some_and(ChatItem::is_tool_round_boundary)
         || matches!(
             node.entry.kind.as_str(),
-            "model_change" | "thinking_level_change" | "session_info"
+            "model_change" | "thinking_level_change" | "session_info" | "agent_tree"
         )
         || (!show_tools && matches!(node.entry.message, Some(ChatItem::ToolCall { .. })))
 }

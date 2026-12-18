@@ -429,8 +429,12 @@ Sessions are append-only JSONL trees stored under
 the first user or assistant message is appended. Entries carry ids and parent
 ids, so the history is branch-ready; qw currently follows
 the newest leaf. Removing a session from the picker moves it to
-`~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file;
-the original is removed only after the compressed archive is safely written.
+`~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file,
+with any referenced agent trees stored alongside it under a matching `.agents`
+directory. The original is removed only after the compressed archive and agent
+tree bundle are safely written. Restoring an archive restores both, validates
+them first, and assigns fresh agent-tree IDs; permanent archive deletion removes
+both the session archive and its agent tree bundle.
 Archive filenames encode created and modified timestamps, session id, message
 count, and a display slug. The resume screen reads the archived header when
 available so project paths containing hyphens remain intact. Explicit permanent

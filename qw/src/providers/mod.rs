@@ -105,7 +105,7 @@ pub struct CachedCatalog {
     pub models: Vec<ModelEndpoint>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelChoice {
     pub provider: String,
     pub provider_name: String,
@@ -294,7 +294,8 @@ pub fn visible_models(data_dir: &Path) -> Vec<ModelChoice> {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     /// Uncached prompt tokens.
     pub input_tokens: u64,
@@ -312,7 +313,7 @@ impl Usage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -368,18 +369,24 @@ struct ToolCallBuilder {
     arguments: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     /// Image content blocks attached to user messages or tool results.
+    #[serde(default)]
     pub images: Vec<ImageBlock>,
+    #[serde(default)]
     pub is_error: bool,
     /// Reasoning text emitted by the assistant. It is replayed to the provider
     /// along with `thinking_signature` when the same model continues a turn.
+    #[serde(default)]
     pub thinking: String,
+    #[serde(default)]
     pub thinking_signature: Option<String>,
+    #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
     pub tool_call_id: Option<String>,
 }
 
