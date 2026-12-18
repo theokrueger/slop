@@ -24,8 +24,7 @@ use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolSpec,
 use crate::tools::{RunTools, ToolEnvironment, ToolResult};
 
 pub const ROOT: &str = "root";
-pub(crate) const MAX_RUNNING_SUBAGENTS: usize = 10;
-const MAX_AGENTS: usize = 1000;
+pub(crate) const MAX_RUNNING_AGENTS: usize = 3;
 const MAX_TASK_NAME_CHARS: usize = 32;
 const MAX_PATH_CHARS: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 12_000;
@@ -155,6 +154,10 @@ impl HubState {
             .iter()
             .filter(|record| record.state == AgentState::Running)
             .count()
+    }
+
+    fn running_agents(&self) -> usize {
+        self.running_children() + usize::from(self.root_running)
     }
 
     fn enqueue(&mut self, recipient: &str, incoming: Incoming) -> bool {
@@ -497,14 +500,9 @@ impl SubagentHub {
                 "Agent {path} already exists. Use agent action `message` to reuse it."
             ));
         }
-        if state.running_children() >= MAX_RUNNING_SUBAGENTS {
+        if state.running_agents() >= MAX_RUNNING_AGENTS {
             return Err(format!(
-                "No free subagent slots ({MAX_RUNNING_SUBAGENTS} agents are already running). Wait for one to finish or stop one."
-            ));
-        }
-        if state.agents.len() >= MAX_AGENTS {
-            return Err(format!(
-                "Subagent limit reached ({MAX_AGENTS} existing agents). Reuse an existing agent with agent action `message`."
+                "No free subagent slots ({MAX_RUNNING_AGENTS} agents are already running). Wait for one to finish or stop one."
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -595,9 +593,9 @@ impl SubagentHub {
             return Err(format!("Agent {target} was not found."));
         };
         let was_running = state.agents[index].state == AgentState::Running;
-        if !was_running && state.running_children() >= MAX_RUNNING_SUBAGENTS {
+        if !was_running && state.running_agents() >= MAX_RUNNING_AGENTS {
             return Err(format!(
-                "No free subagent slots ({MAX_RUNNING_SUBAGENTS} agents are already running). Wait for one to finish or stop one."
+                "No free subagent slots ({MAX_RUNNING_AGENTS} agents are already running). Wait for one to finish or stop one."
             ));
         }
         if !state.enqueue(
@@ -740,8 +738,9 @@ impl SubagentHub {
             .iter()
             .filter(|record| record.state == AgentState::Failed)
             .count();
+        let active = state.running_agents();
         let mut lines = vec![format!(
-            "{running} running, {idle} idle, {stopped} stopped, {failed} failed ({running}/{MAX_RUNNING_SUBAGENTS} slots in use)"
+            "{running} running, {idle} idle, {stopped} stopped, {failed} failed ({active}/{MAX_RUNNING_AGENTS} slots in use)"
         )];
         for record in &state.agents {
             let pending = state
@@ -858,7 +857,7 @@ impl SubagentHub {
         let has_mail = state
             .mailbox_entries(path)
             .is_some_and(|mailbox| !mailbox.entries.is_empty());
-        if !has_mail || state.running_children() >= MAX_RUNNING_SUBAGENTS {
+        if !has_mail || state.running_agents() >= MAX_RUNNING_AGENTS {
             return false;
         }
         let previous_state = state.agents[index].state;
@@ -1577,7 +1576,7 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
 }
 
 pub(crate) fn root_prompt() -> String {
-    let concurrency = MAX_RUNNING_SUBAGENTS + 1;
+    let concurrency = MAX_RUNNING_AGENTS;
     format!(
         r#"You are `root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
@@ -1611,7 +1610,7 @@ Address agents by the canonical task paths returned by `spawn`.
 }
 
 fn subagent_prompt(path: &str, parent: &str) -> String {
-    let concurrency = MAX_RUNNING_SUBAGENTS + 1;
+    let concurrency = MAX_RUNNING_AGENTS;
     format!(
         r#"You are an agent in a team of agents collaborating to complete a task. Your task path is `{path}`; your parent is `{parent}`.
 
@@ -2333,7 +2332,7 @@ mod tests {
         let hub = SubagentHub::with_executor(executor.clone());
         let directory = tempfile::tempdir().unwrap();
         let surface = root_surface(&hub);
-        for index in 0..MAX_RUNNING_SUBAGENTS {
+        for index in 0..MAX_RUNNING_AGENTS {
             spawn_agent(
                 &hub,
                 directory.path(),
@@ -2343,7 +2342,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(hub.running_count(), MAX_RUNNING_SUBAGENTS);
+        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
         let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
         assert!(error.contains("No free subagent slots"), "{error}");
 
@@ -2354,7 +2353,7 @@ mod tests {
         assert!(
             app.status
                 .active_modes
-                .contains(&format!("{MAX_RUNNING_SUBAGENTS}subagent"))
+                .contains(&format!("{MAX_RUNNING_AGENTS}subagent"))
         );
 
         executor.release();
@@ -2366,7 +2365,7 @@ mod tests {
                 .iter()
                 .filter(|item| matches!(item, ChatItem::Context(_)))
                 .count(),
-            MAX_RUNNING_SUBAGENTS,
+            MAX_RUNNING_AGENTS,
             "each child delivers one completion"
         );
 
@@ -2379,8 +2378,35 @@ mod tests {
                 .iter()
                 .filter(|item| matches!(item, ChatItem::Context(_)))
                 .count(),
-            MAX_RUNNING_SUBAGENTS + 1
+            MAX_RUNNING_AGENTS + 1
         );
+    }
+
+    #[test]
+    fn running_cap_counts_the_root_agent() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor(executor.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        let root = RootRunGuard::new(hub.clone());
+        for index in 0..MAX_RUNNING_AGENTS - 1 {
+            spawn_agent(
+                &hub,
+                directory.path(),
+                &surface,
+                &format!("worker_{index}"),
+                "work",
+            )
+            .unwrap();
+        }
+        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS - 1);
+        let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
+        assert!(error.contains("No free subagent slots"), "{error}");
+        drop(root);
+        spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap();
+        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
     }
 
     #[test]

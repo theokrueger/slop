@@ -131,8 +131,8 @@ thinking level by default, with optional `model` and `thinking_level`
 overrides. The single tool declaration stays unchanged between requests,
 keeping the request prefix stable for provider prompt caching.
 
-Up to ten subagents can run at once alongside the main agent (eleven active agents
-including the main agent), with up to 1,000 subagents retained per session.
+At most three agents can run at once including the main agent, with no cap on
+the total number of subagents retained per session.
 `action: "message"` sends a message to an agent and wakes an idle worker,
 starting a new turn in its existing conversation. `action: "stop"` stops a
 worker's current turn and releases its slot; a later message resumes it, and
