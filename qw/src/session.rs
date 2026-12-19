@@ -316,6 +316,9 @@ pub struct SessionUsage {
     /// Context size of the final model request in this run, if recorded.
     #[serde(default)]
     pub context_tokens: u64,
+    /// True when the endpoint omitted prompt usage for the last request.
+    #[serde(default)]
+    pub context_estimated: bool,
     /// Prompt tokens and cache breakdown of the final model request.
     #[serde(default)]
     pub context_prompt_tokens: u64,
@@ -346,7 +349,7 @@ impl SessionUsage {
     /// Prompt tokens of the final request, falling back to the run total for
     /// sessions written before per-request accounting was stored.
     pub fn prompt_tokens(self) -> u64 {
-        if self.context_prompt_tokens > 0 {
+        if self.context_tokens > 0 || self.context_prompt_tokens > 0 {
             self.context_prompt_tokens
         } else {
             self.input_tokens
@@ -356,7 +359,7 @@ impl SessionUsage {
     }
 
     pub fn cache_read_tokens_last(self) -> u64 {
-        if self.context_prompt_tokens > 0 {
+        if self.context_tokens > 0 || self.context_prompt_tokens > 0 {
             self.context_cache_read_tokens
         } else {
             self.cache_read_tokens
@@ -364,7 +367,7 @@ impl SessionUsage {
     }
 
     pub fn cache_write_tokens_last(self) -> u64 {
-        if self.context_prompt_tokens > 0 {
+        if self.context_tokens > 0 || self.context_prompt_tokens > 0 {
             self.context_cache_write_tokens
         } else {
             self.cache_write_tokens
@@ -393,6 +396,7 @@ pub struct SessionManager {
     file: Option<PathBuf>,
     persist: bool,
     flushed: bool,
+    needs_separator: bool,
     header: SessionHeader,
     entries: Vec<SessionEntry>,
     leaf_id: Option<String>,
@@ -424,6 +428,7 @@ impl SessionManager {
             file,
             persist,
             flushed: false,
+            needs_separator: false,
             header,
             entries: Vec::new(),
             leaf_id: None,
@@ -462,7 +467,7 @@ impl SessionManager {
             )
         })?;
         anyhow::ensure!(
-            header.kind == "session" && !header.id.is_empty(),
+            header.kind == "session" && !header.id.is_empty() && !header.id.contains(['/', '\\']),
             "not a qw session: {}",
             path.display()
         );
@@ -473,6 +478,7 @@ impl SessionManager {
             path.display()
         );
         let mut entries = Vec::new();
+        let mut ids = std::collections::HashSet::new();
         for (index, line) in lines {
             let line_number = index + 1;
             let entry: SessionEntry = serde_json::from_str(line).with_context(|| {
@@ -485,6 +491,12 @@ impl SessionManager {
                 !entry.id.is_empty() && !entry.kind.is_empty(),
                 "invalid session entry in {} at line {line_number}: id and kind must be nonempty",
                 path.display()
+            );
+            anyhow::ensure!(
+                ids.insert(entry.id.clone()),
+                "duplicate entry id in {} at line {line_number}: {}",
+                path.display(),
+                entry.id
             );
             entries.push(entry);
         }
@@ -504,6 +516,7 @@ impl SessionManager {
             file: Some(path),
             persist: true,
             flushed: true,
+            needs_separator: !text.ends_with('\n'),
             header,
             entries,
             leaf_id,
@@ -865,17 +878,11 @@ impl SessionManager {
     }
 
     pub fn effective_leaf_id(&self) -> Option<String> {
-        let mut current = self.leaf_id.as_deref();
-        while let Some(id) = current {
-            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
-                break;
-            };
-            if entry.kind != "usage" && entry.kind != "agent_tree" {
-                return Some(entry.id.clone());
-            }
-            current = entry.parent_id.as_deref();
-        }
-        None
+        self.branch()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind != "usage" && entry.kind != "agent_tree")
+            .map(|entry| entry.id.clone())
     }
 
     pub fn reset_leaf(&mut self) {
@@ -1055,21 +1062,12 @@ impl SessionManager {
     }
 
     fn branch_to(&self, entry_id: &str) -> Result<Vec<SessionEntry>> {
-        let mut entries = Vec::new();
-        let mut current = Some(entry_id);
-        while let Some(id) = current {
-            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
-                break;
-            };
-            entries.push(entry.clone());
-            current = entry.parent_id.as_deref();
-        }
-        entries.reverse();
+        let entries = self.path_to(entry_id);
         anyhow::ensure!(
             entries.last().is_some_and(|entry| entry.id == entry_id),
             "entry not found: {entry_id}"
         );
-        Ok(entries)
+        Ok(entries.into_iter().cloned().collect())
     }
 
     fn flush_all(&mut self) -> Result<()> {
@@ -1078,22 +1076,26 @@ impl SessionManager {
             return Ok(());
         }
         let path = self.file.as_ref().context("session has no file path")?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
+        let parent = path
+            .parent()
+            .context("session path has no parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("failed to stage session in {}", parent.display()))?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut temporary);
+            write_jsonl_record(&mut writer, &self.header)?;
+            for entry in &self.entries {
+                write_jsonl_record(&mut writer, entry)?;
+            }
+            writer.flush()?;
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)
             .with_context(|| format!("failed to create session {}", path.display()))?;
-        let header = serde_json::to_string(&self.header).context("failed to serialize header")?;
-        writeln!(file, "{header}")?;
-        for entry in &self.entries {
-            let line = serde_json::to_string(entry).context("failed to serialize session entry")?;
-            writeln!(file, "{line}")?;
-        }
-        file.sync_all()?;
         self.flushed = true;
         Ok(())
     }
@@ -1178,6 +1180,7 @@ impl SessionManager {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 0,
+            context_estimated: false,
             context_prompt_tokens: 0,
             context_cache_read_tokens: 0,
             context_cache_write_tokens: 0,
@@ -1251,6 +1254,11 @@ impl SessionManager {
     }
 
     pub fn context_tokens(&self) -> u64 {
+        self.context_usage().0
+    }
+
+    /// Tokens and whether they are estimated rather than provider-reported.
+    pub(crate) fn context_usage(&self) -> (u64, bool) {
         let branch = self.branch();
         let latest_usage = branch
             .iter()
@@ -1268,14 +1276,13 @@ impl SessionManager {
             }
             tokens
         };
-        match (latest_usage, latest_compaction) {
-            (Some((usage_index, _)), Some(compaction_index)) if compaction_index > usage_index => {
-                estimate()
-            }
-            (Some((_, usage)), _) => usage.context_tokens(),
-            (None, Some(_)) => estimate(),
-            (None, None) => estimated_context_tokens(&self.context_items()),
+        if let Some((index, usage)) = latest_usage
+            && latest_compaction.is_none_or(|compaction| compaction < index)
+        {
+            return (usage.context_tokens(), usage.context_estimated);
         }
+        let tokens = estimate();
+        (tokens, tokens > 0)
     }
 
     pub fn append_compaction(
@@ -1362,34 +1369,18 @@ impl SessionManager {
             if !self.has_conversation() {
                 return Ok(());
             }
-            let parent = path
-                .parent()
-                .context("session path has no parent directory")?;
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)
-                .with_context(|| format!("failed to stage session in {}", parent.display()))?;
-            {
-                let mut writer = std::io::BufWriter::new(&mut temporary);
-                write_jsonl_record(&mut writer, &self.header)?;
-                for entry in &self.entries {
-                    write_jsonl_record(&mut writer, entry)?;
-                }
-                writer.flush()?;
-            }
-            temporary.as_file().sync_all()?;
-            temporary
-                .persist_noclobber(path)
-                .map_err(|error| error.error)
-                .with_context(|| format!("failed to create session {}", path.display()))?;
-            self.flushed = true;
-            return Ok(());
+            return self.flush_all();
         }
         let entry = self
             .entries
             .last()
             .context("session has no entry to save")?;
         let mut record = Vec::new();
+        // JSONL accepts an unterminated final line. Separate it on the first
+        // append rather than rewriting the file just to open it.
+        if self.needs_separator {
+            record.push(b'\n');
+        }
         write_jsonl_record(&mut record, entry)?;
         let mut file = OpenOptions::new()
             .append(true)
@@ -1397,6 +1388,7 @@ impl SessionManager {
             .with_context(|| format!("failed to open session {}", path.display()))?;
         file.write_all(&record)?;
         file.sync_all()?;
+        self.needs_separator = false;
         Ok(())
     }
 
@@ -1426,6 +1418,10 @@ impl SessionManager {
         let Some(leaf_id) = self.leaf_id.as_deref() else {
             return Vec::new();
         };
+        self.path_to(leaf_id)
+    }
+
+    fn path_to(&self, leaf_id: &str) -> Vec<&SessionEntry> {
         let mut by_id = HashMap::with_capacity(self.entries.len());
         for entry in &self.entries {
             // Match the first entry if a malformed session contains duplicate IDs.
@@ -1557,6 +1553,7 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
                     .with_context(|| format!("failed to archive {}", file.display()))?;
                 live_files.push(file);
             }
+            crate::subagents::validate_tree(&staging, tree_id, &info.id)?;
         }
         fs::rename(&staging, &agents_dir)
             .with_context(|| format!("failed to publish {}", agents_dir.display()))?;
@@ -1953,6 +1950,7 @@ pub fn restore_archive(
                 }
                 staged_files.push((staged, directory.join(format!("{new_id}.{suffix}"))));
             }
+            crate::subagents::validate_tree(&root, &new_id, restored.id())?;
             remap.insert(old_id.clone(), new_id);
         }
         rewrite_session_agent_trees(temporary.path(), &remap)
@@ -2201,6 +2199,7 @@ mod tests {
                 cache_read_tokens: 2,
                 cache_write_tokens: 1,
                 context_tokens: 18,
+                context_estimated: false,
                 context_prompt_tokens: 13,
                 context_cache_read_tokens: 2,
                 context_cache_write_tokens: 1,
@@ -2261,6 +2260,43 @@ mod tests {
         assert_eq!(
             SessionManager::open(&path, None).unwrap().chat_items(),
             [message("retry")]
+        );
+    }
+
+    #[test]
+    fn appending_to_an_unterminated_session_preserves_the_final_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::new(directory.path(), Some(directory.path()), true);
+        session.append_message(message("first")).unwrap();
+        let path = session.file().unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        fs::write(path, text.trim_end()).unwrap();
+        let mut resumed = SessionManager::open(path, None).unwrap();
+        resumed.append_message(message("second")).unwrap();
+        resumed.append_message(message("third")).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 4);
+        assert_eq!(
+            SessionManager::open(path, None).unwrap().chat_items(),
+            [message("first"), message("second"), message("third")]
+        );
+    }
+
+    #[test]
+    fn duplicate_session_entry_ids_are_rejected_before_tree_navigation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("duplicate.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"session","version":1,"id":"session-id","timestamp":1,"cwd":"/tmp"}
+{"type":"message","id":"loop","timestamp":2}
+{"type":"message","id":"loop","parentId":"loop","timestamp":3}"#,
+        )
+        .unwrap();
+        assert!(
+            SessionManager::open(&path, None)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate entry id")
         );
     }
 
@@ -2393,6 +2429,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second", "leaf"]
         );
+        assert_eq!(manager.branch_to("leaf").unwrap().len(), 3);
+        for entry in &mut manager.entries {
+            entry.kind = "usage".into();
+        }
+        assert_eq!(manager.effective_leaf_id(), None);
     }
 
     #[test]

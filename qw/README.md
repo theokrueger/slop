@@ -96,7 +96,8 @@ then inserts a quoted `@path` on Enter. `@"..."` quoted paths are supported.
 
 ### Goals
 
-`/goal <objective>` sets a persistent goal and starts working on it. `/goal` or
+`/goal <objective>` sets a goal for the current session and starts working on
+it as soon as the agent is idle. The goal loop does not resume on restart. `/goal` or
 `/goal status` shows the objective, lifecycle, loop count, last evaluation, and
 whether an evaluation is in progress. `/goal pause` stops the evaluation loop;
 `/goal resume` reactivates the saved objective and continues work when idle.
@@ -111,7 +112,7 @@ restates the objective and starts another turn. A turn that made no tool calls
 does not get an automatic continuation: the goal is paused instead so the loop
 cannot spin, and `/goal resume` can restart it.
 
-The parenthesized mode list after the cost shows enabled modes: `goal` while a
+The parenthesized mode list after the project name shows enabled modes: `goal` while a
 goal is active, `vthink` when thinking traces are shown with Ctrl+T, `vtools`
 when tool output is expanded with Ctrl+O, `Naside` while N side questions
 are in flight, `Nps` while N background shell processes are running, and
@@ -147,11 +148,12 @@ or a goal evaluation is pending. `/ps` lists each subagent's state
 (`thinking`, `working`, `in tool call`, `waiting`, `idle`, `stopped`, or
 `failed`), active tools, nested subagents, and async processes it owns. The
 `/ps` header shows bold `process list` followed by `$N &N >N` running
-foreground bash tool, process, and subagent counts; root is not counted as a subagent slot. Child
-transcripts and team state are in memory only and are not written to the
-session file. Switching to another session or quitting stops running agents
-cooperatively. Subagents, including nested ones, share the global three-agent
-slot limit and the global background-process limit.
+foreground bash tool, process, and subagent counts. Nested agents share the same
+four slots and background-process limit. Switching sessions or quitting stops
+running agents cooperatively. Saved sessions reference a team manifest and
+child JSONL transcripts stored alongside the session file. Resuming restores
+conversations and mailboxes; interrupted workers return as stopped.
+`--no-session` keeps team state in memory only.
 
 ### Background processes
 
@@ -164,19 +166,20 @@ command in its own process group and returns immediately with the handle.
 returns status, exit code, elapsed time, and output produced since the last
 read. `output` reads new output without waiting, `list` reports tracked
 processes including their status, and `stop` terminates a running process and
-returns remaining output. Successful tool results are hidden like `agent`
-results; the tool's expanded view shows the command under its `&` heading.
+returns remaining output. `handle_prefix` optionally filters `list` results.
+Only fields for the selected action are used; unknown field names are rejected.
+The expanded `&` view shows the command for `run`, `list` results, and errors;
+other successful results go to the model without expanding in the chat.
 Output is retained up to 50 KiB per read and full output is saved to a temp
 file when it grows larger. Up to 64 processes are tracked per session, with
-finished processes pruned oldest-first when full.
+the least recently used finished process pruned when full.
 
 Background process completions appear as collapsible `&` system notices.
 `/ps` lists root and subagent-owned processes with their handle, state, and
-elapsed time, appending `/budget` when a timeout is set. Subagents spawned by
-other subagents and async processes started inside subagents count against their shared
-global limits. Switching sessions, `/clear`, or quitting terminates running
-processes. Background processes and their output are in memory only; they are
-not persisted across qw restarts.
+elapsed time, appending `/budget` when a timeout is set. Switching sessions,
+`/clear`, or quitting terminates running processes. Handles and live process
+state are not restored on restart, but tool results and completion notices
+can remain in saved transcripts.
 
 ## Keys
 
@@ -253,14 +256,19 @@ arguments from the main agent and running subagents feed one rolling five-second
 TPS window, estimated at four characters per token until each provider response
 reports its exact output count, which corrects the estimate. The numeric field stays five characters wide (`0.000`, `12.34`,
 ` 1234`). Activity stops, entries age out, and the rate fades to zero.
-Provider usage updates context used and session cost using the cached base
-per-million-token rates. Chat Completions, Anthropic
+The context counter updates after each model response, including tool rounds.
+`50.00%/272k` means the latest request and response used half of a 272,000-token
+window. Cached input counts once. When usage is missing, `~` marks an estimate
+based on the model-visible history, system prompt, tools, and response. Estimates
+are saved for resume and compaction but never added to billed token or cache totals.
+If the window is unknown, the counter shows the token count followed by `/?`.
+
+Provider usage updates session cost using the cached base per-million-token rates. Chat Completions, Anthropic
 Messages, OpenAI Responses, and Gemini GenerateContent stream native deltas
 incrementally without word-splitting or artificial delays. Usage entries are persisted, so cost is restored on resume. Requests run on a
 background thread so the status bar can show the fixed-width state: `new`,
-`done`, `work`, `comp`, or `eval`, with a reserved spinner slot and single-cell
-rotating
-quadrant frames.
+`done`, `work`, `thnk`, `tool`, `comp`, or `eval`, with a reserved single-cell
+spinner slot.
 
 A cache miss above the 1024-token noise floor appends an in-chat notice with the
 re-billed prompt tokens and extra cost; miss totals are stored in session usage
@@ -289,7 +297,7 @@ the session working directory, combines stdout/stderr as they
 stream in, and reports nonzero exits as tool errors. The timeout is optional
 with no default: a positive number of seconds, rejected outright if non-finite,
 not positive, or above 2147483.647. Output is capped at the last 2000 lines or
-50KB; when truncated, the footer reports the shown line range and the full
+50 KiB; when truncated, the footer reports the shown line range and the full
 output is saved under `~/.local/share/qw/tool-output/`. Tool calls appear in the
 chat as execution starts; with detailed tool output enabled, stdout/stderr is
 shown incrementally while the command runs, and expanded logs display only the
@@ -460,8 +468,8 @@ multimodal function responses for Gemini 3+).
 Sessions are append-only JSONL trees stored under
 `~/.local/share/qw/sessions/--<encoded-cwd>--/`. A file is created lazily once
 the first user or assistant message is appended. Entries carry ids and parent
-ids, so the history is branch-ready; qw currently follows
-the newest leaf. Removing a session from the picker moves it to
+ids. Resuming selects the most recently appended entry and follows its
+parent chain. Removing a session from the picker moves it to
 `~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file,
 with any referenced agent trees stored alongside it under a matching `.agents`
 directory. The original is removed only after the compressed archive and agent
@@ -505,8 +513,9 @@ not require a key; when a credential is available it is sent as
 
 OpenAI refreshes `https://api.openai.com/v1/models` and uses the OpenAI
 Chat Completions API. Set `OPENAI_API_KEY` or log in through `/providers`.
-The model catalog filters out non-chat models; model context limits and pricing
-are not provided by this endpoint, so qw uses conservative metadata defaults.
+The model catalog filters out non-chat models. Where the catalog omits a
+context limit, qw uses model-family defaults. Refresh older catalogs with `r`
+in `/providers` to replace the former uniform 128k default.
 
 ### OpenAI Plan
 
@@ -516,7 +525,8 @@ redirect callback URL into the prompt (this also works when the local redirect
 cannot be opened). Access and refresh tokens, expiry, and ChatGPT account ID are
 stored in the protected auth file, and expired access tokens are refreshed
 automatically. These subscription models are separate from `OPENAI_API_KEY` and
-the OpenAI API-key provider.
+the OpenAI API-key provider. The context counter uses the plan catalog's active
+window, falling back to its maximum or 272k when neither is available.
 
 ### OpenCode Go
 

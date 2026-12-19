@@ -1819,7 +1819,7 @@ fn draw_status(
     let normal = Style::default().fg(theme.fg).bg(theme.status_bg);
     // The counters row sits between the metrics and the prompt on the normal
     // background, so all of its text stays light.
-    let counters_style = Style::default().fg(theme.fg_light).bg(theme.status_bg);
+    let counters_style = Style::default().fg(theme.fg_light).bg(theme.bg);
     // Cells keep their modifiers when styled again, so text drawn over other
     // text has to clear them explicitly.
     let overlay = normal.remove_modifier(Modifier::all());
@@ -1851,11 +1851,16 @@ fn draw_status(
     } else {
         format!("({}) ", status.active_modes.join(" "))
     };
-    let context = format!(
-        "{:.2}%/{} ",
-        status.context_percent(),
-        status.formatted_context_limit()
-    );
+    let estimate = if status.context_estimated { "~" } else { "" };
+    let context = if status.context_limit == 0 {
+        format!("{estimate}{}/? ", format_tokens(status.context_used))
+    } else {
+        format!(
+            "{estimate}{:.2}%/{} ",
+            status.context_percent(),
+            status.formatted_context_limit()
+        )
+    };
     let speed = format!("{} ", format_tps(status.tokens_per_second));
     let cost_value = if status.cost_usd.is_finite() && status.cost_usd > 0.0 {
         status.cost_usd
@@ -1897,8 +1902,7 @@ fn draw_status(
             Paragraph::new(Line::from(std::mem::take(&mut counters))).style(counters_style),
             counters_area,
         );
-        if let Some(branch) = &status.git_branch {
-            let branch = format!("{branch} ");
+        if let Some(branch) = status.git_branch.as_deref() {
             let branch_width = branch.width().min(counters_area.width as usize) as u16;
             if branch_width > 0 {
                 frame.render_widget(
@@ -1923,7 +1927,7 @@ fn draw_status(
     // The metrics claim the whole row; the model on the right is drawn over
     // them, so it stays visible and overlaps the metrics on narrow terminals.
     frame.render_widget(Paragraph::new(Line::from(spans)).style(normal), main_area);
-    let model = format!("{} ({}) ", status.model, status.thinking_level);
+    let model = format!("{} ({})", status.model, status.thinking_level);
     let model_width = model.width().min(main_area.width as usize) as u16;
     if model_width > 0 {
         frame.render_widget(
@@ -2229,7 +2233,7 @@ mod tests {
         assert!(!status.contains("TPS"));
         assert_eq!(
             row(&terminal, 4).trim_end(),
-            "42.80TPS 42.19%/130k $0.137 ^0 v0"
+            "42.80TPS 42.19%/128k $0.137 ^0 v0"
         );
         assert!(row(&terminal, 5).starts_with("> "));
         let project_cell = terminal.backend().buffer().cell((8, 3)).unwrap();
@@ -2623,7 +2627,7 @@ mod tests {
 
         let counters = row(&terminal, 4);
         assert!(counters.starts_with("42.80TPS "), "{counters}");
-        assert!(counters.ends_with("feature/nested "), "{counters}");
+        assert!(counters.ends_with("feature/nested"), "{counters}");
         let branch_cell = terminal.backend().buffer().cell((59, 4)).unwrap();
         assert_eq!(branch_cell.fg, theme.fg_light);
         assert_eq!(branch_cell.bg, theme.bg);
@@ -2640,7 +2644,7 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert_eq!(row(&terminal, 4), "42.80feature/nested ");
+        assert_eq!(row(&terminal, 4), "42.80Tfeature/nested");
     }
 
     #[test]
@@ -2657,7 +2661,7 @@ mod tests {
 
         let status = row(&terminal, 3);
         assert!(status.starts_with("  new"));
-        assert!(status.ends_with("claude-sonnet-4.5 (high) "), "{status}");
+        assert!(status.ends_with("claude-sonnet-4.5 (high)"), "{status}");
         assert!(!status.contains("project/path"), "{status}");
         // The model text keeps no modifiers from the project name it covers.
         for x in 6..30 {
@@ -2683,6 +2687,28 @@ mod tests {
     }
 
     #[test]
+    fn context_counter_distinguishes_reported_estimated_and_unknown_windows() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.status.context_used = 136_000;
+        app.status.git_branch = None;
+        let mut terminal = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        for (limit, estimated, expected) in [
+            (272_000, false, " 50.00%/272k "),
+            (272_000, true, " ~50.00%/272k "),
+            (0, true, " ~136k/? "),
+        ] {
+            app.status.context_limit = limit;
+            app.status.context_estimated = estimated;
+            terminal
+                .draw(|frame| draw(frame, &mut app, &theme))
+                .unwrap();
+            let counters = row(&terminal, 4);
+            assert!(counters.contains(expected), "{counters}");
+        }
+    }
+
+    #[test]
     fn status_shows_cache_hit_rate_and_token_up_down_totals() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -2702,7 +2728,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             row(&terminal, 4).trim_end(),
-            "0.000TPS 42.19%/130k $0.137 ^12k v4.5k"
+            "0.000TPS 42.19%/128k $0.137 ^12k v4.5k"
         );
 
         app.status.cache_read_tokens = 98_000;
@@ -2712,7 +2738,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             row(&terminal, 4).trim_end(),
-            "0.000TPS 42.19%/130k $0.137 CH98.2% ^12k v4.5k"
+            "0.000TPS 42.19%/128k $0.137 CH98.2% ^12k v4.5k"
         );
     }
 
@@ -4725,7 +4751,8 @@ third"
                 images: Vec::new(),
                 id: "await".into(),
                 name: "bash_background".into(),
-                arguments: r#"{"action":"await","handle":"job","timeout_ms":10000}"#.into(),
+                arguments: r#"{"action":"await","handle":"job","timeout":600,"timeout_ms":10000}"#
+                    .into(),
                 result: r#"{"status":"exited"}"#.into(),
                 is_error: false,
                 timing: Timing::new(100, 100),

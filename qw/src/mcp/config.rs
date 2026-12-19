@@ -232,8 +232,13 @@ pub fn load_config(data_dir: &Path, cwd: &Path) -> LoadedConfig {
 }
 
 fn read_file(path: &Path, project: bool, loaded: &mut LoadedConfig) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
+    let text = match crate::storage::read_optional(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return,
+        Err(error) => {
+            loaded.errors.push(format!("{error:#}"));
+            return;
+        }
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let parsed: Value = match serde_json::from_str(text) {
@@ -873,7 +878,7 @@ pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<Pat
         AddScope::User => user_config_path(data_dir),
         AddScope::Project => project_config_path(cwd),
     };
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = crate::storage::read_optional(&path)?.unwrap_or_default();
     let original = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut parsed = if original.trim().is_empty() {
         Value::Object(Map::new())
@@ -989,7 +994,8 @@ fn edit_server(
     override_only: bool,
     edit: impl FnOnce(&mut Map<String, Value>, bool) -> Result<()>,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
     let original = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut parsed = if original.trim().is_empty() {
         Value::Object(Map::new())
@@ -1616,6 +1622,26 @@ mod tests {
         let loaded = load_config(&data, &cwd);
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.errors.len(), 4);
+    }
+
+    #[test]
+    fn invalid_utf8_is_reported_and_never_replaced_by_add_server() {
+        let directory = tempdir().unwrap();
+        let data = directory.path();
+        let path = user_config_path(data);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(load_config(data, data).errors.len(), 1);
+        let server = NewServer {
+            name: "example".into(),
+            scope: AddScope::User,
+            transport: NewTransport::Http {
+                url: "https://example.com/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            description: None,
+        };
+        assert!(add_server(data, data, &server).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [0xff]);
     }
 
     #[test]

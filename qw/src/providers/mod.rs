@@ -208,7 +208,7 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn statuses(data_dir: &Path) -> Vec<ProviderStatus> {
     let auth = load_auth(data_dir);
-    let settings = load_settings(data_dir);
+    let settings = load_settings(data_dir).unwrap_or_default();
     let mut statuses = all()
         .into_iter()
         .map(|provider| {
@@ -257,12 +257,20 @@ pub fn models(data_dir: &Path) -> Vec<ModelChoice> {
                 } else {
                     normalize_input_modalities(&model.input)
                 };
+                let context_window =
+                    model.context_window.filter(|limit| *limit > 0).or_else(|| {
+                        match status.id.as_str() {
+                            "openai-plan" => Some(openai_plan::DEFAULT_CONTEXT_WINDOW),
+                            "openai" => Some(openai::context_window(&model.id)),
+                            _ => None,
+                        }
+                    });
                 ModelChoice {
                     provider: status.id.clone(),
                     provider_name: status.name.clone(),
                     id: model.id,
                     name: model.name,
-                    context_window: model.context_window,
+                    context_window,
                     max_tokens: model.max_tokens,
                     input_cost: model.input_cost,
                     output_cost: model.output_cost,
@@ -302,14 +310,26 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Some gateways give a total without an input/output breakdown. Do not
+    /// turn it into billable input tokens or a cache baseline.
+    pub unclassified_tokens: u64,
 }
 
 impl Usage {
-    pub fn context_tokens(self) -> u64 {
+    pub(crate) fn has_context(self) -> bool {
+        self.prompt_tokens() > 0 || self.unclassified_tokens > 0
+    }
+
+    pub fn prompt_tokens(self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
+    }
+
+    pub fn context_tokens(self) -> u64 {
+        self.prompt_tokens()
             .saturating_add(self.output_tokens)
+            .saturating_add(self.unclassified_tokens)
     }
 }
 
@@ -470,7 +490,7 @@ impl ChatMessage {
     }
 }
 
-/// Send one non-streaming chat request and return the assistant text.
+/// Send one chat request and return the completed response.
 pub fn complete(
     data_dir: &Path,
     model: &ModelChoice,
@@ -489,7 +509,7 @@ pub fn complete(
     )
 }
 
-/// Send one non-streaming chat request with an explicit thinking level.
+/// Return a complete response without exposing deltas to the caller.
 pub fn complete_with_options(
     data_dir: &Path,
     model: &ModelChoice,
@@ -498,6 +518,19 @@ pub fn complete_with_options(
     tools: &[ToolSpec],
     options: RequestOptions<'_>,
 ) -> Result<Completion> {
+    // The subscription endpoint expects streaming even for consumers such
+    // as goal evaluation, compaction and asides that only need the result.
+    if model.provider == "openai-plan" {
+        return complete_streaming_with_options(
+            data_dir,
+            model,
+            session_id,
+            messages,
+            tools,
+            options,
+            |_| {},
+        );
+    }
     let (api, response) =
         prepare_request(data_dir, model, session_id, messages, tools, options, false)?;
     let text = response
@@ -648,7 +681,8 @@ fn stream_chat_completions(
     let mut thinking = String::new();
     let mut thinking_signature = None;
     let mut reasoning_details = Vec::new();
-    let mut tools = Vec::<ToolCallBuilder>::new();
+    let mut has_reasoning_field = false;
+    let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
     let mut usage = Usage::default();
     loop {
         line.clear();
@@ -658,9 +692,11 @@ fn stream_chat_completions(
         if read == 0 {
             break;
         }
-        raw.push_str(&line);
         let trimmed = line.trim_end();
         let Some(data) = trimmed.strip_prefix("data:").map(str::trim_start) else {
+            if !saw_data {
+                raw.push_str(&line);
+            }
             continue;
         };
         saw_data = true;
@@ -699,14 +735,14 @@ fn stream_chat_completions(
             field = "reasoning_text";
         }
         if !reasoning.is_empty() {
+            has_reasoning_field = true;
             thinking_signature.get_or_insert_with(|| field.to_owned());
             thinking.push_str(&reasoning);
             on_event(StreamEvent::Thinking(reasoning));
         }
         if let Some(details) = delta["reasoning_details"].as_array() {
-            let use_detail_text = thinking.is_empty();
             for detail in details {
-                if use_detail_text && let Some(piece) = reasoning_detail_text(detail) {
+                if !has_reasoning_field && let Some(piece) = reasoning_detail_text(detail) {
                     thinking.push_str(piece);
                     on_event(StreamEvent::Thinking(piece.to_owned()));
                 }
@@ -722,10 +758,7 @@ fn stream_chat_completions(
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (position, call) in calls.iter().enumerate() {
                 let index = call["index"].as_u64().unwrap_or(position as u64) as usize;
-                while tools.len() <= index {
-                    tools.push(ToolCallBuilder::default());
-                }
-                let builder = &mut tools[index];
+                let builder = tools.entry(index).or_default();
                 if let Some(id) = call["id"].as_str() {
                     builder.id = id.to_owned();
                 }
@@ -774,33 +807,7 @@ fn stream_chat_completions(
         !hit_length_limit || tools.is_empty(),
         "provider stream stopped with finish_reason: length during tool calls"
     );
-    let tool_calls = tools
-        .into_iter()
-        .filter(|tool| !tool.name.is_empty())
-        .map(|tool| ToolCall {
-            id: tool.id,
-            name: tool.name,
-            arguments: if tool.arguments.is_empty() {
-                "{}".to_owned()
-            } else {
-                tool.arguments
-            },
-        })
-        .collect::<Vec<_>>();
-    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
-        text = thinking.clone();
-    }
-    anyhow::ensure!(
-        !text.trim().is_empty() || !tool_calls.is_empty(),
-        "provider returned an empty response"
-    );
-    Ok(Completion {
-        text,
-        thinking,
-        thinking_signature,
-        usage,
-        tool_calls,
-    })
+    finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
 fn chat_finish_reason(choice: &serde_json::Value) -> Result<Option<&str>> {
@@ -971,6 +978,8 @@ fn request_body(
                     .iter()
                     .map(|tool| serde_json::json!({
                         "type": "function",
+                        // Responses can otherwise make optional tool parameters required.
+                        "strict": false,
                         "name": tool.name,
                         "description": tool.description,
                         "parameters": tool.parameters,
@@ -1623,7 +1632,7 @@ fn stream_messages(
     let mut thinking = String::new();
     let mut thinking_signature: Option<String> = None;
     let mut usage = Usage::default();
-    let mut tools = std::collections::BTreeMap::<usize, ToolCallBuilder>::new();
+    let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
     loop {
         line.clear();
         let read = reader
@@ -1750,33 +1759,7 @@ fn stream_messages(
             "provider stream stopped with stop_reason: {reason} during tool calls"
         );
     }
-    let tool_calls = tools
-        .into_values()
-        .filter(|tool| !tool.name.is_empty())
-        .map(|tool| ToolCall {
-            id: tool.id,
-            name: tool.name,
-            arguments: if tool.arguments.is_empty() {
-                "{}".to_owned()
-            } else {
-                tool.arguments
-            },
-        })
-        .collect::<Vec<_>>();
-    if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
-        text = thinking.clone();
-    }
-    anyhow::ensure!(
-        !text.trim().is_empty() || !tool_calls.is_empty(),
-        "provider returned an empty response"
-    );
-    Ok(Completion {
-        text,
-        thinking,
-        thinking_signature,
-        usage,
-        tool_calls,
-    })
+    finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
 fn stream_responses(
@@ -1810,6 +1793,17 @@ fn stream_responses(
             continue;
         };
         check_stream_error(&event)?;
+        // Some Responses gateways put usage on the event instead of the
+        // nested response, or follow response.completed with a bare done.
+        // Never erase a reported count with an empty terminal event.
+        for source in [&event, &event["response"]] {
+            if source["usage"].is_object() {
+                let reported = parse_usage("responses", source);
+                if reported.context_tokens() > 0 {
+                    usage = reported;
+                }
+            }
+        }
         let event_type = event["type"].as_str().unwrap_or_default();
         match event_type {
             "response.output_text.delta" => {
@@ -1904,7 +1898,6 @@ fn stream_responses(
                     "provider stream omitted final response"
                 );
                 completed = true;
-                usage = parse_usage("responses", response);
                 if tools.is_empty() {
                     for call in parse_tool_calls("responses", response) {
                         let index = tools.len();
@@ -2049,10 +2042,16 @@ fn finish_stream_completion(
     tools: BTreeMap<usize, ToolCallBuilder>,
 ) -> Result<Completion> {
     let tool_calls = tools
-        .into_values()
-        .filter(|tool| !tool.name.is_empty())
-        .map(|tool| ToolCall {
-            id: tool.id,
+        .into_iter()
+        .filter(|(_, tool)| !tool.name.is_empty())
+        .map(|(index, tool)| ToolCall {
+            // Some endpoints omit IDs. A per-round key keeps parallel tool
+            // output and completion events associated with the correct call.
+            id: if tool.id.is_empty() {
+                format!("qw_call_{index}")
+            } else {
+                tool.id
+            },
             name: tool.name,
             arguments: if tool.arguments.is_empty() {
                 "{}".to_owned()
@@ -2098,8 +2097,19 @@ fn extract_text(value: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+fn gemini_text(value: &serde_json::Value, thought: bool) -> String {
+    value["candidates"][0]["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["thought"].as_bool().unwrap_or(false) == thought)
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
 fn parse_thinking(api: &str, value: &serde_json::Value) -> String {
     match api {
+        "generate-content" => gemini_text(value, true),
         "messages" => value["content"]
             .as_array()
             .map(|blocks| {
@@ -2331,16 +2341,7 @@ fn parse_response_value(api: &str, value: &serde_json::Value) -> Result<String> 
                     .unwrap_or_default()
             }
         }
-        "generate-content" => value["candidates"][0]["content"]["parts"]
-            .as_array()
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default(),
+        "generate-content" => gemini_text(value, false),
         _ => String::new(),
     };
     Ok(text)
@@ -2354,12 +2355,22 @@ fn parse_usage(api: &str, value: &serde_json::Value) -> Usage {
             output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
             cache_read_tokens: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
             cache_write_tokens: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+            ..Usage::default()
         },
         "chat-completions" | "responses" => {
-            let prompt = usage["prompt_tokens"]
+            let total = usage["total_tokens"].as_u64();
+            let input = usage["prompt_tokens"]
                 .as_u64()
-                .or_else(|| usage["input_tokens"].as_u64())
-                .unwrap_or(0);
+                .or_else(|| usage["input_tokens"].as_u64());
+            let output = usage["completion_tokens"]
+                .as_u64()
+                .or_else(|| usage["output_tokens"].as_u64());
+            let (prompt, output_tokens, unclassified_tokens) = match (input, output, total) {
+                (None, None, Some(total)) => (0, 0, total),
+                (None, Some(output), Some(total)) => (total.saturating_sub(output), output, 0),
+                (Some(input), None, Some(total)) => (input, total.saturating_sub(input), 0),
+                _ => (input.unwrap_or_default(), output.unwrap_or_default(), 0),
+            };
             let cached = usage["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
@@ -2367,10 +2378,8 @@ fn parse_usage(api: &str, value: &serde_json::Value) -> Usage {
                 .min(prompt);
             Usage {
                 input_tokens: prompt.saturating_sub(cached),
-                output_tokens: usage["completion_tokens"]
-                    .as_u64()
-                    .or_else(|| usage["output_tokens"].as_u64())
-                    .unwrap_or(0),
+                output_tokens,
+                unclassified_tokens,
                 cache_read_tokens: cached,
                 cache_write_tokens: 0,
             }
@@ -2387,9 +2396,15 @@ fn parse_usage(api: &str, value: &serde_json::Value) -> Usage {
                 input_tokens: prompt.saturating_sub(cached),
                 output_tokens: value["usageMetadata"]["candidatesTokenCount"]
                     .as_u64()
-                    .unwrap_or(0),
+                    .unwrap_or(0)
+                    .saturating_add(
+                        value["usageMetadata"]["thoughtsTokenCount"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    ),
                 cache_read_tokens: cached,
                 cache_write_tokens: 0,
+                ..Usage::default()
             }
         }
         _ => Usage::default(),
@@ -2419,7 +2434,7 @@ pub fn login_with_base_url(
     let base_url = base_url
         .map(|url| provider.normalize_base_url(url))
         .transpose()?;
-    let mut auth = load_auth(data_dir);
+    let mut auth: AuthFile = crate::storage::read_json_or_default(&auth_path(data_dir))?;
     auth.providers.insert(
         provider.id().to_owned(),
         StoredCredential {
@@ -2449,7 +2464,7 @@ pub fn normalize_base_url(provider_id: &str, value: &str) -> Result<String> {
 }
 
 pub fn logout(data_dir: &Path, provider_id: &str) -> Result<()> {
-    let mut auth = load_auth(data_dir);
+    let mut auth: AuthFile = crate::storage::read_json_or_default(&auth_path(data_dir))?;
     auth.providers.remove(provider_id);
     save_auth(data_dir, &auth)
 }
@@ -2581,7 +2596,7 @@ pub fn complete_openai_plan_login(
     state: &str,
 ) -> Result<()> {
     let (access, refresh, expiry, account) = openai_plan::exchange(callback, verifier, state)?;
-    let mut auth = load_auth(data_dir);
+    let mut auth: AuthFile = crate::storage::read_json_or_default(&auth_path(data_dir))?;
     auth.providers.insert(
         "openai-plan".into(),
         StoredCredential {
@@ -2608,8 +2623,9 @@ fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("provider-settings.json")
 }
 
-fn load_settings(data_dir: &Path) -> ModelVisibility {
-    let mut settings: ModelVisibility = read_json(&settings_path(data_dir)).unwrap_or_default();
+fn load_settings(data_dir: &Path) -> Result<ModelVisibility> {
+    let mut settings: ModelVisibility =
+        crate::storage::read_json_or_default(&settings_path(data_dir))?;
     // The first provider-level implementation stored provider IDs in
     // `hidden_models`. Model keys contain a colon, so migration is unambiguous.
     let (legacy_providers, models): (BTreeSet<_>, BTreeSet<_>) = settings
@@ -2618,11 +2634,11 @@ fn load_settings(data_dir: &Path) -> ModelVisibility {
         .partition(|key| !key.contains(':'));
     settings.hidden_providers.extend(legacy_providers);
     settings.hidden_models = models;
-    settings
+    Ok(settings)
 }
 
 pub fn model_visibility(data_dir: &Path) -> ModelVisibility {
-    let mut visibility = load_settings(data_dir);
+    let mut visibility = load_settings(data_dir).unwrap_or_default();
     visibility.unavailable_providers = statuses(data_dir)
         .into_iter()
         .filter(|status| {
@@ -2641,7 +2657,7 @@ pub fn model_key(provider: &str, id: &str) -> String {
 
 pub fn set_provider_hidden(data_dir: &Path, provider_id: &str, hidden: bool) -> Result<bool> {
     let provider = find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
-    let mut settings = load_settings(data_dir);
+    let mut settings = load_settings(data_dir)?;
     if hidden {
         settings.hidden_providers.insert(provider.id().to_owned());
     } else {
@@ -2662,7 +2678,7 @@ pub fn set_model_hidden(
     hidden: bool,
 ) -> Result<bool> {
     find(provider_id).with_context(|| format!("unknown provider {provider_id}"))?;
-    let mut settings = load_settings(data_dir);
+    let mut settings = load_settings(data_dir)?;
     let key = model_key(provider_id, model_id);
     if hidden {
         settings.visible_models.remove(&key);
@@ -2684,7 +2700,7 @@ fn cache_path(data_dir: &Path, provider_id: &str) -> PathBuf {
 }
 
 fn load_auth(data_dir: &Path) -> AuthFile {
-    read_json(&auth_path(data_dir)).unwrap_or_default()
+    crate::storage::read_json_or_default(&auth_path(data_dir)).unwrap_or_default()
 }
 
 fn save_auth(data_dir: &Path, auth: &AuthFile) -> Result<()> {
@@ -3022,6 +3038,29 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "bash");
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn responses_keeps_action_specific_tool_arguments_optional() {
+        let body = request_body(
+            "responses",
+            &test_model("responses"),
+            &[],
+            &[
+                crate::processes::SPEC.clone(),
+                crate::subagents::SPEC.clone(),
+            ],
+            None,
+            "off",
+        )
+        .unwrap();
+        for tool in body["tools"].as_array().unwrap() {
+            assert_eq!(tool["strict"], false);
+            assert_eq!(
+                tool["parameters"]["required"],
+                serde_json::json!(["action"])
+            );
+        }
     }
 
     #[test]
@@ -3545,6 +3584,25 @@ mod tests {
     }
 
     #[test]
+    fn responses_usage_survives_a_second_terminal_event() {
+        let stream = sse_data(&[
+            r#"{"type":"response.output_text.delta","delta":"done"}"#,
+            r#"{"type":"response.completed","response":{},"usage":{"total_tokens":136000,"output_tokens":6000,"input_tokens_details":{"cached_tokens":120000}}}"#,
+            r#"{"type":"response.done","response":{"status":"completed"}}"#,
+        ]);
+        let usage = stream_responses(stream.as_bytes(), |_| {}).unwrap().usage;
+        assert_eq!(usage.context_tokens(), 136_000);
+        assert_eq!(usage.input_tokens, 10_000);
+        assert_eq!(usage.cache_read_tokens, 120_000);
+        let total = parse_usage(
+            "responses",
+            &serde_json::json!({"usage":{"total_tokens":42000}}),
+        );
+        assert_eq!(total.context_tokens(), 42_000);
+        assert_eq!(total.prompt_tokens(), 0);
+    }
+
+    #[test]
     fn responses_stream_accepts_codex_done_event() {
         let stream = sse_data(&[
             r#"{"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}]}}"#,
@@ -3587,6 +3645,37 @@ mod tests {
             let error = stream_responses(stream.as_bytes(), |_| {}).unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
+    }
+
+    #[test]
+    fn gemini_separates_thoughts_from_visible_text_and_counts_both() {
+        let value = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"text":"plan", "thought":true, "thoughtSignature":"signature"},
+                {"text":"answer"}
+            ]}}],
+            "usageMetadata": {"candidatesTokenCount":3,"thoughtsTokenCount":7}
+        });
+        assert_eq!(
+            parse_response_value("generate-content", &value).unwrap(),
+            "answer"
+        );
+        assert_eq!(parse_thinking("generate-content", &value), "plan");
+        assert_eq!(parse_usage("generate-content", &value).output_tokens, 10);
+    }
+
+    #[test]
+    fn chat_stream_joins_detail_deltas_and_handles_sparse_tool_indices() {
+        let stream = sse_data(&[
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"pl"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"an"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":42,"function":{"name":"b"}},{"index":1,"function":{"name":"a"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let completion = stream_chat_completions(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.thinking, "plan");
+        assert_eq!(completion.tool_calls[0].name, "a");
+        assert_eq!(completion.tool_calls[1].name, "b");
+        assert_ne!(completion.tool_calls[0].id, completion.tool_calls[1].id);
     }
 
     #[test]
@@ -3670,6 +3759,7 @@ mod tests {
                 output_tokens: 5,
                 cache_read_tokens: 3,
                 cache_write_tokens: 2,
+                ..Usage::default()
             }
         );
         let completions: serde_json::Value = serde_json::from_str(
@@ -3683,6 +3773,7 @@ mod tests {
                 output_tokens: 20,
                 cache_read_tokens: 40,
                 cache_write_tokens: 0,
+                ..Usage::default()
             }
         );
     }
@@ -3698,6 +3789,23 @@ mod tests {
         assert_eq!(statuses[0].name, "Go");
         assert!(!statuses[1].logged_in);
         assert!(!statuses[2].logged_in);
+    }
+
+    #[test]
+    fn edits_preserve_malformed_auth_and_visibility_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(auth_path(data), "{broken").unwrap();
+        std::fs::write(settings_path(data), "{broken").unwrap();
+        assert!(login(data, "openai", "key").is_err());
+        assert!(logout(data, "openai").is_err());
+        assert!(set_provider_hidden(data, "openai", true).is_err());
+        assert!(set_model_hidden(data, "openai", "model", true).is_err());
+        assert_eq!(std::fs::read_to_string(auth_path(data)).unwrap(), "{broken");
+        assert_eq!(
+            std::fs::read_to_string(settings_path(data)).unwrap(),
+            "{broken"
+        );
     }
 
     #[test]

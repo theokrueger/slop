@@ -140,10 +140,10 @@ impl RunTools {
         self.search_declared = false;
         let mut specs = specs();
         if self.subagents.is_some() {
-            specs.extend(crate::subagents::specs());
+            specs.push(crate::subagents::SPEC.clone());
         }
         if self.processes.is_some() {
-            specs.extend(crate::processes::specs());
+            specs.push(crate::processes::SPEC.clone());
         }
         if self.catalog.tools.is_empty() {
             return specs;
@@ -225,6 +225,43 @@ impl RunTools {
             call.name
         ))
     }
+}
+
+/// Some providers populate every property of a multi-action tool. Reject
+/// misspellings against the shared schema, then let each action deserialize
+/// only its own fields (including its required arguments).
+pub(crate) fn parse_action(
+    spec: &ToolSpec,
+    actions: &[&str],
+    arguments: &str,
+) -> Result<(String, serde_json::Value), String> {
+    let mut args: serde_json::Value =
+        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let object = args
+        .as_object_mut()
+        .ok_or("invalid arguments: expected an object")?;
+    let Some(serde_json::Value::String(action)) = object.remove("action") else {
+        return Err("missing required `action` argument".into());
+    };
+    if !actions.contains(&action.as_str()) {
+        return Err(format!(
+            "unknown action `{action}` (expected {})",
+            actions.join(", ")
+        ));
+    }
+    let properties = &spec.parameters["properties"];
+    if let Some(field) = object.keys().find(|field| properties.get(*field).is_none()) {
+        return Err(format!(
+            "{action}: invalid arguments: unknown field `{field}`"
+        ));
+    }
+    Ok((action, args))
+}
+
+pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
+    args: serde_json::Value,
+) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|error| format!("invalid arguments: {error}"))
 }
 
 fn error_result(output: String) -> ToolResult {

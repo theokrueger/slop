@@ -656,6 +656,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 2,
+                context_estimated: false,
                 context_prompt_tokens: 1,
                 context_cache_read_tokens: 0,
                 context_cache_write_tokens: 0,

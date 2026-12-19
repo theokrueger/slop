@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::output::{OutputAccumulator, format_output};
@@ -22,7 +22,7 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &'static str {
-        "execute a bash command in the current working directory. Returns stdout and stderr. if truncated, full output is saved to a temp file."
+        "Execute a Bash command in the current working directory. Returns stdout and stderr. If truncated, full output is saved to a file."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -229,18 +229,7 @@ fn run(
         }
     };
 
-    let (sender, receiver) = mpsc::channel();
-    let mut stream_count = 0;
-    if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, sender.clone());
-        stream_count += 1;
-    }
-    if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, sender.clone());
-        stream_count += 1;
-    }
-    drop(sender);
-
+    let (receiver, stream_count) = capture_streams(&mut child);
     let started = Instant::now();
     let deadline = timeout.map(|timeout| started + timeout.duration);
     let mut output = OutputAccumulator::new(environment.data_dir);
@@ -252,7 +241,7 @@ fn run(
     let mut killed = false;
 
     loop {
-        loop {
+        for _ in 0..STREAM_BATCH_SIZE {
             match receiver.try_recv() {
                 Ok(StreamMessage::Data(data)) => {
                     let decoded = output.append(&data);
@@ -446,7 +435,25 @@ pub(crate) enum StreamMessage {
     End,
 }
 
-pub(crate) fn spawn_reader(mut stream: impl Read + Send + 'static, sender: Sender<StreamMessage>) {
+// Bound queued output and return to cancellation/timeout checks even if a
+// command produces data faster than the supervisor can drain it.
+pub(crate) const STREAM_BATCH_SIZE: usize = 32;
+
+pub(crate) fn capture_streams(child: &mut Child) -> (Receiver<StreamMessage>, usize) {
+    let (sender, receiver) = mpsc::sync_channel(STREAM_BATCH_SIZE);
+    let mut stream_count = 0;
+    if let Some(stdout) = child.stdout.take() {
+        spawn_reader(stdout, sender.clone());
+        stream_count += 1;
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_reader(stderr, sender.clone());
+        stream_count += 1;
+    }
+    (receiver, stream_count)
+}
+
+fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<StreamMessage>) {
     std::thread::spawn(move || {
         let mut buffer = vec![0u8; READ_BUFFER_BYTES];
         loop {
@@ -480,6 +487,7 @@ pub(crate) fn kill_process_tree(pid: u32) {
         // background children that still hold stdout/stderr open.
         let _ = Command::new("kill")
             .arg("-KILL")
+            .arg("--")
             .arg(format!("-{pid}"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -690,7 +698,7 @@ mod tests {
 
     #[test]
     fn bash_can_be_cancelled() {
-        let directory = tempfile::tempdir().unwrap().keep();
+        let directory = tempfile::tempdir().unwrap();
         let call = ToolCall {
             id: "call_cancel".into(),
             name: "bash".into(),
@@ -700,8 +708,8 @@ mod tests {
         let thread_flag = std::sync::Arc::clone(&flag);
         let handle = std::thread::spawn(move || {
             let environment = ToolEnvironment {
-                cwd: &directory,
-                data_dir: &directory,
+                cwd: directory.path(),
+                data_dir: directory.path(),
                 session_id: "test",
                 session_file: None,
                 model: "test",

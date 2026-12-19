@@ -3,8 +3,8 @@
 //!
 //! The parent and child agents communicate through model-visible context
 //! messages. A child's final response is queued to its parent's mailbox and
-//! delivered as a `ChatItem::Context` on the next model request. All team
-//! state is in memory; child transcripts are not written to the session file.
+//! delivered as a `ChatItem::Context` on the next model request. Persisted
+//! sessions keep a team manifest and child transcripts beside the session file.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{ChatItem, Timing};
 use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolSpec, Usage};
-use crate::tools::{RunTools, ToolEnvironment, ToolResult};
+use crate::tools::{RunTools, ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub const ROOT: &str = "root";
 pub(crate) const MAX_RUNNING_AGENTS: usize = 4;
@@ -364,12 +364,16 @@ impl SubagentHub {
         executor: Arc<dyn TurnExecutor>,
     ) -> anyhow::Result<Self> {
         let mut store = TeamStore::new(session_dir, tree_id, owner_session_id);
-        if let Some(manifest) = read_manifest(&store)
-            && manifest.owner_session_id != owner_session_id
-        {
-            store = clone_tree_store(&store, owner_session_id)?;
-        }
-        let state = load_state(&store);
+        let state = match read_manifest(&store)? {
+            Some(mut manifest) => {
+                if manifest.owner_session_id != owner_session_id {
+                    store = clone_tree_store(&store, owner_session_id)?;
+                    manifest = read_manifest(&store)?.context("missing cloned team manifest")?;
+                }
+                load_state(&store, manifest)?
+            }
+            None => HubState::new(),
+        };
         let hub = Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(state),
@@ -1358,23 +1362,66 @@ impl AgentRecord {
     }
 }
 
-fn read_manifest(store: &TeamStore) -> Option<TeamManifest> {
-    let bytes = fs::read(store.manifest_path()).ok()?;
-    let manifest: TeamManifest = serde_json::from_slice(&bytes).ok()?;
-    (manifest.version == TEAM_VERSION).then_some(manifest)
+// Only a missing manifest represents a new team. Treating a damaged manifest
+// as empty would overwrite it as soon as the session is opened.
+fn read_manifest(store: &TeamStore) -> anyhow::Result<Option<TeamManifest>> {
+    anyhow::ensure!(is_valid_tree_id(&store.tree_id), "invalid agent tree id");
+    let path = store.manifest_path();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                tree_file_paths(&store.dir, &store.tree_id).is_empty(),
+                "missing agent manifest {}",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let manifest: TeamManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid agent manifest {}", path.display()))?;
+    anyhow::ensure!(
+        manifest.version == TEAM_VERSION,
+        "unsupported agent manifest version {}",
+        manifest.version
+    );
+    anyhow::ensure!(
+        manifest.tree_id == store.tree_id,
+        "mismatched agent tree id in {}",
+        path.display()
+    );
+    Ok(Some(manifest))
 }
 
-fn load_state(store: &TeamStore) -> HubState {
-    let Some(manifest) = read_manifest(store) else {
-        return HubState::new();
-    };
+/// Check the staged team before deleting any of the source files.
+pub(crate) fn validate_tree(dir: &Path, tree_id: &str, owner: &str) -> anyhow::Result<()> {
+    let store = TeamStore::new(dir, tree_id, owner);
+    let manifest = read_manifest(&store)?.context("missing agent manifest")?;
+    anyhow::ensure!(
+        manifest.owner_session_id == owner,
+        "agent tree {tree_id} belongs to a different session"
+    );
+    load_state(&store, manifest)?;
+    Ok(())
+}
+
+fn load_state(store: &TeamStore, manifest: TeamManifest) -> anyhow::Result<HubState> {
     let mut state = HubState::new();
     state.next_agent_id = manifest.next_agent_id;
     state.next_message = manifest.next_message;
     state.total_cost_usd = manifest.total_cost_usd;
     state.cost_accounted_usd = manifest.cost_accounted_usd;
+    let mut ids = std::collections::HashSet::new();
     for stored in manifest.agents {
-        let conversation = load_transcript(&store.transcript_path(&stored.id));
+        let number = agent_number(&stored.id).context("invalid agent id in manifest")?;
+        anyhow::ensure!(ids.insert(number), "duplicate agent id in manifest");
+        state.next_agent_id = state
+            .next_agent_id
+            .max(number.checked_add(1).context("agent id overflow")?);
+        let conversation = load_transcript(&store.transcript_path(&stored.id))?;
         let was_running = stored.state == AgentState::Running;
         let record = AgentRecord {
             id: stored.id,
@@ -1423,16 +1470,28 @@ fn load_state(store: &TeamStore) -> HubState {
             },
         );
     }
-    state
+    Ok(state)
 }
 
-fn load_transcript(path: &Path) -> Vec<ChatMessage> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn agent_number(id: &str) -> Option<u64> {
+    id.strip_prefix("agent-")?.parse().ok()
+}
+
+fn load_transcript(path: &Path) -> anyhow::Result<Vec<ChatMessage>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read agent transcript {}", path.display()))?;
     text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            serde_json::from_str(line).with_context(|| {
+                format!(
+                    "invalid agent transcript {} at line {}",
+                    path.display(),
+                    index + 1
+                )
+            })
+        })
         .collect()
 }
 
@@ -1460,7 +1519,14 @@ pub(crate) fn tree_file_paths(dir: &Path, tree_id: &str) -> Vec<PathBuf> {
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&prefix))
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .is_some_and(|suffix| {
+                        suffix == "manifest.json"
+                            || suffix
+                                .strip_suffix(".jsonl")
+                                .and_then(agent_number)
+                                .is_some()
+                    })
         })
         .collect()
 }
@@ -1744,6 +1810,11 @@ impl TurnExecutor for ModelExecutor {
                     return TurnOutcome::failed(messages, usage, format!("{error:#}"));
                 }
             };
+            for call in &completion.tool_calls {
+                let chars = call.arguments.chars().count();
+                streamed_chars += chars;
+                stream_hub.record_tps_chars(chars, Instant::now());
+            }
             stream_hub.record_tps_usage(
                 completion.usage.output_tokens,
                 streamed_chars,
@@ -1823,8 +1894,8 @@ pub(crate) fn is_tool(name: &str) -> bool {
 /// The single subagent interface, declared once with a stable schema so the
 /// request prefix does not change between model calls and invalidate provider
 /// prompt caching.
-pub(crate) fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
+pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec {
         name: AGENT_TOOL.into(),
         description: "Manage background subagents. Choose `action`: `spawn` creates a new agent and returns its canonical task name; `message` sends a message and wakes an idle worker; `wait` waits for mailbox updates; `list` lists live agents; `stop` stops a worker's current turn and releases its slot.".into(),
         parameters: json!({
@@ -1844,10 +1915,11 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "timeout_ms": {"type": "integer", "description": "wait: maximum time to wait in milliseconds (default 30000, minimum 10000, maximum 3600000)."},
                 "path_prefix": {"type": "string", "description": "list: task-path prefix filter without a trailing slash."}
             },
-            "required": ["action"]
+            "required": ["action"],
+            "additionalProperties": false
         }),
-    }]
-}
+    }
+});
 
 pub(crate) fn root_prompt() -> String {
     let concurrency = MAX_RUNNING_AGENTS;
@@ -1926,28 +1998,10 @@ pub(crate) fn execute(
     if name != AGENT_TOOL {
         return failure(format!("Unknown tool: {name}"));
     }
-    let mut value: Value = match serde_json::from_str(arguments) {
-        Ok(value) => value,
-        Err(error) => return failure(format!("{AGENT_TOOL}: invalid arguments: {error}")),
+    let (action, args) = match parse_action(&SPEC, &AGENT_ACTIONS, arguments) {
+        Ok(parsed) => parsed,
+        Err(error) => return failure(format!("{name}: {error}")),
     };
-    let Some(object) = value.as_object_mut() else {
-        return failure(format!(
-            "{AGENT_TOOL}: invalid arguments: expected an object"
-        ));
-    };
-    let Some(action) = object
-        .remove("action")
-        .and_then(|action| action.as_str().map(str::to_owned))
-    else {
-        return failure(format!("{AGENT_TOOL}: missing required `action` argument"));
-    };
-    if !AGENT_ACTIONS.contains(&action.as_str()) {
-        return failure(format!(
-            "{AGENT_TOOL}: unknown action `{action}` (expected {})",
-            AGENT_ACTIONS.join(", ")
-        ));
-    }
-    let args = Value::Object(std::mem::take(object));
     let result = match action.as_str() {
         "spawn" => spawn_tool(surface, args, environment),
         "message" => send_message_tool(surface, args),
@@ -1959,20 +2013,12 @@ pub(crate) fn execute(
     result.unwrap_or_else(|message| failure(format!("{AGENT_TOOL} {action}: {message}")))
 }
 
-fn parse_args<T>(args: Value) -> Result<T, String>
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_value(args).map_err(|error| format!("invalid arguments: {error}"))
-}
-
 fn spawn_tool(
     surface: &AgentSurface,
     args: Value,
     environment: &ToolEnvironment<'_>,
 ) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         task_name: String,
         message: String,
@@ -1991,7 +2037,6 @@ fn spawn_tool(
         None => true,
         Some(value) if value.eq_ignore_ascii_case("all") => true,
         Some(value) if value.eq_ignore_ascii_case("none") => false,
-        Some(value) if value.parse::<std::num::NonZeroUsize>().is_ok() => true,
         Some(_) => return Err("`fork_turns` must be `none` or `all`".into()),
     };
     let path = surface.hub.spawn(
@@ -2013,7 +2058,6 @@ fn spawn_tool(
 
 fn send_message_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         target: String,
         message: String,
@@ -2036,7 +2080,6 @@ fn wait_tool(
     cancelled: Option<&AtomicBool>,
 ) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         timeout_ms: Option<i64>,
     }
@@ -2086,7 +2129,6 @@ fn wait_tool(
 
 fn list_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         path_prefix: Option<String>,
     }
@@ -2099,7 +2141,6 @@ fn list_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> 
 
 fn stop_tool(surface: &AgentSurface, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         target: String,
     }
@@ -2171,6 +2212,9 @@ fn resolve_target(state: &HubState, caller: &str, target: &str) -> Result<String
     let target = target.trim();
     if target.is_empty() {
         return Err("target must not be empty".into());
+    }
+    if let Some(agent) = state.agents.iter().find(|agent| agent.id == target) {
+        return Ok(agent.path.clone());
     }
     let normalized = normalize_path_reference(target);
     if target.starts_with('/') || normalized == ROOT {
@@ -2389,6 +2433,9 @@ fn limit_text(text: &str, max_chars: usize) -> String {
 
 fn add_usage(left: Usage, right: Usage) -> Usage {
     Usage {
+        unclassified_tokens: left
+            .unclassified_tokens
+            .saturating_add(right.unclassified_tokens),
         input_tokens: left.input_tokens.saturating_add(right.input_tokens),
         output_tokens: left.output_tokens.saturating_add(right.output_tokens),
         cache_read_tokens: left
@@ -2413,6 +2460,7 @@ mod tests {
     use super::*;
     use crate::app::App;
     use crate::session::SessionManager;
+    use crate::test_http::{read_request, respond_sse};
 
     use std::sync::Condvar;
 
@@ -2877,13 +2925,17 @@ mod tests {
         let result = execute(
             &surface,
             AGENT_TOOL,
-            r#"{"action":"spawn","task_name":"worker","message":"do work"}"#,
+            r#"{"action":"spawn","task_name":"worker","message":"do work","target":"","timeout_ms":10000,"path_prefix":""}"#,
             &environment,
             None,
         );
         assert!(!result.is_error, "{}", result.output);
         let value: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(value["task_name"], "worker");
+        assert_eq!(
+            resolve_target(&hub.lock(), ROOT, "agent-0").unwrap(),
+            "worker"
+        );
         wait_until(|| {
             hub.lock()
                 .mailbox_entries(ROOT)
@@ -2995,6 +3047,16 @@ mod tests {
             .contains("[]")
         );
         assert!(execute(&surface, AGENT_TOOL, r#"{}"#, &environment, None).is_error);
+        assert!(
+            execute(
+                &surface,
+                AGENT_TOOL,
+                r#"{"action":"list","extra":1}"#,
+                &environment,
+                None
+            )
+            .is_error
+        );
         assert!(
             execute(
                 &surface,
@@ -3274,8 +3336,7 @@ mod tests {
         };
         let initial = names(&mut tools);
         assert_eq!(initial, expected);
-        assert_eq!(crate::subagents::specs().len(), 1);
-        let spec = crate::subagents::specs().remove(0);
+        let spec = &SPEC;
         assert_eq!(spec.name, AGENT_TOOL);
         assert_eq!(
             spec.parameters["properties"]["action"]["enum"],
@@ -3360,48 +3421,6 @@ mod tests {
         let count = app.chat.len();
         app.poll_subagents();
         assert_eq!(app.chat.len(), count, "mailbox is delivered only once");
-    }
-
-    fn read_request(stream: &mut std::net::TcpStream) -> Value {
-        use std::io::Read;
-        let mut buffer = Vec::new();
-        let header_end = loop {
-            let mut chunk = [0_u8; 4096];
-            let read = stream.read(&mut chunk).unwrap();
-            assert!(read > 0);
-            buffer.extend_from_slice(&chunk[..read]);
-            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
-        let length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        while buffer.len() < header_end + length {
-            let mut chunk = [0_u8; 4096];
-            let read = stream.read(&mut chunk).unwrap();
-            assert!(read > 0);
-            buffer.extend_from_slice(&chunk[..read]);
-        }
-        serde_json::from_slice(&buffer[header_end..header_end + length]).unwrap()
-    }
-
-    fn respond_sse(stream: &mut std::net::TcpStream, chunks: &[Value]) {
-        use std::io::Write;
-        let mut body = String::new();
-        for chunk in chunks {
-            body.push_str(&format!("data: {chunk}\n\n"));
-        }
-        body.push_str("data: [DONE]\n\n");
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
     }
 
     #[test]
@@ -3758,6 +3777,7 @@ mod tests {
                 cache_read_tokens: 40,
                 cache_write_tokens: 0,
                 context_tokens: 80,
+                context_estimated: false,
                 context_prompt_tokens: 100,
                 context_cache_read_tokens: 40,
                 context_cache_write_tokens: 0,
@@ -3773,6 +3793,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 0,
+                context_estimated: false,
                 context_prompt_tokens: 0,
                 context_cache_read_tokens: 0,
                 context_cache_write_tokens: 0,
@@ -3901,6 +3922,21 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_damaged_team_does_not_replace_its_manifest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tree.manifest.json");
+        for data in [
+            b"{broken".to_vec(),
+            empty_manifest_bytes("other", "owner").unwrap(),
+        ] {
+            fs::write(&path, &data).unwrap();
+            assert!(SubagentHub::open(directory.path(), "tree", "owner").is_err());
+            assert_eq!(fs::read(&path).unwrap(), data);
+        }
+        assert!(SubagentHub::open(directory.path(), "../tree", "owner").is_err());
+    }
+
+    #[test]
     fn archive_restore_and_delete_include_agent_trees() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -3956,7 +3992,10 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
+        let unrelated = sessions.join(format!("{old_tree}.notes"));
+        fs::write(&unrelated, "keep this").unwrap();
         let archive_path = crate::session::archive(&info, &data).unwrap();
+        assert!(unrelated.exists());
         let sidecar = crate::session::archive_agents_dir(&archive_path);
         assert!(archive_path.exists());
         assert!(sidecar.join(format!("{old_tree}.manifest.json")).exists());
@@ -3966,6 +4005,15 @@ mod tests {
         );
         assert!(!info.path.exists());
 
+        let transcript = sidecar.join(format!("{old_tree}.agent-0.jsonl"));
+        let original = fs::read(&transcript).unwrap();
+        fs::write(&transcript, "{broken").unwrap();
+        assert!(
+            crate::session::restore_archive(&archive_path, &cwd, Some(&sessions), &data).is_err()
+        );
+        assert!(archive_path.exists());
+        assert!(transcript.exists());
+        fs::write(&transcript, original).unwrap();
         let restored_path =
             crate::session::restore_archive(&archive_path, &cwd, Some(&sessions), &data).unwrap();
         assert!(!archive_path.exists());

@@ -92,7 +92,7 @@ impl Menu {
     /// command is being typed, then that command's argument tree.
     pub fn slash(text: &str, cursor: usize) -> Option<Self> {
         let rest = text.strip_prefix('/')?;
-        let cursor = cursor.min(text.len());
+        let cursor = text.floor_char_boundary(cursor);
         let name_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let name = &rest[..name_len];
         let name_end = 1 + name_len;
@@ -329,7 +329,7 @@ pub struct FileContext {
 
 /// Find an active `@` token at `cursor`, allowing `@` anywhere in the prompt.
 pub fn file_context(text: &str, cursor: usize) -> Option<FileContext> {
-    let cursor = cursor.min(text.len());
+    let cursor = text.floor_char_boundary(cursor);
     let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
     let before = &text[line_start..cursor];
 
@@ -795,6 +795,12 @@ mod tests {
         let context = file_context("look @\"my dir/fi", "look @\"my dir/fi".len()).unwrap();
         assert_eq!(context.query, "my dir/fi");
         assert!(context.quoted);
+    }
+
+    #[test]
+    fn menu_cursors_inside_utf8_characters_snap_to_the_leading_edge() {
+        assert_eq!(file_context("@🦀", 2).unwrap().query, "");
+        assert!(Menu::slash("/goal 🦀", 7).is_some());
     }
 
     #[test]

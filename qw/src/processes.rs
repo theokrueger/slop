@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 
 use crate::providers::ToolSpec;
 use crate::tools::bash::{
-    StreamMessage, Timeout, exit_status_code, kill_process_tree, resolve_timeout, shell_command,
-    spawn_reader,
+    STREAM_BATCH_SIZE, StreamMessage, Timeout, capture_streams, exit_status_code,
+    kill_process_tree, resolve_timeout, shell_command,
 };
 use crate::tools::output::{OutputAccumulator, format_output};
-use crate::tools::{ToolEnvironment, ToolResult};
+use crate::tools::{ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub(crate) const BACKGROUND_TOOL: &str = "bash_background";
 const ACTIONS: [&str; 5] = ["run", "list", "await", "stop", "output"];
@@ -525,7 +525,7 @@ impl ProcessHub {
             .any(|record| record.handle == request.handle)
         {
             return Err(format!(
-                "Process {} already exists. Use a different handle or stop it.",
+                "Process {} already exists. Use a different handle.",
                 request.handle
             ));
         }
@@ -680,17 +680,7 @@ impl ProcessHub {
                 adopted.deadline,
             ),
             None => {
-                let (sender, receiver) = mpsc::channel();
-                let mut stream_count = 0;
-                if let Some(stdout) = child.stdout.take() {
-                    spawn_reader(stdout, sender.clone());
-                    stream_count += 1;
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    spawn_reader(stderr, sender.clone());
-                    stream_count += 1;
-                }
-                drop(sender);
+                let (receiver, stream_count) = capture_streams(&mut child);
                 let started = Instant::now();
                 let deadline = timeout.map(|timeout| started + timeout.duration);
                 (receiver, stream_count, 0, started, deadline)
@@ -704,7 +694,7 @@ impl ProcessHub {
         let mut kill_sent = false;
 
         loop {
-            loop {
+            for _ in 0..STREAM_BATCH_SIZE {
                 match receiver.try_recv() {
                     Ok(StreamMessage::Data(data)) => {
                         self.append_output(&handle, &data);
@@ -748,13 +738,11 @@ impl ProcessHub {
             {
                 break;
             }
-            if exit.is_none() && !kill_sent {
-                if deadline.is_some_and(|deadline| now >= deadline) {
-                    timed_out = true;
-                    kill_sent = true;
-                    kill_process_tree(pid);
-                    let _ = child.kill();
-                } else if stop_requested.load(Ordering::Relaxed) {
+            // Descendants can keep writing after the shell exits. The timeout
+            // and stop request still apply to the entire process group.
+            if !kill_sent {
+                timed_out = deadline.is_some_and(|deadline| now >= deadline);
+                if timed_out || stop_requested.load(Ordering::Relaxed) {
                     kill_sent = true;
                     kill_process_tree(pid);
                     let _ = child.kill();
@@ -998,8 +986,8 @@ pub(crate) fn is_tool(name: &str) -> bool {
 }
 
 /// The single background-process tool schema, kept stable for prompt caching.
-pub(crate) fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
+pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec {
         name: BACKGROUND_TOOL.into(),
         description: "Manage named background bash processes. Choose `action`: `run` starts a command under a handle and returns immediately; `list` lists tracked processes; `await` waits for a process to exit or a timeout and returns new output; `output` reads new output without waiting; `stop` terminates a running process and returns remaining output.".into(),
         parameters: json!({
@@ -1016,10 +1004,11 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "timeout_ms": {"type": "integer", "description": "await: maximum time to wait in milliseconds (default 30000, maximum 3600000). Output is returned if the wait times out."},
                 "handle_prefix": {"type": "string", "description": "list: optional handle prefix filter."}
             },
-            "required": ["action"]
+            "required": ["action"],
+            "additionalProperties": false
         }),
-    }]
-}
+    }
+});
 
 #[cfg(test)]
 pub(crate) fn execute(
@@ -1050,30 +1039,10 @@ pub(crate) fn execute_with_owner(
     if name != BACKGROUND_TOOL {
         return failure(format!("Unknown tool: {name}"));
     }
-    let mut value: Value = match serde_json::from_str(arguments) {
-        Ok(value) => value,
-        Err(error) => return failure(format!("{BACKGROUND_TOOL}: invalid arguments: {error}")),
+    let (action, args) = match parse_action(&SPEC, &ACTIONS, arguments) {
+        Ok(parsed) => parsed,
+        Err(error) => return failure(format!("{name}: {error}")),
     };
-    let Some(object) = value.as_object_mut() else {
-        return failure(format!(
-            "{BACKGROUND_TOOL}: invalid arguments: expected an object"
-        ));
-    };
-    let Some(action) = object
-        .remove("action")
-        .and_then(|action| action.as_str().map(str::to_owned))
-    else {
-        return failure(format!(
-            "{BACKGROUND_TOOL}: missing required `action` argument"
-        ));
-    };
-    if !ACTIONS.contains(&action.as_str()) {
-        return failure(format!(
-            "{BACKGROUND_TOOL}: unknown action `{action}` (expected {})",
-            ACTIONS.join(", ")
-        ));
-    }
-    let args = Value::Object(std::mem::take(object));
     let result = match action.as_str() {
         "run" => run_tool(hub, owner, args, environment),
         "list" => list_tool(hub, args),
@@ -1083,13 +1052,6 @@ pub(crate) fn execute_with_owner(
         _ => unreachable!("validated action"),
     };
     result.unwrap_or_else(|message| failure(format!("{BACKGROUND_TOOL} {action}: {message}")))
-}
-
-fn parse_args<T>(args: Value) -> Result<T, String>
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_value(args).map_err(|error| format!("invalid arguments: {error}"))
 }
 
 fn validate_handle(raw: &str) -> Result<String, String> {
@@ -1113,27 +1075,17 @@ fn run_tool(
     args: Value,
     environment: &ToolEnvironment<'_>,
 ) -> Result<ToolResult, String> {
-    let Value::Object(mut object) = args else {
-        return Err("invalid arguments: expected an object".into());
-    };
-    let handle = object
-        .remove("handle")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| "missing required `handle` argument".to_owned())?;
+    #[derive(Deserialize)]
+    struct Args {
+        handle: String,
+        command: String,
+    }
+
+    let timeout = resolve_timeout(&args)?;
+    let Args { handle, command } = parse_args(args)?;
     let handle = validate_handle(&handle)?;
-    let command = object
-        .remove("command")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| "missing required `command` argument".to_owned())?;
     if command.trim().is_empty() {
         return Err("`command` must not be empty".into());
-    }
-    let timeout = match object.remove("timeout") {
-        Some(value) => resolve_timeout(&json!({ "timeout": value }))?,
-        None => None,
-    };
-    if let Some(field) = object.keys().next() {
-        return Err(format!("invalid arguments: unknown field `{field}`"));
     }
     hub.start(
         StartRequest {
@@ -1152,7 +1104,6 @@ fn run_tool(
 
 fn list_tool(hub: &ProcessHub, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         handle_prefix: Option<String>,
     }
@@ -1167,7 +1118,6 @@ fn await_tool(
     cancelled: Option<&AtomicBool>,
 ) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         handle: String,
         timeout_ms: Option<i64>,
@@ -1205,7 +1155,6 @@ fn await_tool(
 
 fn output_tool(hub: &ProcessHub, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         handle: String,
     }
@@ -1231,7 +1180,6 @@ fn output_tool(hub: &ProcessHub, args: Value) -> Result<ToolResult, String> {
 
 fn stop_tool(hub: &ProcessHub, args: Value) -> Result<ToolResult, String> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         handle: String,
     }
@@ -1323,14 +1271,12 @@ mod tests {
 
     #[test]
     fn schema_is_stable_and_tool_is_registered() {
-        let specs = specs();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, BACKGROUND_TOOL);
+        assert_eq!(SPEC.name, BACKGROUND_TOOL);
         assert_eq!(
-            specs[0].parameters["properties"]["action"]["enum"],
+            SPEC.parameters["properties"]["action"]["enum"],
             json!(ACTIONS)
         );
-        assert_eq!(specs[0].parameters["required"], json!(["action"]));
+        assert_eq!(SPEC.parameters["required"], json!(["action"]));
         assert!(is_tool(BACKGROUND_TOOL));
         assert!(!is_tool("bash"));
     }
@@ -1475,6 +1421,52 @@ mod tests {
         assert_eq!(failed["output"], "bad");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn timeout_applies_to_writing_descendants_after_shell_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let hub = ProcessHub::new();
+        value(&call_on(
+            &hub,
+            directory.path(),
+            json!({
+                "action": "run", "handle": "child", "timeout": 0.2,
+                "command": "(for i in {1..100}; do echo tick; sleep 0.02; done) & exit 0"
+            }),
+        ));
+        let result = value(&call_on(
+            &hub,
+            directory.path(),
+            json!({
+                "action": "await", "handle": "child", "timeout_ms": 5000
+            }),
+        ));
+        assert_eq!(result["status"], "timed_out");
+        assert_eq!(result["exit_code"], 0);
+    }
+
+    #[test]
+    fn provider_can_send_all_declared_fields_for_each_action() {
+        let directory = tempfile::tempdir().unwrap();
+        let hub = ProcessHub::new();
+        let mut args = json!({
+            "action": "run", "handle": "checks", "command": "printf done",
+            "timeout": 600, "timeout_ms": 1000, "handle_prefix": ""
+        });
+        let call = |args: &Value| value(&call_on(&hub, directory.path(), args.clone()));
+        assert_eq!(call(&args)["status"], "running");
+        args["action"] = json!("await");
+        args["timeout_ms"] = json!(5000);
+        assert_eq!(call(&args)["output"], "done");
+        args["action"] = json!("list");
+        args["handle_prefix"] = json!("other");
+        assert_eq!(call(&args)["processes"], json!([]));
+        args["action"] = json!("output");
+        assert_eq!(call(&args)["output"], "");
+        args["action"] = json!("stop");
+        assert_eq!(call(&args)["previous_status"], "exited");
+    }
+
     #[test]
     fn invalid_arguments_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
@@ -1522,7 +1514,8 @@ mod tests {
         hub.shutdown();
         assert_eq!(hub.running_count(), 0);
         assert!(hub.status_view().processes.is_empty());
-        assert!(call_on(&hub, directory.path(), json!({"action":"list"})).is_error || true);
+        let listed = value(&call_on(&hub, directory.path(), json!({"action":"list"})));
+        assert_eq!(listed["processes"], json!([]));
         // The closed hub rejects new work.
         assert!(
             call_on(

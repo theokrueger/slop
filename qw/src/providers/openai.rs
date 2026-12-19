@@ -50,9 +50,14 @@ impl Provider for OpenAI {
                 let input = inferred_input_modalities("openai", &id);
                 Some(ModelEndpoint {
                     name: id.clone(),
+                    context_window: Some(
+                        entry
+                            .context_window
+                            .filter(|n| *n > 0)
+                            .unwrap_or_else(|| context_window(&id)),
+                    ),
                     id,
                     apis: BTreeMap::from([("chat-completions".to_owned(), BASE_URL.to_owned())]),
-                    context_window: Some(DEFAULT_CONTEXT_WINDOW),
                     max_tokens: Some(DEFAULT_MAX_TOKENS),
                     input_cost: 0.0,
                     output_cost: 0.0,
@@ -83,6 +88,32 @@ struct Listing {
 #[derive(Debug, Deserialize)]
 struct Entry {
     id: String,
+    #[serde(default, alias = "context_length")]
+    context_window: Option<u64>,
+}
+
+/// The public /models endpoint normally supplies only an ID. Keep distinct
+/// API and subscription defaults; the same model can have different limits.
+pub(super) fn context_window(id: &str) -> u64 {
+    if id.starts_with("gpt-4.1") {
+        1_047_576
+    } else if id.starts_with("gpt-5") && !id.contains("-chat") {
+        if matches!(id, "gpt-5.4" | "gpt-5.4-pro" | "gpt-5.5" | "gpt-5.5-pro")
+            || id.starts_with("gpt-5.4-20")
+            || id.starts_with("gpt-5.5-20")
+        {
+            1_050_000
+        } else {
+            400_000
+        }
+    } else if id.starts_with("o3")
+        || id.starts_with("o4")
+        || (id.starts_with("o1") && !id.starts_with("o1-mini") && !id.starts_with("o1-preview"))
+    {
+        200_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW
+    }
 }
 
 fn is_chat_model(id: &str) -> bool {
@@ -98,6 +129,26 @@ fn is_reasoning_model(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_windows_use_catalog_metadata_before_model_defaults() {
+        let models = OpenAI
+            .parse_models(
+                r#"{"data":[
+            {"id":"gpt-5","context_window":32000}, {"id":"gpt-5-mini"},
+            {"id":"gpt-4.1-mini"}, {"id":"gpt-4o"}
+        ]}"#,
+                "",
+            )
+            .unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.context_window.unwrap())
+                .collect::<Vec<_>>(),
+            [32_000, 400_000, 1_047_576, 128_000]
+        );
+    }
 
     #[test]
     fn parses_openai_models_and_filters_non_chat_catalog_entries() {

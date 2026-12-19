@@ -9,6 +9,8 @@ use serde::Deserialize;
 use super::{ModelEndpoint, Provider};
 use crate::images::inferred_input_modalities;
 
+// Codex's standard window when a plan catalog omits the per-model size.
+pub(super) const DEFAULT_CONTEXT_WINDOW: u64 = 272_000;
 const BASE: &str = "https://chatgpt.com/backend-api";
 const CODEX_CLIENT_VERSION: &str = "0.177.3";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -51,7 +53,13 @@ impl Provider for OpenAIPlan {
                         .or(entry.name)
                         .unwrap_or_else(|| entry.slug.clone()),
                     apis: BTreeMap::from([("responses".into(), format!("{BASE}/codex"))]),
-                    context_window: entry.context_window,
+                    context_window: Some(
+                        entry
+                            .context_window
+                            .filter(|limit| *limit > 0)
+                            .or_else(|| entry.max_context_window.filter(|limit| *limit > 0))
+                            .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                    ),
                     max_tokens: entry.max_output_tokens,
                     input_cost: 0.0,
                     output_cost: 0.0,
@@ -92,6 +100,8 @@ struct Entry {
     display_name: Option<String>,
     #[serde(default)]
     context_window: Option<u64>,
+    #[serde(default)]
+    max_context_window: Option<u64>,
     #[serde(default)]
     max_output_tokens: Option<u64>,
     #[serde(default)]
@@ -312,6 +322,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(models[0].id, "gpt-5-codex");
+        assert_eq!(models[0].context_window, Some(272_000));
         assert_eq!(models[0].name, "GPT-5 Codex");
         assert_eq!(models[0].thinking_levels, ["off", "low", "high"]);
         assert_eq!(models[0].default_thinking_level, "high");
@@ -322,6 +333,21 @@ mod tests {
                 .contains("client_version=")
         );
     }
+    #[test]
+    fn plan_catalog_prefers_the_active_window_over_the_maximum() {
+        let models = OpenAIPlan
+            .parse_models(
+                r#"{"models":[
+            {"slug":"gpt-active","context_window":500000,"max_context_window":1000000},
+            {"slug":"gpt-max","context_window":0,"max_context_window":400000}
+        ]}"#,
+                "",
+            )
+            .unwrap();
+        assert_eq!(models[0].context_window, Some(500_000));
+        assert_eq!(models[1].context_window, Some(400_000));
+    }
+
     #[test]
     fn extracts_account_id_from_access_token_claim() {
         use base64::Engine;

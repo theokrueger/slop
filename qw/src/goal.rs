@@ -1,9 +1,9 @@
 //! Goal mode: a persistent objective with a clean-context completion audit.
 //!
 //! After a turn finishes, [`evaluate`] sends the objective and the agent's
-//! final summary to a separate model request that has no tools and no
-//! conversation history. A "reached" verdict ends the loop; otherwise the app
-//! restates the objective and starts another turn.
+//! final summary to a separate request with no conversation history and only
+//! the two verdict tools. A pass ends the loop; a failure prompts another
+//! turn unless the previous turn used no tools, in which case the goal pauses.
 
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolCall, ToolSpec, Usage};
 
-const MAX_SUMMARY_CHARS: usize = 12_000;
+const MAX_SUMMARY_BYTES: usize = 12_000;
 const GOAL_PASS_TOOL: &str = "goal_pass";
 const GOAL_FAIL_TOOL: &str = "goal_fail";
 
@@ -171,7 +171,7 @@ pub fn evaluate(
     objective: &str,
     summary: &str,
 ) -> Result<Evaluation> {
-    let summary = truncate(summary.trim(), MAX_SUMMARY_CHARS);
+    let summary = truncate(summary.trim(), MAX_SUMMARY_BYTES);
     let prompt = format!(
         "<goal>\n{objective}\n</goal>\n\n<agent-summary>\n{}\n</agent-summary>",
         if summary.is_empty() {

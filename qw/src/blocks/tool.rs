@@ -29,12 +29,11 @@ impl ChatBlock for ToolBlock<'_> {
 
     fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        let mut hide_success = false;
         if self.name == "agent" || self.name == "bash_background" {
-            let (title, display) = if self.name == "agent" {
-                (">", agent_display(self.arguments))
-            } else {
-                ("&", background_display(self.arguments))
-            };
+            let title = if self.name == "agent" { ">" } else { "&" };
+            let display = action_display(self.name, self.arguments);
+            hide_success = display.action.as_deref() != Some("list");
             let details = match (&display.action, &display.target) {
                 (Some(action), Some(target)) if !target.is_empty() => {
                     format!("{action} {target}")
@@ -87,15 +86,8 @@ impl ChatBlock for ToolBlock<'_> {
                 Style::default().fg(theme.fg_light),
             )));
         }
-        let succeeds_hidden = match self.name {
-            "agent" => agent_display(self.arguments).action.as_deref() != Some("list"),
-            "bash_background" => {
-                background_display(self.arguments).action.as_deref() != Some("list")
-            }
-            _ => false,
-        };
         let show_result =
-            show_tool_content && !self.result.is_empty() && !(succeeds_hidden && !self.is_error);
+            show_tool_content && !self.result.is_empty() && (!hide_success || self.is_error);
         if show_result {
             let output = self.result.trim_end_matches(['\n', '\r']);
             let output_lines = output.split('\n').collect::<Vec<_>>();
@@ -117,14 +109,16 @@ impl ChatBlock for ToolBlock<'_> {
     }
 
     fn counter(&self) -> Option<String> {
-        if self.name == "agent" && agent_display(self.arguments).action.as_deref() != Some("wait") {
-            return None;
-        }
-        if self.name == "bash_background"
-            && background_display(self.arguments).action.as_deref() != Some("await")
-        {
-            return None;
-        }
+        let args = serde_json::from_str::<serde_json::Value>(self.arguments).unwrap_or_default();
+        let budget = match self.name {
+            "agent" if args["action"] != "wait" => return None,
+            "bash_background" if args["action"] != "await" => return None,
+            "agent" | "bash_background" => timeout_ms(&args),
+            _ => args["timeout"]
+                .as_f64()
+                .filter(|seconds| *seconds > 0.0)
+                .or_else(|| timeout_ms(&args)),
+        };
         if self.timing.current.is_zero()
             && self.timing.total.is_zero()
             && !self.is_error
@@ -132,12 +126,14 @@ impl ChatBlock for ToolBlock<'_> {
         {
             return Some("pending".to_owned());
         }
-        if tool_budget_seconds(self.arguments).is_none()
-            && self.timing.current < Duration::from_millis(250)
-        {
+        if budget.is_none() && self.timing.current < Duration::from_millis(250) {
             return None;
         }
-        Some(format_tool_timing(self.timing, self.arguments))
+        let elapsed = format_duration(self.timing.current);
+        Some(match budget {
+            Some(timeout) => format!("{elapsed}/{timeout}s"),
+            None => elapsed,
+        })
     }
 
     fn single_line(&self, index: usize, show_tool_content: bool) -> bool {
@@ -145,85 +141,33 @@ impl ChatBlock for ToolBlock<'_> {
     }
 }
 
-struct AgentDisplay {
+struct ActionDisplay {
     action: Option<String>,
     target: Option<String>,
     message: Option<String>,
 }
 
-fn agent_display(arguments: &str) -> AgentDisplay {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return AgentDisplay {
-            action: None,
-            target: None,
-            message: None,
-        };
+fn action_display(name: &str, arguments: &str) -> ActionDisplay {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+    let action = value["action"].as_str();
+    let field = |key: &str| {
+        value[key]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     };
-    let Some(value) = value.as_object() else {
-        return AgentDisplay {
-            action: None,
-            target: None,
-            message: None,
-        };
+    let (target, message) = match (name, action) {
+        ("agent", Some("spawn")) => (field("task_name"), field("message")),
+        ("agent", Some("message")) => (field("target"), field("message")),
+        ("agent", Some("stop")) => (field("target"), None),
+        ("agent", Some("list")) => (field("path_prefix"), None),
+        ("bash_background", Some("run")) => (field("handle"), field("command")),
+        ("bash_background", Some("list")) => (field("handle_prefix"), None),
+        ("bash_background", Some("await" | "stop" | "output")) => (field("handle"), None),
+        _ => (None, None),
     };
-    let action = value
-        .get("action")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let target = match action.as_deref() {
-        Some("spawn") => value.get("task_name"),
-        Some("message") | Some("stop") => value.get("target"),
-        Some("list") => value.get("path_prefix"),
-        _ => None,
-    }
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_owned);
-    let message = value
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_owned);
-    AgentDisplay {
-        action,
-        target,
-        message,
-    }
-}
-
-fn background_display(arguments: &str) -> AgentDisplay {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return AgentDisplay {
-            action: None,
-            target: None,
-            message: None,
-        };
-    };
-    let Some(value) = value.as_object() else {
-        return AgentDisplay {
-            action: None,
-            target: None,
-            message: None,
-        };
-    };
-    let action = value
-        .get("action")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let target = match action.as_deref() {
-        Some("run") => value.get("handle"),
-        Some("list") => value.get("handle_prefix"),
-        Some("await") | Some("stop") | Some("output") => value.get("handle"),
-        _ => None,
-    }
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_owned);
-    let message = value
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .filter(|command| !command.is_empty())
-        .map(str::to_owned);
-    AgentDisplay {
-        action,
+    ActionDisplay {
+        action: action.map(str::to_owned),
         target,
         message,
     }
@@ -238,23 +182,9 @@ fn bash_command(arguments: &str) -> String {
     command.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn tool_budget_seconds(arguments: &str) -> Option<f64> {
-    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    value["timeout"]
+fn timeout_ms(value: &serde_json::Value) -> Option<f64> {
+    value["timeout_ms"]
         .as_f64()
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        .or_else(|| {
-            value["timeout_ms"]
-                .as_f64()
-                .filter(|milliseconds| milliseconds.is_finite() && *milliseconds > 0.0)
-                .map(|milliseconds| milliseconds / 1_000.0)
-        })
-}
-
-fn format_tool_timing(timing: Timing, arguments: &str) -> String {
-    let elapsed = format_duration(timing.current);
-    match tool_budget_seconds(arguments) {
-        Some(timeout) => format!("{elapsed}/{timeout}s"),
-        None => elapsed,
-    }
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| ms / 1_000.0)
 }

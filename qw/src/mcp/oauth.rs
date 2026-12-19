@@ -321,15 +321,8 @@ fn store_key(name: &str, server_url: &str) -> (String, String) {
     (format!("{}|{legacy}", mcp_namespace(name)), legacy)
 }
 
-fn read_states(path: &Path) -> BTreeMap<String, StoredState> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if text.trim().is_empty() {
-        return BTreeMap::new();
-    }
-    serde_json::from_str(text).unwrap_or_default()
+fn read_states(path: &Path) -> Result<BTreeMap<String, StoredState>> {
+    crate::storage::read_json_or_default(path)
 }
 
 fn write_states(path: &Path, states: &BTreeMap<String, StoredState>) -> Result<()> {
@@ -358,7 +351,7 @@ fn write_states(path: &Path, states: &BTreeMap<String, StoredState>) -> Result<(
 
 fn load_state(data_dir: &Path, name: &str, server_url: &str) -> StoredState {
     let _guard = store_lock();
-    let states = read_states(&auth_file(data_dir));
+    let states = read_states(&auth_file(data_dir)).unwrap_or_default();
     let (key, legacy) = store_key(name, server_url);
     states
         .get(&key)
@@ -375,7 +368,7 @@ fn modify_state(
 ) -> Result<()> {
     let _guard = store_lock();
     let path = auth_file(data_dir);
-    let mut states = read_states(&path);
+    let mut states = read_states(&path)?;
     let (key, legacy) = store_key(name, server_url);
     let mut state = states
         .remove(&key)
@@ -390,7 +383,7 @@ fn modify_state(
 pub fn remove_credentials(data_dir: &Path, name: &str, server_url: &str) -> Result<bool> {
     let _guard = store_lock();
     let path = auth_file(data_dir);
-    let mut states = read_states(&path);
+    let mut states = read_states(&path)?;
     let (key, legacy) = store_key(name, server_url);
     let removed = states.remove(&key).is_some() | states.remove(&legacy).is_some();
     if removed {
@@ -1778,6 +1771,15 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_oauth_state_is_not_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = auth_file(directory.path());
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(modify_state(directory.path(), "test", "https://example.com", |_| {}).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+    }
 
     #[test]
     fn parses_www_authenticate_challenge() {

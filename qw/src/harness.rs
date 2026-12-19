@@ -36,7 +36,7 @@ impl SessionState {
     }
 }
 
-/// Single-cell rotating quadrant frames; they stay inside the reserved column.
+/// Single-cell rising and falling bar frames; they stay inside the reserved column.
 pub const SPINNER_FRAMES: [&str; 10] = ["▇", "▆", "▅", "▄", "▃", "▁", "▃", "▄", "▅", "▆"];
 
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct Status {
     pub tokens_per_second: f64,
     pub directory: String,
     pub context_used: u64,
+    pub context_estimated: bool,
     pub context_limit: u64,
     pub cost_usd: f64,
     pub input_tokens: u64,
@@ -70,6 +71,7 @@ impl Status {
             tokens_per_second: 0.0,
             directory,
             context_used: 0,
+            context_estimated: false,
             context_limit: 0,
             cost_usd: 0.0,
             input_tokens: 0,
@@ -94,7 +96,16 @@ impl Status {
     }
 
     pub fn formatted_context_limit(&self) -> String {
-        format_context_size(self.context_limit)
+        // Keep common window sizes (e.g. 128k and 272k) exact so the
+        // displayed denominator agrees with the percentage.
+        if self.context_limit >= 1_000
+            && self.context_limit.is_multiple_of(1_000)
+            && !self.context_limit.is_multiple_of(1_000_000)
+        {
+            format!("{}k", self.context_limit / 1_000)
+        } else {
+            format_context_size(self.context_limit)
+        }
     }
 }
 
@@ -228,6 +239,7 @@ pub enum StreamUpdate {
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
     Usage(u64),
+    Context { tokens: u64, estimated: bool },
     QueueDelivered(QueueKind, String),
 }
 
@@ -239,6 +251,7 @@ pub struct RunMetrics {
     pub cache_write_tokens: u64,
     /// Context size of the final model request, not the sum over tool rounds.
     pub context_tokens: u64,
+    pub context_estimated: bool,
     /// Prompt tokens of the final model request, for cache accounting.
     pub context_prompt_tokens: u64,
     pub context_cache_read_tokens: u64,
@@ -334,6 +347,7 @@ struct LiveRun {
     items: Vec<ChatItem>,
     usage: providers::Usage,
     last_usage: providers::Usage,
+    last_context: u64,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -346,6 +360,7 @@ enum LiveEvent {
     ToolOutput { id: String, delta: String },
     ToolComplete(ChatItem),
     Usage(u64),
+    Context { tokens: u64, estimated: bool },
     QueueDelivered(QueueKind, String),
     Done(LiveRun, Duration, ModelChoice),
 }
@@ -405,6 +420,7 @@ impl Harness for LiveHarness {
             let mut items = Vec::new();
             let mut usage = providers::Usage::default();
             let mut last_usage = providers::Usage::default();
+            let mut last_context = 0;
             let root_hub = subagents.clone();
             let (mut tools, request_system_prompt, _root_guard) = match subagents {
                 Some(hub) => {
@@ -491,8 +507,22 @@ impl Harness for LiveHarness {
                         if worker_cancellation.load(Ordering::Relaxed) {
                             return;
                         }
-                        let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
                         last_usage = completion.usage;
+                        let estimated = !last_usage.has_context();
+                        last_context = if estimated {
+                            estimate_context(
+                                &request_system_prompt,
+                                &messages,
+                                &specifications,
+                                &completion,
+                            )
+                        } else {
+                            last_usage.context_tokens()
+                        };
+                        let _ = sender.send(LiveEvent::Context {
+                            tokens: last_context,
+                            estimated,
+                        });
                         usage.input_tokens = usage
                             .input_tokens
                             .saturating_add(completion.usage.input_tokens);
@@ -506,6 +536,7 @@ impl Harness for LiveHarness {
                             .cache_write_tokens
                             .saturating_add(completion.usage.cache_write_tokens);
                         if completion.tool_calls.is_empty() {
+                            let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
                             // The agent would stop here. Steering wins; otherwise
                             // take exactly one follow-up and let it run.
                             let queued = queue_state.lock().unwrap().take_stop_messages_or_seal();
@@ -527,6 +558,7 @@ impl Harness for LiveHarness {
                                         items,
                                         usage,
                                         last_usage,
+                                        last_context,
                                     },
                                     elapsed,
                                     model,
@@ -561,6 +593,9 @@ impl Harness for LiveHarness {
                                 timing: Timing::new(0, 0),
                             }));
                         }
+                        // The UI estimates argument tokens when a tool is queued.
+                        // Correct this round only after all estimates have arrived.
+                        let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
                         {
                             let output_sender = Arc::new(Mutex::new(sender.clone()));
                             let start_hub = root_hub.clone();
@@ -659,6 +694,7 @@ impl Harness for LiveHarness {
                                 items,
                                 usage,
                                 last_usage,
+                                last_context,
                             },
                             elapsed,
                             model,
@@ -687,6 +723,9 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::ToolOutput { id, delta }) => Some(StreamUpdate::ToolOutput { id, delta }),
             Ok(LiveEvent::ToolComplete(item)) => Some(StreamUpdate::ToolComplete(item)),
             Ok(LiveEvent::Usage(tokens)) => Some(StreamUpdate::Usage(tokens)),
+            Ok(LiveEvent::Context { tokens, estimated }) => {
+                Some(StreamUpdate::Context { tokens, estimated })
+            }
             Ok(LiveEvent::QueueDelivered(kind, text)) => {
                 Some(StreamUpdate::QueueDelivered(kind, text))
             }
@@ -709,6 +748,7 @@ impl Harness for LiveHarness {
                         }],
                         usage: providers::Usage::default(),
                         last_usage: providers::Usage::default(),
+                        last_context: 0,
                     },
                     Duration::ZERO,
                     None,
@@ -736,10 +776,9 @@ impl Harness for LiveHarness {
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
-                context_tokens: run.last_usage.context_tokens(),
-                context_prompt_tokens: run.last_usage.input_tokens
-                    + run.last_usage.cache_read_tokens
-                    + run.last_usage.cache_write_tokens,
+                context_tokens: run.last_context,
+                context_estimated: !run.last_usage.has_context(),
+                context_prompt_tokens: run.last_usage.prompt_tokens(),
                 context_cache_read_tokens: run.last_usage.cache_read_tokens,
                 context_cache_write_tokens: run.last_usage.cache_write_tokens,
                 elapsed,
@@ -791,6 +830,44 @@ impl LiveHarness {
         };
         queue.lock().unwrap().enqueue(kind, prompt.to_owned())
     }
+}
+
+/// Fallback for endpoints that omit prompt usage. Count only the projected
+/// model conversation, never UI notices or base64-encoded image strings.
+/// Estimates are for context display and compaction, not billing.
+fn estimate_context(
+    system: &str,
+    messages: &[ChatMessage],
+    tools: &[providers::ToolSpec],
+    completion: &providers::Completion,
+) -> u64 {
+    let call_chars = |calls: &[providers::ToolCall]| {
+        calls
+            .iter()
+            .map(|call| call.name.chars().count() + call.arguments.chars().count())
+            .sum::<usize>()
+    };
+    let mut chars = system.chars().count();
+    for message in messages {
+        chars += message.content.chars().count()
+            + message.thinking.chars().count()
+            + call_chars(&message.tool_calls)
+            + message.images.len() * crate::images::ESTIMATED_IMAGE_CHARS;
+    }
+    for tool in tools {
+        chars += tool.name.chars().count()
+            + tool.description.chars().count()
+            + tool.parameters.to_string().chars().count();
+    }
+    let output = if completion.usage.output_tokens > 0 {
+        completion.usage.output_tokens
+    } else {
+        let chars = completion.text.chars().count()
+            + completion.thinking.chars().count()
+            + call_chars(&completion.tool_calls);
+        (chars as u64).div_ceil(4)
+    };
+    (chars as u64).div_ceil(4).saturating_add(output)
 }
 
 fn provider_error_item(error: &anyhow::Error) -> ChatItem {

@@ -397,7 +397,7 @@ impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text).context("invalid TOML")?;
         match shell_words::split(&config.general.editor) {
-            Ok(parts) if !parts.is_empty() => Ok(config),
+            Ok(parts) if parts.first().is_some_and(|name| !name.trim().is_empty()) => Ok(config),
             Ok(_) => anyhow::bail!("editor must not be empty"),
             Err(error) => anyhow::bail!("invalid editor command: {error}"),
         }
@@ -639,6 +639,7 @@ mod tests {
         assert!(Config::from_toml("[theme]\nunknown = true\n").is_err());
         assert!(Config::from_toml("[syntax.default]\nunknown = \"#000000\"\n").is_err());
         assert!(Config::from_toml("[syntax.languages.rust]\nunknown = \"#000000\"\n").is_err());
+        assert!(Config::from_toml("[general]\neditor = \"'' -nw\"").is_err());
         assert!(Config::from_toml("[general]\neditor = \"\"").is_err());
         assert!(Config::from_toml("[general]\neditor = \"'unclosed\"").is_err());
     }

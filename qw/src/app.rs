@@ -794,6 +794,10 @@ impl App {
                         self.status.state = SessionState::Working;
                     }
                 }
+                StreamUpdate::Context { tokens, estimated } => {
+                    self.status.context_used = tokens;
+                    self.status.context_estimated = estimated;
+                }
                 StreamUpdate::Usage(tokens) => {
                     let now = Instant::now();
                     self.tps.finish_message(tokens, now);
@@ -834,7 +838,10 @@ impl App {
             };
             self.follow_bottom();
             self.maybe_compact();
-            if assistant_replied && self.goal.is_active() {
+            if assistant_replied
+                && self.goal.is_active()
+                && self.goal_pending_continuation.is_none()
+            {
                 self.goal_pending_eval = true;
             }
         }
@@ -888,13 +895,14 @@ impl App {
             .chain(queued)
             .collect::<HashSet<_>>();
         self.live_tools.clear();
-        for index in 0..self.chat.len() {
-            let Some(ChatItem::ToolCall { id, .. }) = self.chat.get(index) else {
-                continue;
-            };
-            if !running.contains(id) {
-                continue;
-            }
+        // Providers may reuse call IDs in later rounds. Only the most recent
+        // occurrence of each active ID belongs to the interrupted batch.
+        let mut indices = running
+            .iter()
+            .filter_map(|id| self.tool_index(id))
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        for index in indices {
             let Some(tool) = self.chat.get(index).cloned() else {
                 continue;
             };
@@ -908,6 +916,12 @@ impl App {
             }
             self.chat.replace_at(index, tool);
         }
+    }
+
+    fn tool_index(&self, id: &str) -> Option<usize> {
+        self.chat.iter().rposition(
+            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id),
+        )
     }
 
     fn queue_live_tool(&mut self, item: ChatItem) {
@@ -930,12 +944,8 @@ impl App {
     fn start_live_tool(&mut self, item: ChatItem) {
         self.finish_streaming();
         if let ChatItem::ToolCall { id, .. } = &item
-            && !id.is_empty()
-            && self.chat.iter().any(
-                |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
-            )
+            && self.queued_tools.remove(id)
         {
-            self.queued_tools.remove(id);
             self.live_tools.insert(id.clone(), Instant::now());
             return;
         }
@@ -956,9 +966,7 @@ impl App {
 
     fn tick_live_tool(&mut self) {
         for (id, started) in &self.live_tools {
-            let Some(index) = self.chat.iter().rposition(
-                |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == id),
-            ) else {
+            let Some(index) = self.tool_index(id) else {
                 continue;
             };
             let elapsed = started.elapsed();
@@ -971,9 +979,7 @@ impl App {
     }
 
     fn update_live_tool(&mut self, live_id: &str, delta: &str) {
-        let Some(index) = self.chat.iter().rposition(
-            |item| matches!(item, ChatItem::ToolCall { id: current, .. } if current == live_id),
-        ) else {
+        let Some(index) = self.tool_index(live_id) else {
             return;
         };
         let elapsed = self.live_tools.get(live_id).map(Instant::elapsed);
@@ -994,11 +1000,11 @@ impl App {
             self.push_chat(item);
             return;
         };
-        self.live_tools.remove(id);
-        self.queued_tools.remove(id);
-        if let Some(index) = self.chat.iter().position(
-            |existing| matches!(existing, ChatItem::ToolCall { id: current, .. } if current == id),
-        ) {
+        let was_running = self.live_tools.remove(id).is_some();
+        let was_queued = self.queued_tools.remove(id);
+        if (was_running || was_queued)
+            && let Some(index) = self.tool_index(id)
+        {
             if let Err(error) = self.session.append_message(item.clone()) {
                 self.chat.push(ChatItem::Error {
                     source: "session".into(),
@@ -1805,6 +1811,7 @@ impl App {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 0,
+                context_estimated: false,
                 context_prompt_tokens: 0,
                 context_cache_read_tokens: 0,
                 context_cache_write_tokens: 0,
@@ -1999,7 +2006,7 @@ impl App {
                 prompt_tokens,
                 reported,
             });
-        self.status.context_used = self.session.context_tokens();
+        (self.status.context_used, self.status.context_estimated) = self.session.context_usage();
         self.steer_queue.clear();
         self.follow_up_queue.clear();
         self.tps.reset();
@@ -2365,12 +2372,9 @@ impl App {
         });
     }
 
-    /// Start a goal turn when the app is idle, or defer it until compaction ends.
+    /// Defer the objective until the current turn or compaction finishes.
     fn start_goal_work(&mut self, prompt: String) {
-        if self.harness.is_running() {
-            return;
-        }
-        if self.compaction.is_some() {
+        if !self.goal_idle() {
             self.goal_pending_continuation = Some(prompt);
             return;
         }
@@ -2480,6 +2484,7 @@ impl App {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 0,
+            context_estimated: false,
             context_prompt_tokens: 0,
             context_cache_read_tokens: 0,
             context_cache_write_tokens: 0,
@@ -2746,6 +2751,7 @@ impl App {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     context_tokens: 0,
+                    context_estimated: false,
                     context_prompt_tokens: 0,
                     context_cache_read_tokens: 0,
                     context_cache_write_tokens: 0,
@@ -2835,6 +2841,7 @@ impl App {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 context_tokens: 0,
+                context_estimated: false,
                 context_prompt_tokens: 0,
                 context_cache_read_tokens: 0,
                 context_cache_write_tokens: 0,
@@ -2894,6 +2901,7 @@ impl App {
             return;
         }
         self.status.context_used = metrics.context_tokens;
+        self.status.context_estimated = metrics.context_estimated;
         self.status.cost_usd = (self.status.cost_usd + metrics.cost_usd).max(0.0);
         self.status.input_tokens += metrics.input_tokens;
         self.status.output_tokens += metrics.output_tokens;
@@ -2909,23 +2917,9 @@ impl App {
 
         // Cache accounting uses the final request, not the run total across
         // tool rounds, so earlier rounds do not inflate the baseline.
-        let (prompt_tokens, cache_read_last, cache_write_last) =
-            if metrics.context_prompt_tokens > 0 {
-                (
-                    metrics.context_prompt_tokens,
-                    metrics.context_cache_read_tokens,
-                    metrics.context_cache_write_tokens,
-                )
-            } else {
-                (
-                    metrics
-                        .input_tokens
-                        .saturating_add(metrics.cache_read_tokens)
-                        .saturating_add(metrics.cache_write_tokens),
-                    metrics.cache_read_tokens,
-                    metrics.cache_write_tokens,
-                )
-            };
+        let prompt_tokens = metrics.context_prompt_tokens;
+        let cache_read_last = metrics.context_cache_read_tokens;
+        let cache_write_last = metrics.context_cache_write_tokens;
         self.status.cache_hit_rate =
             (prompt_tokens > 0).then(|| cache_read_last as f64 / prompt_tokens as f64 * 100.0);
 
@@ -2950,7 +2944,7 @@ impl App {
                 self.status.cache_missed_cost += missed_cost;
             }
         }
-        self.cache_baseline = Some(CacheBaseline {
+        self.cache_baseline = (prompt_tokens > 0).then_some(CacheBaseline {
             prompt_tokens,
             reported: cache_read_last + cache_write_last > 0
                 || self
@@ -2964,6 +2958,7 @@ impl App {
             cache_read_tokens: metrics.cache_read_tokens,
             cache_write_tokens: metrics.cache_write_tokens,
             context_tokens: metrics.context_tokens,
+            context_estimated: metrics.context_estimated,
             context_prompt_tokens: prompt_tokens,
             context_cache_read_tokens: cache_read_last,
             context_cache_write_tokens: cache_write_last,
@@ -6538,6 +6533,7 @@ mod tests {
             cache_read_tokens: 2_000,
             cache_write_tokens: 0,
             context_tokens: 2_010,
+            context_estimated: false,
             context_prompt_tokens: 2_000,
             context_cache_read_tokens: 2_000,
             context_cache_write_tokens: 0,
@@ -6552,6 +6548,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             context_tokens: 2_010,
+            context_estimated: false,
             context_prompt_tokens: 2_000,
             context_cache_read_tokens: 0,
             context_cache_write_tokens: 0,
@@ -6598,6 +6595,7 @@ mod tests {
             cache_read_tokens: 270_000,
             cache_write_tokens: 0,
             context_tokens: 100_400,
+            context_estimated: false,
             context_prompt_tokens: 100_000,
             context_cache_read_tokens: 90_000,
             context_cache_write_tokens: 0,
@@ -6615,6 +6613,7 @@ mod tests {
             cache_read_tokens: 100_000,
             cache_write_tokens: 0,
             context_tokens: 102_100,
+            context_estimated: false,
             context_prompt_tokens: 102_000,
             context_cache_read_tokens: 100_000,
             context_cache_write_tokens: 0,
@@ -6644,6 +6643,7 @@ mod tests {
                     cache_read_tokens: 20,
                     cache_write_tokens: 10,
                     context_tokens: 180,
+                    context_estimated: false,
                     context_prompt_tokens: 130,
                     context_cache_read_tokens: 20,
                     context_cache_write_tokens: 10,
@@ -6687,6 +6687,102 @@ mod tests {
     }
 
     #[test]
+    fn gpt_context_updates_during_tools_and_estimates_missing_final_usage() {
+        use crate::test_http::{read_request, respond_sse};
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        // Hold the final response so we can check the live per-round count.
+        let (release, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut stream)["stream"], true);
+            respond_sse(
+                &mut stream,
+                &[json!({"type":"response.completed","response":{
+                    "usage":{"input_tokens":130000,"input_tokens_details":{"cached_tokens":120000},"output_tokens":6000},
+                    "output":[{"type":"function_call","call_id":"run","name":"bash","arguments":r#"{"command":"printf hello"}"#}]
+                }})],
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            respond_sse(
+                &mut stream,
+                &[json!({"type":"response.done","response":{"output_text":"done"}})],
+            );
+        });
+        std::fs::write(
+            data.join("auth.json"),
+            r#"{"providers":{"openai-plan":{"api_key":"test","updated_at":0}}}"#,
+        )
+        .unwrap();
+        let mut model = providers::all()
+            .into_iter()
+            .find(|p| p.id() == "openai-plan")
+            .unwrap()
+            .parse_models(
+                r#"{"models":[{"slug":"gpt-test","context_window":272000}]}"#,
+                "",
+            )
+            .unwrap()
+            .remove(0);
+        model.apis.insert("responses".into(), endpoint.clone());
+        providers::save_cache(
+            data,
+            &providers::CachedCatalog {
+                provider: "openai-plan".into(),
+                endpoint,
+                fetched_at: 1,
+                models: vec![model],
+            },
+        )
+        .unwrap();
+        let mut app = App::with_harness(
+            "test".into(),
+            Box::new(crate::harness::LiveHarness::default()),
+        );
+        app.provider_data_dir = data.to_owned();
+        let mut session = SessionManager::new(data, Some(data), true);
+        session
+            .append_model_change("openai-plan", "gpt-test")
+            .unwrap();
+        app.install_session(session);
+        app.editor.set_text("inspect");
+        app.submit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.status.context_used == 0 && app.harness.is_running() {
+            app.poll_harness();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.status.context_percent(), 50.0);
+        assert!(!app.status.context_estimated);
+        assert!(app.harness.is_running());
+        release.send(()).unwrap();
+        while app.harness.is_running() {
+            app.poll_harness();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        let estimate = app.status.context_used;
+        assert!(estimate > 0 && estimate < 136_000);
+        assert!(app.status.context_estimated);
+        assert_eq!(app.status.input_tokens, 10_000);
+        assert_eq!(app.status.cache_read_tokens, 120_000);
+        assert_eq!(app.status.output_tokens, 6_000);
+        assert_eq!(app.status.cache_hit_rate, None);
+        let reopened = SessionManager::open(app.session.file().unwrap(), Some(data)).unwrap();
+        assert_eq!(reopened.context_usage(), (estimate, true));
+        assert_eq!(reopened.cache_baseline(), None);
+        assert_eq!(reopened.cache_hit_rate(), None);
+    }
+
+    #[test]
     fn context_usage_tracks_one_request_not_the_run_total() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -6700,6 +6796,7 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     context_tokens: 30_000,
+                    context_estimated: false,
                     context_prompt_tokens: 30_000,
                     context_cache_read_tokens: 0,
                     context_cache_write_tokens: 0,
@@ -7824,6 +7921,33 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn reused_tool_ids_never_replace_or_abort_earlier_results() {
+        let tool = |result: &str| ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_0".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            result: result.into(),
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let mut app = App::new("qw".into());
+        app.push_chat(tool("first"));
+        app.queue_live_tool(tool(""));
+        app.start_live_tool(tool(""));
+        app.complete_live_tool(tool("second"));
+        app.start_live_tool(tool(""));
+        app.abort_live_tools();
+        assert_eq!(app.chat.len(), 3);
+        assert_eq!(app.chat[0], tool("first"));
+        assert_eq!(app.chat[1], tool("second"));
+        assert!(matches!(
+            app.chat[2],
+            ChatItem::ToolCall { is_error: true, .. }
+        ));
+    }
+
+    #[test]
     fn concurrent_live_tools_tick_and_complete_independently() {
         let tool = |id: &str| ChatItem::ToolCall {
             images: Vec::new(),
@@ -8235,6 +8359,22 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_goal_set_during_another_turn_starts_when_idle() {
+        let mut app = goal_test_app();
+        app.dispatch_prompt("unrelated turn");
+        app.set_goal("new objective");
+        app.poll_goal();
+        assert!(app.goal_pending_continuation.is_some());
+        app.harness.cancel();
+        app.poll_goal();
+        assert!(app.harness.is_running());
+        assert!(app.goal_pending_continuation.is_none());
+        assert!(
+            matches!(app.chat.last(), Some(ChatItem::Context(text)) if text.contains("new objective"))
+        );
+    }
+
+    #[test]
     fn setting_a_goal_activates_goal_mode_and_starts_a_turn() {
         let mut app = goal_test_app();
         app.set_goal("fix the failing test");
@@ -8570,6 +8710,7 @@ for line in sys.stdin:
                 cache_read_tokens: 20,
                 cache_write_tokens: 10,
                 context_tokens: 180,
+                context_estimated: false,
                 context_prompt_tokens: 130,
                 context_cache_read_tokens: 20,
                 context_cache_write_tokens: 10,

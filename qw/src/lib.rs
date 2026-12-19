@@ -20,8 +20,11 @@ pub mod processes;
 pub mod providers;
 pub mod runtime;
 pub mod session;
+mod storage;
 pub mod subagents;
 pub mod system_prompt;
+#[cfg(test)]
+mod test_http;
 pub mod theme;
 pub mod tools;
 pub mod tps;
