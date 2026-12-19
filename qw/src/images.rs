@@ -49,7 +49,7 @@ impl ImageBlock {
     }
 
     pub fn expected_bytes(&self) -> usize {
-        self.data.len() * 3 / 4
+        self.data.trim_end_matches('=').len() * 3 / 4
     }
 }
 
@@ -57,7 +57,7 @@ impl ImageBlock {
 pub struct ResizeOptions {
     pub max_width: u32,
     pub max_height: u32,
-    /// Maximum base64-encoded payload size.
+    /// Exclusive upper bound on the base64-encoded payload size.
     pub max_bytes: usize,
     /// Maximum JPEG quality to try when re-encoding.
     pub jpeg_quality: u8,
@@ -206,6 +206,8 @@ pub fn process_image(
     auto_resize: bool,
     options: ResizeOptions,
 ) -> Result<ProcessedImage, ProcessImageError> {
+    // An MCP server or clipboard may supply a stale or generic MIME type.
+    let mime_type = detect_mime(bytes).unwrap_or(mime_type);
     let normalized_mime = normalize_mime(mime_type);
     let image = decode(bytes).ok_or_else(|| {
         if normalized_mime.is_some() {
@@ -363,20 +365,33 @@ pub fn process_file(
 }
 
 pub fn normalize_tool_images(images: Vec<ImageBlock>, auto_resize: bool) -> Vec<ImageBlock> {
+    normalize_tool_images_with_hints(images, auto_resize, &mut Vec::new())
+}
+
+pub(crate) fn normalize_tool_images_with_hints(
+    images: Vec<ImageBlock>,
+    auto_resize: bool,
+    hints: &mut Vec<String>,
+) -> Vec<ImageBlock> {
     let mut normalized = Vec::with_capacity(images.len());
     for image in images {
-        let Ok(bytes) = BASE64.decode(image.data.as_bytes()) else {
-            normalized.push(image);
-            continue;
-        };
-        match process_image(
-            &bytes,
-            &image.mime_type,
-            auto_resize,
-            ResizeOptions::default(),
-        ) {
-            Ok(processed) => normalized.push(processed.block()),
-            Err(_) => normalized.push(image),
+        let result = BASE64
+            .decode(image.data.as_bytes())
+            .map_err(|_| ProcessImageError::Undecodable)
+            .and_then(|bytes| {
+                process_image(
+                    &bytes,
+                    &image.mime_type,
+                    auto_resize,
+                    ResizeOptions::default(),
+                )
+            });
+        match result {
+            Ok(processed) => {
+                hints.extend(processed.hints_with_dimensions());
+                normalized.push(ImageBlock::new(processed.mime_type, processed.data));
+            }
+            Err(error) => hints.push(error.message()),
         }
     }
     normalized
@@ -446,14 +461,23 @@ pub fn inferred_input_modalities(provider: &str, id: &str) -> Vec<String> {
     }
 }
 
-/// Extract existing image file references from prompt text. `@path` mentions
-/// and bare paths to image files are recognized; processing failures become
-/// text hints appended by the caller.
+#[derive(Debug, Default)]
 pub struct PromptImages {
     pub images: Vec<ImageBlock>,
     pub hints: Vec<String>,
 }
 
+impl PromptImages {
+    pub(crate) fn into_prompt(self, mut text: String) -> (String, Vec<ImageBlock>) {
+        if !self.hints.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&self.hints.join("\n"));
+        }
+        (text, self.images)
+    }
+}
+
+/// Extract `@path` mentions and bare image paths. Processing failures become text hints.
 pub fn extract_prompt_images(text: &str, cwd: &Path) -> PromptImages {
     use std::collections::HashSet;
     let mut images = Vec::new();
@@ -503,15 +527,37 @@ pub fn extract_prompt_images(text: &str, cwd: &Path) -> PromptImages {
         };
         match process_image(&bytes, mime, true, ResizeOptions::default()) {
             Ok(processed) => {
-                for hint in processed.hints_with_dimensions() {
-                    hints.push(hint);
-                }
-                images.push(processed.block());
+                hints.extend(processed.hints_with_dimensions());
+                images.push(ImageBlock::new(processed.mime_type, processed.data));
             }
             Err(error) => hints.push(error.message()),
         }
     }
     PromptImages { images, hints }
+}
+
+/// Keep the clipboard image available for later submission and history edits.
+/// `tempfile` creates a private file exclusively, even in a shared temp directory.
+pub(crate) fn save_clipboard_image(
+    bytes: &[u8],
+    mime_type: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+
+    let suffix = match detect_mime(bytes).unwrap_or(mime_type) {
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/bmp" => ".bmp",
+        _ => ".png",
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix("qw-clipboard-")
+        .suffix(suffix)
+        .tempfile()?;
+    file.write_all(bytes)?;
+    let (_, path) = file.keep()?;
+    Ok(path)
 }
 
 /// Read an image (or file paths / text) from the system clipboard for Ctrl+V.
@@ -655,6 +701,28 @@ mod tests {
             let [red, green, blue, _] = state.to_be_bytes();
             image::Rgba([red, green, blue, alpha])
         }))
+    }
+
+    #[test]
+    fn clipboard_files_are_private_and_use_the_detected_format() {
+        let bytes = png_fixture(2, 2);
+        let path = save_clipboard_image(&bytes, "image/jpeg").unwrap();
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn image_byte_counts_exclude_base64_padding() {
+        for size in [1, 2, 3, 1024, 2048] {
+            let block = ImageBlock::new("image/png", BASE64.encode(vec![1; size]));
+            assert_eq!(block.expected_bytes(), size);
+        }
     }
 
     #[test]

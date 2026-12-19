@@ -16,6 +16,75 @@ use crate::providers::{self, ChatMessage, Completion, ModelChoice, RequestOption
 pub const RESERVE_TOKENS: u64 = 16_384;
 pub const KEEP_RECENT_TOKENS: u64 = 20_000;
 
+/// Token budget derived from the model's active and maximum context windows.
+///
+/// `active_window` is the model's normal working window (Codex's
+/// `context_window`) and drives automatic compaction. `max_window` is an
+/// optional hard ceiling (Codex's `max_context_window`): it clamps the active
+/// window when present, is used when no active window is exposed, and bounds
+/// how much history compaction may retain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionBudget {
+    pub active_window: u64,
+    pub max_window: Option<u64>,
+    pub reserve_tokens: u64,
+    pub trigger_tokens: u64,
+    pub keep_recent_tokens: u64,
+}
+
+impl CompactionBudget {
+    pub fn from_model(model: &ModelChoice) -> Option<Self> {
+        let active_window = model.active_context_window()?;
+        let max_window = model
+            .context_ceiling()
+            .map(|ceiling| ceiling.max(active_window));
+        Some(Self::from_windows(active_window, max_window))
+    }
+
+    pub fn from_window(context_window: u64) -> Option<Self> {
+        let context_window = (context_window > 0).then_some(context_window)?;
+        Some(Self::from_windows(context_window, None))
+    }
+
+    fn from_windows(active_window: u64, max_window: Option<u64>) -> Self {
+        // Small test or local-model windows should not be entirely consumed by
+        // a fixed reserve; leave at least three quarters usable.
+        let reserve_tokens = RESERVE_TOKENS.min(active_window / 4);
+        let trigger_tokens = active_window.saturating_sub(reserve_tokens);
+        // Keep recent history comfortably below the trigger so one compaction
+        // produces a meaningful reduction. Normal model windows retain the
+        // documented ~20k suffix.
+        let keep_cap = trigger_tokens / 2;
+        let keep_recent_tokens = KEEP_RECENT_TOKENS
+            .min(max_window.unwrap_or(active_window))
+            .min(keep_cap)
+            .max(u64::from(trigger_tokens > 0));
+        Self {
+            active_window,
+            max_window,
+            reserve_tokens,
+            trigger_tokens,
+            keep_recent_tokens,
+        }
+    }
+
+    /// Normal active-window threshold, evaluated only when a turn ends.
+    pub fn should_compact(&self, used_tokens: u64) -> bool {
+        used_tokens > self.trigger_tokens
+    }
+
+    /// Near-maximum threshold that may force compaction between tool rounds.
+    /// Codex treats 95% of the model window as available input capacity.
+    pub fn force_trigger_tokens(&self) -> u64 {
+        let ceiling = self.max_window.unwrap_or(self.active_window);
+        ceiling.saturating_mul(95) / 100
+    }
+
+    pub fn should_force_compact(&self, used_tokens: u64) -> bool {
+        used_tokens > self.force_trigger_tokens()
+    }
+}
+
 const MAX_SUMMARY_TOOL_RESULT_CHARS: usize = 2_000;
 
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = r#"You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
@@ -502,5 +571,67 @@ mod tests {
         let details = file_operations(Some(&previous), &messages, &[]);
         assert_eq!(details.read_files, ["old-read"]);
         assert_eq!(details.modified_files, ["old-edit", "same"]);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn model(context_window: Option<u64>, max_context_window: Option<u64>) -> ModelChoice {
+        ModelChoice {
+            provider: "openai-plan".into(),
+            provider_name: "OpenAI Plan".into(),
+            id: "gpt-test".into(),
+            name: "GPT Test".into(),
+            context_window,
+            max_context_window,
+            max_tokens: None,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            cache_read_cost: 0.0,
+            cache_write_cost: 0.0,
+            thinking_levels: Vec::new(),
+            default_thinking_level: String::new(),
+            apis: BTreeMap::new(),
+            input: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn budget_triggers_on_active_window_and_tracks_max_ceiling() {
+        let budget = CompactionBudget::from_model(&model(Some(272_000), Some(872_000))).unwrap();
+        assert_eq!(budget.active_window, 272_000);
+        assert_eq!(budget.max_window, Some(872_000));
+        assert_eq!(budget.reserve_tokens, RESERVE_TOKENS);
+        assert_eq!(budget.trigger_tokens, 272_000 - RESERVE_TOKENS);
+        assert_eq!(budget.keep_recent_tokens, KEEP_RECENT_TOKENS);
+        assert!(!budget.should_compact(255_616));
+        assert!(budget.should_compact(255_617));
+        assert_eq!(budget.force_trigger_tokens(), 828_400);
+        assert!(!budget.should_force_compact(828_400));
+        assert!(budget.should_force_compact(828_401));
+    }
+
+    #[test]
+    fn budget_falls_back_to_max_and_clamps_inconsistent_active_window() {
+        let max_only = CompactionBudget::from_model(&model(None, Some(500_000))).unwrap();
+        assert_eq!(max_only.active_window, 500_000);
+        assert_eq!(max_only.max_window, Some(500_000));
+        assert_eq!(max_only.trigger_tokens, 500_000 - RESERVE_TOKENS);
+
+        let clamped = CompactionBudget::from_model(&model(Some(900_000), Some(400_000))).unwrap();
+        assert_eq!(clamped.active_window, 400_000);
+        assert_eq!(clamped.max_window, Some(400_000));
+        assert_eq!(clamped.trigger_tokens, 400_000 - RESERVE_TOKENS);
+    }
+
+    #[test]
+    fn small_windows_scale_reserve_and_retained_suffix() {
+        let budget = CompactionBudget::from_model(&model(Some(4_000), Some(8_000))).unwrap();
+        assert_eq!(budget.reserve_tokens, 1_000);
+        assert_eq!(budget.trigger_tokens, 3_000);
+        assert_eq!(budget.keep_recent_tokens, 1_500);
     }
 }

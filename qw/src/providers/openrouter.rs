@@ -84,6 +84,7 @@ impl Provider for OpenRouter {
                             .or_else(|| entry.top_provider.as_ref()?.context_length)
                             .unwrap_or(DEFAULT_CONTEXT_WINDOW),
                     ),
+                    max_context_window: entry.max_context_window.filter(|limit| *limit > 0),
                     max_tokens: Some(
                         entry
                             .top_provider
@@ -131,6 +132,7 @@ struct Entry {
     id: String,
     name: Option<String>,
     context_length: Option<u64>,
+    max_context_window: Option<u64>,
     architecture: Option<Architecture>,
     pricing: Option<Pricing>,
     top_provider: Option<TopProvider>,

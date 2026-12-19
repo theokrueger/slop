@@ -60,6 +60,7 @@ impl Provider for OpenAIPlan {
                             .or_else(|| entry.max_context_window.filter(|limit| *limit > 0))
                             .unwrap_or(DEFAULT_CONTEXT_WINDOW),
                     ),
+                    max_context_window: entry.max_context_window.filter(|limit| *limit > 0),
                     max_tokens: entry.max_output_tokens,
                     input_cost: 0.0,
                     output_cost: 0.0,
@@ -345,7 +346,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(models[0].context_window, Some(500_000));
+        assert_eq!(models[0].max_context_window, Some(1_000_000));
         assert_eq!(models[1].context_window, Some(400_000));
+        assert_eq!(models[1].max_context_window, Some(400_000));
     }
 
     #[test]

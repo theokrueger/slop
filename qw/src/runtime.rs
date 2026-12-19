@@ -170,7 +170,7 @@ impl TerminalSession {
             .clear()
             .context("failed to clear terminal after external editor")?;
         match result {
-            Ok(content) => app.editor.set_text(&content),
+            Ok(content) => app.apply_external_edit(&content),
             Err(error) => app.show_error(format!("External editor failed: {error:#}")),
         }
         self.draw(app, theme)

@@ -1169,7 +1169,7 @@ impl SubagentHub {
                 .map_or(Duration::ZERO, |started| started.elapsed());
             record.conversation = outcome.messages.clone();
             record.usage = add_usage(record.usage, outcome.usage);
-            let cost = usage_cost(&record.model, &outcome.usage);
+            let cost = outcome.usage.cost_usd(&record.model);
             record.cost_usd += cost;
             record.turns = record.turns.saturating_add(1);
             record.activity = AgentActivity::Working;
@@ -1191,7 +1191,7 @@ impl SubagentHub {
                 .map_or(Duration::ZERO, |started| started.elapsed());
             record.conversation = outcome.messages;
             record.usage = add_usage(record.usage, outcome.usage);
-            let cost = usage_cost(&record.model, &outcome.usage);
+            let cost = outcome.usage.cost_usd(&record.model);
             record.cost_usd += cost;
             record.turns = record.turns.saturating_add(1);
             record.cancel = None;
@@ -2447,14 +2447,6 @@ fn add_usage(left: Usage, right: Usage) -> Usage {
     }
 }
 
-fn usage_cost(model: &ModelChoice, usage: &Usage) -> f64 {
-    (usage.input_tokens as f64 * model.input_cost
-        + usage.output_tokens as f64 * model.output_cost
-        + usage.cache_read_tokens as f64 * model.cache_read_cost
-        + usage.cache_write_tokens as f64 * model.cache_write_cost)
-        / 1_000_000.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2471,6 +2463,7 @@ mod tests {
             id: "model".into(),
             name: "Test Model".into(),
             context_window: Some(100_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 1_000_000.0,
             output_cost: 2_000_000.0,
@@ -3501,6 +3494,7 @@ mod tests {
                     name: model.name.clone(),
                     apis: model.apis.clone(),
                     context_window: model.context_window,
+                    max_context_window: model.max_context_window,
                     max_tokens: model.max_tokens,
                     input_cost: 0.0,
                     output_cost: 0.0,

@@ -1,7 +1,7 @@
 //! Named background shell processes exposed through the `bash_background`
 //! tool. Processes run in their own process group, stream bounded output, and
-//! remain addressable by a model-chosen handle for listing, awaiting, reading,
-//! and stopping.
+//! remain addressable by handle for listing, awaiting, reading, stopping, and
+//! rerunning finished commands.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ use crate::tools::output::{OutputAccumulator, format_output};
 use crate::tools::{ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub(crate) const BACKGROUND_TOOL: &str = "bash_background";
-const ACTIONS: [&str; 5] = ["run", "list", "await", "stop", "output"];
+const ACTIONS: [&str; 6] = ["run", "rerun", "list", "await", "stop", "output"];
 const MAX_PROCESSES: usize = 64;
 const MAX_HANDLE_CHARS: usize = 32;
 const DEFAULT_AWAIT_TIMEOUT_MS: i64 = 30_000;
@@ -135,7 +135,7 @@ struct ProcessRecord {
     owner: String,
     command: String,
     pid: u32,
-    timeout: Option<Duration>,
+    timeout: Option<Timeout>,
     status: ProcessStatus,
     exit_code: Option<i32>,
     error: Option<String>,
@@ -155,6 +155,33 @@ impl ProcessRecord {
         )
     }
 
+    fn take_notice(&mut self) -> Option<ProcessNotice> {
+        if self.notified {
+            return None;
+        }
+        let params = match self.status {
+            ProcessStatus::Exited => match self.exit_code {
+                Some(0) | None => format!("{} exited", self.handle),
+                Some(code) => format!("{} exited {}", self.handle, code),
+            },
+            ProcessStatus::TimedOut => format!("{} timed out", self.handle),
+            ProcessStatus::Stopped => format!("{} stopped", self.handle),
+            ProcessStatus::Failed => format!("{} failed", self.handle),
+            ProcessStatus::Running => return None,
+        };
+        let output = self.output.final_text.as_deref().unwrap_or_default();
+        let body = match &self.error {
+            Some(error) if output.is_empty() => error.clone(),
+            Some(error) => format!("{output}\n{error}"),
+            None => output.to_owned(),
+        };
+        self.notified = true;
+        Some(ProcessNotice {
+            params,
+            body: limit_tail(&body, MAX_NOTICE_CHARS),
+        })
+    }
+
     fn snapshot(&mut self) -> ProcessSnapshot {
         self.last_used = Instant::now();
         ProcessSnapshot {
@@ -172,6 +199,7 @@ impl ProcessRecord {
 struct HubState {
     closed: bool,
     records: Vec<ProcessRecord>,
+    pending_notices: Vec<ProcessNotice>,
     next_detached_id: u64,
 }
 
@@ -299,11 +327,13 @@ struct ExitInfo {
     code: i32,
 }
 
-struct StartRequest {
-    handle: String,
-    owner: String,
-    command: String,
-    timeout: Option<Timeout>,
+enum StartRequest {
+    Run {
+        owner: String,
+        command: String,
+        timeout: Option<Timeout>,
+    },
+    Rerun,
 }
 
 pub(crate) struct AdoptedProcess {
@@ -431,6 +461,7 @@ impl ProcessHub {
         }
         let mut state = self.lock();
         state.records.clear();
+        state.pending_notices.clear();
         drop(state);
         self.inner.changed.notify_all();
     }
@@ -462,7 +493,7 @@ impl ProcessHub {
                 owner: record.owner.clone(),
                 status: record.status,
                 elapsed: record.elapsed(),
-                timeout: record.timeout,
+                timeout: record.timeout.map(|timeout| timeout.duration),
             });
         }
         view
@@ -474,38 +505,19 @@ impl ProcessHub {
         if state.closed {
             return Vec::new();
         }
-        let mut notices = Vec::new();
-        for record in &mut state.records {
-            if record.status == ProcessStatus::Running || record.notified {
-                continue;
-            }
-            record.notified = true;
-            let params = match record.status {
-                ProcessStatus::Exited => match record.exit_code {
-                    Some(0) | None => format!("{} exited", record.handle),
-                    Some(code) => format!("{} exited {}", record.handle, code),
-                },
-                ProcessStatus::TimedOut => format!("{} timed out", record.handle),
-                ProcessStatus::Stopped => format!("{} stopped", record.handle),
-                ProcessStatus::Failed => format!("{} failed", record.handle),
-                ProcessStatus::Running => continue,
-            };
-            let output = record.output.final_text.as_deref().unwrap_or_default();
-            let body = match &record.error {
-                Some(error) if output.is_empty() => error.clone(),
-                Some(error) => format!("{output}\n{error}"),
-                None => output.to_owned(),
-            };
-            notices.push(ProcessNotice {
-                params,
-                body: limit_tail(&body, MAX_NOTICE_CHARS),
-            });
-        }
+        let mut notices = std::mem::take(&mut state.pending_notices);
+        notices.extend(
+            state
+                .records
+                .iter_mut()
+                .filter_map(ProcessRecord::take_notice),
+        );
         notices
     }
 
     fn start(
         &self,
+        handle: &str,
         request: StartRequest,
         environment: &ToolEnvironment<'_>,
     ) -> Result<(), String> {
@@ -519,35 +531,52 @@ impl ProcessHub {
         if state.closed {
             return Err("Background processes were shut down.".into());
         }
-        if state
+        // Resolve and replace the handle under one lock. Two concurrent
+        // reruns must never both launch the same finished process.
+        let existing = state
             .records
             .iter()
-            .any(|record| record.handle == request.handle)
-        {
-            return Err(format!(
-                "Process {} already exists. Use a different handle.",
-                request.handle
-            ));
-        }
-        Self::ensure_capacity(&mut state)?;
-        let StartRequest {
-            handle,
-            owner,
-            command,
-            timeout,
-        } = request;
+            .position(|record| record.handle == handle);
+        let (owner, command, timeout) = match request {
+            StartRequest::Run {
+                owner,
+                command,
+                timeout,
+            } => {
+                if existing.is_some() {
+                    return Err(format!(
+                        "Process {handle} already exists. Use a different handle or rerun it after it finishes."
+                    ));
+                }
+                Self::ensure_capacity(&mut state)?;
+                (owner, command, timeout)
+            }
+            StartRequest::Rerun => {
+                let index = existing.ok_or_else(|| format!("Process {handle} was not found."))?;
+                let previous = &state.records[index];
+                if previous.status == ProcessStatus::Running {
+                    return Err(format!(
+                        "Process {handle} is still running. Await or stop it before rerunning."
+                    ));
+                }
+                (
+                    previous.owner.clone(),
+                    previous.command.clone(),
+                    previous.timeout,
+                )
+            }
+        };
         let child = shell_command(&command, environment)
             .spawn()
             .map_err(|error| format!("failed to start command: {error}"))?;
         let pid = child.id();
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let timeout_duration = timeout.map(|timeout| timeout.duration);
         let record = ProcessRecord {
-            handle: handle.clone(),
+            handle: handle.to_owned(),
             owner,
             command,
             pid,
-            timeout: timeout_duration,
+            timeout,
             status: ProcessStatus::Running,
             exit_code: None,
             error: None,
@@ -558,18 +587,25 @@ impl ProcessHub {
             stop_requested: Arc::clone(&stop_requested),
             output: ProcessOutput::new(environment.data_dir),
         };
-        state.records.push(record);
-        drop(state);
         let hub = self.clone();
-        let thread_handle = handle.clone();
+        let thread_handle = handle.to_owned();
         let spawn_result = std::thread::Builder::new()
             .name(format!("qw-bg-{thread_handle}"))
             .spawn(move || hub.supervise(thread_handle, child, stop_requested, timeout, None));
         if let Err(error) = spawn_result {
+            drop(state);
             kill_process_tree(pid);
-            let mut state = self.lock();
-            state.records.retain(|record| record.handle != handle);
             return Err(format!("could not start background supervisor: {error}"));
+        }
+        // Keep the old result on launch failure, and don't lose a completion
+        // notice if the UI hasn't polled since the previous run finished.
+        if let Some(index) = existing {
+            if let Some(notice) = state.records[index].take_notice() {
+                state.pending_notices.push(notice);
+            }
+            state.records[index] = record;
+        } else {
+            state.records.push(record);
         }
         Ok(())
     }
@@ -616,13 +652,12 @@ impl ProcessHub {
             }
         };
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let timeout_duration = timeout.map(|timeout| timeout.duration);
         let record = ProcessRecord {
             handle: handle.clone(),
             owner,
             command,
             pid,
-            timeout: timeout_duration,
+            timeout,
             status: ProcessStatus::Running,
             exit_code: None,
             error: None,
@@ -876,6 +911,9 @@ impl ProcessHub {
     ) -> Result<AwaitOutcome, String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.lock();
+        // A rerun can replace the record while the condition variable
+        // releases the lock. Never consume output from a different run.
+        let mut run = None;
         loop {
             if state.closed {
                 return Err("Background processes were shut down.".into());
@@ -890,6 +928,10 @@ impl ProcessHub {
             else {
                 return Err(format!("Process {handle} was not found."));
             };
+            let token = run.get_or_insert_with(|| Arc::clone(&record.stop_requested));
+            if !Arc::ptr_eq(token, &record.stop_requested) {
+                return Err(format!("Process {handle} was replaced while awaiting it."));
+            }
             if record.status != ProcessStatus::Running {
                 return Ok(AwaitOutcome {
                     snapshot: record.snapshot(),
@@ -949,6 +991,7 @@ impl ProcessHub {
             });
         }
         record.stop_requested.store(true, Ordering::Relaxed);
+        let run = Arc::clone(&record.stop_requested);
         let pid = record.pid;
         drop(state);
         kill_process_tree(pid);
@@ -964,6 +1007,9 @@ impl ProcessHub {
             else {
                 return Err(format!("Process {handle} was not found."));
             };
+            if !Arc::ptr_eq(&run, &record.stop_requested) {
+                return Err(format!("Process {handle} was replaced while stopping it."));
+            }
             if record.status != ProcessStatus::Running || Instant::now() >= deadline {
                 record.notified = true;
                 return Ok(StopOutcome {
@@ -989,16 +1035,16 @@ pub(crate) fn is_tool(name: &str) -> bool {
 pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
     ToolSpec {
         name: BACKGROUND_TOOL.into(),
-        description: "Manage named background bash processes. Choose `action`: `run` starts a command under a handle and returns immediately; `list` lists tracked processes; `await` waits for a process to exit or a timeout and returns new output; `output` reads new output without waiting; `stop` terminates a running process and returns remaining output.".into(),
+        description: "Manage named background bash processes. Choose `action`: `run` starts a command under a handle and returns immediately; `rerun` starts a finished handle again with its saved command and timeout, replacing its output; `list` lists tracked processes; `await` waits for a process to exit or a timeout and returns new output; `output` reads new output without waiting; `stop` terminates a running process and returns remaining output.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
-                    "description": "Operation to perform: run, list, await, stop, or output."
+                    "description": "Operation to perform: run, rerun, list, await, stop, or output."
                 },
-                "handle": {"type": "string", "description": "run: name for the process (1-32 lowercase letters, digits, underscores, or hyphens). await/output/stop: existing process handle."},
+                "handle": {"type": "string", "description": "run: name for the process (1-32 lowercase letters, digits, underscores, or hyphens). rerun: existing finished handle. await/output/stop: existing process handle."},
                 "command": {"type": "string", "description": "run: shell command to execute in the current working directory."},
                 "timeout": {"type": "number", "description": "run: optional timeout in seconds; when it expires the process is terminated."},
                 "timeout_ms": {"type": "integer", "description": "await: maximum time to wait in milliseconds (default 30000, maximum 3600000). Output is returned if the wait times out."},
@@ -1045,6 +1091,7 @@ pub(crate) fn execute_with_owner(
     };
     let result = match action.as_str() {
         "run" => run_tool(hub, owner, args, environment),
+        "rerun" => rerun_tool(hub, args, environment),
         "list" => list_tool(hub, args),
         "await" => await_tool(hub, args, cancelled),
         "stop" => stop_tool(hub, args),
@@ -1088,8 +1135,8 @@ fn run_tool(
         return Err("`command` must not be empty".into());
     }
     hub.start(
-        StartRequest {
-            handle: handle.clone(),
+        &handle,
+        StartRequest::Run {
             owner: owner.to_owned(),
             command,
             timeout,
@@ -1100,6 +1147,22 @@ fn run_tool(
         "handle": handle,
         "status": "running"
     })))
+}
+
+fn rerun_tool(
+    hub: &ProcessHub,
+    args: Value,
+    environment: &ToolEnvironment<'_>,
+) -> Result<ToolResult, String> {
+    #[derive(Deserialize)]
+    struct Args {
+        handle: String,
+    }
+
+    let args: Args = parse_args(args)?;
+    let handle = validate_handle(&args.handle)?;
+    hub.start(&handle, StartRequest::Rerun, environment)?;
+    Ok(ok(json!({"handle": handle, "status": "running"})))
 }
 
 fn list_tool(hub: &ProcessHub, args: Value) -> Result<ToolResult, String> {
@@ -1325,6 +1388,70 @@ mod tests {
     }
 
     #[test]
+    fn rerun_reuses_the_saved_command_owner_and_timeout_with_fresh_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let hub = ProcessHub::new();
+        let command =
+            "if test -e marker; then printf second; else touch marker; printf first; exit 7; fi";
+        let run = json!({"action":"run","handle":"check","command": command,"timeout":10});
+        value(&execute_with_owner(
+            &hub,
+            "worker",
+            BACKGROUND_TOOL,
+            &run.to_string(),
+            &environment(cwd),
+            None,
+        ));
+        wait_until(|| hub.running_count() == 0);
+
+        // Do not read the first run's output or poll notices before rerunning.
+        // Providers sometimes populate every field regardless of the action.
+        let rerun = json!({"action":"rerun","handle":"check","command":"printf wrong","timeout":0});
+        assert_eq!(
+            value(&call_on(&hub, cwd, rerun)),
+            json!({"handle":"check","status":"running"})
+        );
+        let result = value(&call_on(
+            &hub,
+            cwd,
+            json!({"action":"await","handle":"check","timeout_ms":5000}),
+        ));
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["output"], "second");
+        let view = hub.status_view();
+        assert_eq!(view.processes.len(), 1);
+        assert_eq!(view.processes[0].owner, "worker");
+        assert_eq!(view.processes[0].timeout, Some(Duration::from_secs(10)));
+        let notices = hub.take_notices();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].params, "check exited 7");
+        assert_eq!(notices[1].params, "check exited");
+        assert!(hub.take_notices().is_empty());
+    }
+
+    #[test]
+    fn rerun_requires_a_known_finished_handle_and_can_restart_a_stopped_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let hub = ProcessHub::new();
+        let call = |action| call_on(&hub, cwd, json!({"action":action,"handle":"job"}));
+        let missing = call("rerun");
+        assert!(missing.is_error && missing.output.contains("not found"));
+        value(&call_on(
+            &hub,
+            cwd,
+            json!({"action":"run","handle":"job","command":"sleep 30"}),
+        ));
+        let running = call("rerun");
+        assert!(running.is_error && running.output.contains("still running"));
+        assert_eq!(hub.running_count(), 1);
+        assert_eq!(value(&call("stop"))["status"], "stopped");
+        assert_eq!(value(&call("rerun"))["status"], "running");
+        assert_eq!(value(&call("stop"))["status"], "stopped");
+    }
+
+    #[test]
     fn await_timeout_returns_partial_output_and_output_reads_without_waiting() {
         let directory = tempfile::tempdir().unwrap();
         let hub = ProcessHub::new();
@@ -1474,6 +1601,8 @@ mod tests {
         for arguments in [
             json!({}),
             json!({"action":"missing"}),
+            json!({"action":"rerun"}),
+            json!({"action":"rerun","handle":"Bad Name"}),
             json!({"action":"run","handle":"Bad Name","command":"true"}),
             json!({"action":"run","handle":"ok","command":""}),
             json!({"action":"run","handle":"ok","command":"true","timeout":0}),

@@ -877,8 +877,8 @@ fn format_call_result(result: &Value, data_dir: &Path) -> ToolResult {
             serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string()),
         );
     }
+    let images = crate::images::normalize_tool_images_with_hints(images, true, &mut pieces);
     let output = limit_output(pieces.join("\n"), data_dir);
-    let images = crate::images::normalize_tool_images(images, true);
     ToolResult {
         output,
         images,
@@ -2189,6 +2189,18 @@ server.serve_forever()
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn malformed_mcp_images_are_not_replayed_to_providers() {
+        let directory = tempdir().unwrap();
+        let result = json!({"content": [
+            {"type":"image", "data":"not base64"},
+            {"type":"resource", "resource":{"mimeType":"image/png", "blob":"YWJj"}}
+        ]});
+        let formatted = format_call_result(&result, directory.path());
+        assert!(formatted.images.is_empty());
+        assert_eq!(formatted.output.matches("Image omitted").count(), 2);
     }
 
     #[test]

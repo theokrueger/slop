@@ -2,13 +2,14 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::chat::{ChatItem, Thinking, Timing};
+use crate::images::{PromptImages, extract_prompt_images};
 use crate::providers::{self, ChatMessage, ModelChoice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +153,11 @@ pub enum QueueKind {
     FollowUp,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct QueuedMessage {
     kind: QueueKind,
     text: String,
+    attachments: PromptImages,
     sequence: u64,
 }
 
@@ -171,7 +173,7 @@ struct PendingQueues {
 }
 
 impl PendingQueues {
-    fn enqueue(&mut self, kind: QueueKind, text: String) -> bool {
+    fn enqueue(&mut self, kind: QueueKind, text: String, attachments: PromptImages) -> bool {
         if self.sealed {
             return false;
         }
@@ -180,6 +182,7 @@ impl PendingQueues {
         let message = QueuedMessage {
             kind,
             text,
+            attachments,
             sequence,
         };
         match kind {
@@ -240,7 +243,7 @@ pub enum StreamUpdate {
     ToolComplete(ChatItem),
     Usage(u64),
     Context { tokens: u64, estimated: bool },
-    QueueDelivered(QueueKind, String),
+    QueueDelivered(QueueKind, ChatItem),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -273,6 +276,9 @@ pub struct HarnessContext<'a> {
     pub system_prompt: &'a str,
     /// Shared subagent team for this session. `None` disables delegation.
     pub subagents: Option<crate::subagents::SubagentHub>,
+    /// Mid-turn token threshold derived from the model's maximum context
+    /// window. Reaching it pauses the run for forced compaction.
+    pub force_compaction_tokens: Option<u64>,
 }
 
 /// Boundary between UI state and a model/tool runtime. Implementations may
@@ -316,6 +322,12 @@ pub trait Harness: Debug {
     fn unqueue_last(&mut self) -> Option<(QueueKind, String)> {
         None
     }
+
+    /// Whether the completed run paused at a safe boundary so the app can
+    /// compact history before continuing the same turn.
+    fn take_compaction_pause(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -348,6 +360,7 @@ struct LiveRun {
     usage: providers::Usage,
     last_usage: providers::Usage,
     last_context: u64,
+    paused_for_compaction: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -361,7 +374,7 @@ enum LiveEvent {
     ToolComplete(ChatItem),
     Usage(u64),
     Context { tokens: u64, estimated: bool },
-    QueueDelivered(QueueKind, String),
+    QueueDelivered(QueueKind, ChatItem),
     Done(LiveRun, Duration, ModelChoice),
 }
 
@@ -373,6 +386,8 @@ pub struct LiveHarness {
     pending: Option<(LiveRun, Duration, Option<ModelChoice>)>,
     cancellation: Option<Arc<AtomicBool>>,
     queue: Option<Arc<Mutex<PendingQueues>>>,
+    cwd: PathBuf,
+    paused_for_compaction: bool,
 }
 
 impl Harness for LiveHarness {
@@ -404,16 +419,19 @@ impl Harness for LiveHarness {
         let session_id = context.session_id.to_owned();
         let session_file = context.session_file.map(Path::to_owned);
         let cwd = context.cwd.to_owned();
+        self.cwd.clone_from(&cwd);
         let data_dir = context.data_dir.to_owned();
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
         let subagents = context.subagents.clone();
+        let force_compaction_tokens = context.force_compaction_tokens;
         let (sender, receiver) = mpsc::channel();
         let queue_state = Arc::new(Mutex::new(PendingQueues::default()));
         self.queue = Some(Arc::clone(&queue_state));
         let cancellation = Arc::new(AtomicBool::new(false));
         let worker_cancellation = Arc::clone(&cancellation);
         self.cancellation = Some(cancellation);
+        self.paused_for_compaction = false;
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut messages = messages;
@@ -559,6 +577,7 @@ impl Harness for LiveHarness {
                                         usage,
                                         last_usage,
                                         last_context,
+                                        paused_for_compaction: false,
                                     },
                                     elapsed,
                                     model,
@@ -572,6 +591,25 @@ impl Harness for LiveHarness {
                                 completion.thinking_signature.clone(),
                             ));
                             inject_queued(queued, &mut messages, &sender);
+                            if force_compaction_due(
+                                force_compaction_tokens,
+                                &request_system_prompt,
+                                &messages,
+                                &specifications,
+                            ) {
+                                let _ = sender.send(LiveEvent::Done(
+                                    LiveRun {
+                                        items,
+                                        usage,
+                                        last_usage,
+                                        last_context,
+                                        paused_for_compaction: true,
+                                    },
+                                    started.elapsed(),
+                                    model,
+                                ));
+                                return;
+                            }
                             continue;
                         }
                         emit_completion_items(&completion, &model, &sender);
@@ -684,6 +722,25 @@ impl Harness for LiveHarness {
                         }
                         let queued = queue_state.lock().unwrap().take_steering();
                         inject_queued(queued, &mut messages, &sender);
+                        if force_compaction_due(
+                            force_compaction_tokens,
+                            &request_system_prompt,
+                            &messages,
+                            &specifications,
+                        ) {
+                            let _ = sender.send(LiveEvent::Done(
+                                LiveRun {
+                                    items,
+                                    usage,
+                                    last_usage,
+                                    last_context,
+                                    paused_for_compaction: true,
+                                },
+                                started.elapsed(),
+                                model,
+                            ));
+                            return;
+                        }
                     }
                     Err(error) => {
                         queue_state.lock().unwrap().seal();
@@ -695,6 +752,7 @@ impl Harness for LiveHarness {
                                 usage,
                                 last_usage,
                                 last_context,
+                                paused_for_compaction: false,
                             },
                             elapsed,
                             model,
@@ -726,8 +784,8 @@ impl Harness for LiveHarness {
             Ok(LiveEvent::Context { tokens, estimated }) => {
                 Some(StreamUpdate::Context { tokens, estimated })
             }
-            Ok(LiveEvent::QueueDelivered(kind, text)) => {
-                Some(StreamUpdate::QueueDelivered(kind, text))
+            Ok(LiveEvent::QueueDelivered(kind, item)) => {
+                Some(StreamUpdate::QueueDelivered(kind, item))
             }
             Ok(LiveEvent::Done(run, elapsed, model)) => {
                 self.pending = Some((run, elapsed, Some(model)));
@@ -749,6 +807,7 @@ impl Harness for LiveHarness {
                         usage: providers::Usage::default(),
                         last_usage: providers::Usage::default(),
                         last_context: 0,
+                        paused_for_compaction: false,
                     },
                     Duration::ZERO,
                     None,
@@ -764,13 +823,10 @@ impl Harness for LiveHarness {
 
     fn poll_response(&mut self) -> Option<Vec<ChatItem>> {
         let (run, elapsed, model) = self.pending.take()?;
+        self.paused_for_compaction = run.paused_for_compaction;
         if let Some(model) = model {
             let usage = run.usage;
-            let cost_usd = (usage.input_tokens as f64 * model.input_cost
-                + usage.output_tokens as f64 * model.output_cost
-                + usage.cache_read_tokens as f64 * model.cache_read_cost
-                + usage.cache_write_tokens as f64 * model.cache_write_cost)
-                / 1_000_000.0;
+            let cost_usd = usage.cost_usd(&model);
             self.last_metrics = Some(RunMetrics {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -798,6 +854,7 @@ impl Harness for LiveHarness {
         self.receiver = None;
         self.pending = None;
         self.queue = None;
+        self.paused_for_compaction = false;
     }
 
     fn steer(&mut self, prompt: &str) -> bool {
@@ -821,6 +878,10 @@ impl Harness for LiveHarness {
     fn take_metrics(&mut self) -> Option<RunMetrics> {
         self.last_metrics.take()
     }
+
+    fn take_compaction_pause(&mut self) -> bool {
+        std::mem::take(&mut self.paused_for_compaction)
+    }
 }
 
 impl LiveHarness {
@@ -828,18 +889,22 @@ impl LiveHarness {
         let Some(queue) = self.queue.as_ref() else {
             return false;
         };
-        queue.lock().unwrap().enqueue(kind, prompt.to_owned())
+        // Snapshot files at submission time, before the running tools can change them.
+        let attachments = extract_prompt_images(prompt, &self.cwd);
+        queue
+            .lock()
+            .unwrap()
+            .enqueue(kind, prompt.to_owned(), attachments)
     }
 }
 
 /// Fallback for endpoints that omit prompt usage. Count only the projected
 /// model conversation, never UI notices or base64-encoded image strings.
 /// Estimates are for context display and compaction, not billing.
-fn estimate_context(
+fn estimated_prompt_tokens(
     system: &str,
     messages: &[ChatMessage],
     tools: &[providers::ToolSpec],
-    completion: &providers::Completion,
 ) -> u64 {
     let call_chars = |calls: &[providers::ToolCall]| {
         calls
@@ -859,6 +924,35 @@ fn estimate_context(
             + tool.description.chars().count()
             + tool.parameters.to_string().chars().count();
     }
+    (chars as u64).div_ceil(4)
+}
+
+fn force_compaction_due(
+    limit: Option<u64>,
+    system: &str,
+    messages: &[ChatMessage],
+    tools: &[providers::ToolSpec],
+) -> bool {
+    limit.is_some_and(|limit| {
+        if limit == 0 {
+            return false;
+        }
+        estimated_prompt_tokens(system, messages, tools) > limit
+    })
+}
+
+fn estimate_context(
+    system: &str,
+    messages: &[ChatMessage],
+    tools: &[providers::ToolSpec],
+    completion: &providers::Completion,
+) -> u64 {
+    let call_chars = |calls: &[providers::ToolCall]| {
+        calls
+            .iter()
+            .map(|call| call.name.chars().count() + call.arguments.chars().count())
+            .sum::<usize>()
+    };
     let output = if completion.usage.output_tokens > 0 {
         completion.usage.output_tokens
     } else {
@@ -867,7 +961,7 @@ fn estimate_context(
             + call_chars(&completion.tool_calls);
         (chars as u64).div_ceil(4)
     };
-    (chars as u64).div_ceil(4).saturating_add(output)
+    estimated_prompt_tokens(system, messages, tools).saturating_add(output)
 }
 
 fn provider_error_item(error: &anyhow::Error) -> ChatItem {
@@ -921,8 +1015,12 @@ fn inject_queued(
     sender: &mpsc::Sender<LiveEvent>,
 ) {
     for message in queued {
-        messages.push(ChatMessage::user(message.text.clone()));
-        let _ = sender.send(LiveEvent::QueueDelivered(message.kind, message.text));
+        let (text, images) = message.attachments.into_prompt(message.text);
+        messages.push(ChatMessage::user_with_images(text.clone(), images.clone()));
+        let _ = sender.send(LiveEvent::QueueDelivered(
+            message.kind,
+            ChatItem::user_with_images(text, images),
+        ));
     }
 }
 
@@ -930,9 +1028,14 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
     let mut messages = Vec::new();
     let mut pending_thinking = String::new();
     let mut pending_signature: Option<String> = None;
-    let mut index = 0;
-    while index < history.len() {
-        match &history[index] {
+    // Display-only notices (e.g. an aside arriving during a tool batch)
+    // must not separate an assistant's thinking, tool calls or results.
+    let mut history = history
+        .iter()
+        .filter(|item| !matches!(item, ChatItem::System { .. }))
+        .peekable();
+    while let Some(&item) = history.peek() {
+        match item {
             ChatItem::Thinking(thinking) => {
                 if thinking.is_from(&model.provider, &model.id) {
                     if !thinking.text.trim().is_empty() {
@@ -948,26 +1051,31 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     pending_thinking.clear();
                     pending_signature = None;
                 }
-                index += 1;
+                history.next();
             }
-            ChatItem::User(text) | ChatItem::Context(text) => {
+            ChatItem::User(text)
+            | ChatItem::Context(text)
+            | ChatItem::UserWithImages { text, .. } => {
                 pending_thinking.clear();
                 pending_signature = None;
-                messages.push(ChatMessage::user(text.clone()));
-                index += 1;
+                messages.push(ChatMessage::user_with_images(
+                    text.clone(),
+                    item.images().to_vec(),
+                ));
+                history.next();
             }
-            ChatItem::UserWithImages { text, images } => {
-                pending_thinking.clear();
-                pending_signature = None;
-                messages.push(ChatMessage::user_with_images(text.clone(), images.clone()));
-                index += 1;
-            }
-            ChatItem::Assistant(text) => {
+            ChatItem::Assistant(_) | ChatItem::ToolCall { .. } => {
+                // Older transcripts can start a tool batch without a text item.
+                let text = if let ChatItem::Assistant(text) = item {
+                    history.next();
+                    text.as_str()
+                } else {
+                    ""
+                };
                 let thinking = std::mem::take(&mut pending_thinking);
                 let signature = pending_signature.take();
                 let mut calls = Vec::new();
                 let mut results = Vec::new();
-                let mut next = index + 1;
                 while let Some(ChatItem::ToolCall {
                     id,
                     name,
@@ -976,85 +1084,32 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     images,
                     is_error,
                     ..
-                }) = history.get(next)
+                }) = history.peek().copied()
                 {
                     calls.push(providers::ToolCall {
                         id: id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
-                    results.push((id.clone(), result.clone(), images.clone(), *is_error));
-                    next += 1;
-                }
-                if calls.is_empty() {
-                    if !text.trim().is_empty() {
-                        messages.push(ChatMessage::assistant_with_thinking(
-                            text.clone(),
-                            thinking,
-                            signature,
-                        ));
-                    }
-                } else {
-                    messages.push(ChatMessage::assistant_tools_with_thinking(
-                        text.clone(),
-                        thinking,
-                        signature,
-                        calls,
+                    results.push(ChatMessage::tool_with_images(
+                        result.clone(),
+                        id.clone(),
+                        images.clone(),
+                        *is_error,
                     ));
-                    for (id, result, images, is_error) in results {
-                        messages.push(ChatMessage::tool_with_images(result, id, images, is_error));
-                    }
+                    history.next();
                 }
-                index = next;
+                if !calls.is_empty() || !text.trim().is_empty() {
+                    messages.push(ChatMessage::assistant_tools_with_thinking(
+                        text, thinking, signature, calls,
+                    ));
+                    messages.extend(results);
+                }
             }
-            ChatItem::ToolCall {
-                id,
-                name,
-                arguments,
-                result,
-                images,
-                is_error,
-                ..
-            } => {
-                let thinking = std::mem::take(&mut pending_thinking);
-                let signature = pending_signature.take();
-                let mut calls = vec![providers::ToolCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    arguments: arguments.clone(),
-                }];
-                let mut results = vec![(id.clone(), result.clone(), images.clone(), *is_error)];
-                let mut next = index + 1;
-                while let Some(ChatItem::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    result,
-                    images,
-                    is_error,
-                    ..
-                }) = history.get(next)
-                {
-                    calls.push(providers::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    });
-                    results.push((id.clone(), result.clone(), images.clone(), *is_error));
-                    next += 1;
-                }
-                messages.push(ChatMessage::assistant_tools_with_thinking(
-                    "", thinking, signature, calls,
-                ));
-                for (id, result, images, is_error) in results {
-                    messages.push(ChatMessage::tool_with_images(result, id, images, is_error));
-                }
-                index = next;
-            }
-            _ => {
+            ChatItem::Error { .. } | ChatItem::System { .. } => {
                 pending_thinking.clear();
                 pending_signature = None;
-                index += 1;
+                history.next();
             }
         }
     }
@@ -1073,11 +1128,35 @@ mod tests {
     }
 
     #[test]
+    fn queued_images_are_snapshotted_and_delivered_to_both_histories() {
+        let cwd = tempfile::tempdir().unwrap();
+        let path = cwd.path().join("shot.png");
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        let queue = Arc::new(Mutex::new(PendingQueues::default()));
+        let mut harness = LiveHarness {
+            cwd: cwd.path().to_owned(),
+            queue: Some(Arc::clone(&queue)),
+            ..LiveHarness::default()
+        };
+        assert!(harness.steer("check @shot.png"));
+        std::fs::remove_file(path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut messages = Vec::new();
+        inject_queued(queue.lock().unwrap().take_steering(), &mut messages, &tx);
+        let LiveEvent::QueueDelivered(QueueKind::Steer, item) = rx.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(item.user_text(), Some("check @shot.png"));
+        assert_eq!(item.images().len(), 1);
+        assert_eq!(item.images(), messages[0].images);
+    }
+
+    #[test]
     fn steering_drains_all_and_follow_ups_wait_for_stops() {
         let mut queues = PendingQueues::default();
-        assert!(queues.enqueue(QueueKind::Steer, "first".into()));
-        assert!(queues.enqueue(QueueKind::FollowUp, "later".into()));
-        assert!(queues.enqueue(QueueKind::Steer, "second".into()));
+        assert!(queues.enqueue(QueueKind::Steer, "first".into(), PromptImages::default()));
+        assert!(queues.enqueue(QueueKind::FollowUp, "later".into(), PromptImages::default()));
+        assert!(queues.enqueue(QueueKind::Steer, "second".into(), PromptImages::default()));
 
         let steering = queues.take_steering();
         assert_eq!(
@@ -1094,9 +1173,17 @@ mod tests {
     #[test]
     fn stop_takes_all_steering_then_one_follow_up_per_stop() {
         let mut queues = PendingQueues::default();
-        assert!(queues.enqueue(QueueKind::FollowUp, "later one".into()));
-        assert!(queues.enqueue(QueueKind::FollowUp, "later two".into()));
-        assert!(queues.enqueue(QueueKind::Steer, "steer".into()));
+        assert!(queues.enqueue(
+            QueueKind::FollowUp,
+            "later one".into(),
+            PromptImages::default()
+        ));
+        assert!(queues.enqueue(
+            QueueKind::FollowUp,
+            "later two".into(),
+            PromptImages::default()
+        ));
+        assert!(queues.enqueue(QueueKind::Steer, "steer".into(), PromptImages::default()));
 
         let first = queues.take_stop_messages_or_seal();
         assert_eq!(first.len(), 1);
@@ -1116,9 +1203,13 @@ mod tests {
     #[test]
     fn unqueue_pops_the_most_recent_message_across_queues() {
         let mut queues = PendingQueues::default();
-        assert!(queues.enqueue(QueueKind::Steer, "first".into()));
-        assert!(queues.enqueue(QueueKind::FollowUp, "second".into()));
-        assert!(queues.enqueue(QueueKind::Steer, "third".into()));
+        assert!(queues.enqueue(QueueKind::Steer, "first".into(), PromptImages::default()));
+        assert!(queues.enqueue(
+            QueueKind::FollowUp,
+            "second".into(),
+            PromptImages::default()
+        ));
+        assert!(queues.enqueue(QueueKind::Steer, "third".into(), PromptImages::default()));
 
         assert_eq!(queues.pop_most_recent().unwrap().text, "third");
         assert_eq!(queues.pop_most_recent().unwrap().text, "second");
@@ -1161,9 +1252,17 @@ mod tests {
     #[test]
     fn sealing_preserves_already_accepted_messages() {
         let mut queues = PendingQueues::default();
-        assert!(queues.enqueue(QueueKind::FollowUp, "accepted".into()));
+        assert!(queues.enqueue(
+            QueueKind::FollowUp,
+            "accepted".into(),
+            PromptImages::default()
+        ));
         queues.seal();
-        assert!(!queues.enqueue(QueueKind::FollowUp, "too late".into()));
+        assert!(!queues.enqueue(
+            QueueKind::FollowUp,
+            "too late".into(),
+            PromptImages::default()
+        ));
         assert_eq!(queues.pop_most_recent().unwrap().text, "accepted");
         assert!(queues.pop_most_recent().is_none());
     }
@@ -1190,6 +1289,7 @@ mod tests {
             thinking_level: "off",
             system_prompt: "",
             subagents: None,
+            force_compaction_tokens: None,
         });
         assert!(
             matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))
@@ -1205,6 +1305,7 @@ mod tests {
             id: "deepseek-v4.1-flash".into(),
             name: "DeepSeek".into(),
             context_window: Some(128_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -1229,6 +1330,7 @@ mod tests {
             id: "deepseek-v4.1-flash".into(),
             name: "DeepSeek".into(),
             context_window: Some(128_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -1279,6 +1381,7 @@ mod tests {
             id: "test".into(),
             name: "Test".into(),
             context_window: None,
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -1351,6 +1454,7 @@ mod tests {
             id: "deepseek-v4.1-flash-1214".into(),
             name: "DeepSeek".into(),
             context_window: Some(128_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -1402,6 +1506,7 @@ mod tests {
             id: "deepseek-v4.1-flash".into(),
             name: "DeepSeek".into(),
             context_window: Some(128_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -1463,4 +1568,24 @@ mod tests {
         assert_eq!(format_context_size(42), "42");
         assert_eq!(format_context_size(0), "0");
     }
+    #[test]
+    fn forced_compaction_threshold_checks_estimated_prompt_tokens() {
+        let messages = vec![ChatMessage::user("x".repeat(400))];
+        let estimated = estimated_prompt_tokens("", &messages, &[]);
+        assert!(estimated > 0);
+        assert!(!force_compaction_due(None, "", &messages, &[]));
+        assert!(!force_compaction_due(
+            Some(estimated),
+            "",
+            &messages,
+            &[]
+        ));
+        assert!(force_compaction_due(
+            Some(estimated - 1),
+            "",
+            &messages,
+            &[]
+        ));
+    }
+
 }

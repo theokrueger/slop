@@ -14,10 +14,13 @@ menu, then type to filter. Use Up/Down to select; Tab completes the command,
 subcommand, file, or model into the prompt and Enter runs it. After a command
 that takes arguments, the menu shows its subcommands and `<argument>`
 placeholders, with nested subcommands completing the same way. All completion
-menus share aligned columns; the file menu shows the basename and full path. If the prompt already contains text, opening the menu
-saves it as a draft, clears the prompt for the command filter, and restores the
-draft when the menu or a command's picker closes. `/tree` opens the full session
-tree with dedicated connectors, role labels, and an active path marker. Up/Down
+menus share aligned columns; the file menu shows the basename and full path.
+Alt+X saves the current draft and cursor position, even through Tab completion.
+Running or cancelling the command restores the draft. An unmatched Alt+X
+filter is never sent as a prompt.
+
+`/tree` opens the full session tree with dedicated connectors, role labels,
+and an active path marker. Up/Down
 move, Space folds a branch, Tab toggles tool entries (hidden by default),
 and Enter navigates there. Thinking, usage, model, thinking-level, tool, and
 session name entries are hidden by default. Selecting a user message moves to its parent
@@ -63,18 +66,23 @@ shown in the list and details.
 
 `/resume` opens the session picker. Tab switches between the current folder and
 all projects, `a` shows or hides archives, `e` renames, and `d` archives a live
-session or permanently deletes an archived one. Esc or Ctrl+C closes the picker.
-Enter restores an archive before resuming it. `/new` starts a fresh session, and `/name <name>` names the current
-one. `/clear` resets the leaf so the next prompt becomes a new root in the same
-session. `/branch` continues from an earlier prompt in the same file.
-`/compact` summarizes older context into a checkpoint and also runs automatically
-near the model's context limit. `/retry` retries only a failed or aborted
+session or asks to delete an archived one permanently. Press `y` to confirm
+deletion or Esc to cancel. Esc or Ctrl+C closes the picker. Enter restores an
+archive before resuming it. `/new` starts a fresh session, and `/name <name>`
+names the current one. `/clear` resets the leaf so the next prompt becomes a
+new root in the same session. `/branch` continues from an earlier prompt in
+the same file. Switching branches or clearing the conversation ends the old
+goal loop and detaches pending side questions.
+
+`/compact` summarizes older context into a checkpoint and also runs automatically. When a provider exposes both `context_window` and `max_context_window`, compaction has two tiers: crossing the active-window threshold schedules compaction at turn end, while approaching the maximum window (95% of it) pauses the live run at the next safe boundary between tool rounds, compacts, and resumes the same turn. The maximum is also a hard ceiling and fallback when the active window is absent, and retained recent history is capped to fit within both. Models exposing only one window use it for both checks. Running `/compact` during a request interrupts
+it, keeping partial output and returning undelivered prompts to the editor.
+`/retry` retries only a failed or aborted
 request in place: the transcript is left intact and the model request is
 re-issued against it, continuing from any partial response instead of starting
 over. Compaction cuts at a user or assistant turn boundary in the
-already-compacted projection, retains roughly the last 20k estimated tokens, and
-summarizes only the messages that will be
-dropped. If the cut splits a turn, the request is summarized separately with a
+already-compacted projection, retains up to roughly the last 20k estimated
+tokens (less for small context windows), and summarizes only the messages that
+will be dropped. If the cut splits a turn, the request is summarized separately with a
 turn-prefix checkpoint. A previous checkpoint is updated rather than
 re-summarized, thinking is omitted from the summarization transcript, tool
 results are truncated, and the checkpoint records read and modified files and
@@ -158,10 +166,14 @@ conversations and mailboxes; interrupted workers return as stopped.
 ### Background processes
 
 The model also gets one stable `bash_background` tool for named asynchronous
-shell processes. Its `action` field selects `run`, `list`, `await`, `output`,
+shell processes. Its `action` field selects `run`, `rerun`, `list`, `await`, `output`,
 or `stop`. `run` takes a lowercase handle (1-32 letters, digits, underscores,
 or hyphens), a command, and an optional timeout in seconds; it starts the
 command in its own process group and returns immediately with the handle.
+`rerun` takes just the handle (for example, `{"action":"rerun","handle":"build"}`)
+and starts the saved command again with the same timeout and owner. The handle
+now refers to the new run, with fresh output and elapsed time. Read any needed
+output first. If the process is still running, `await` or `stop` it before rerunning.
 `await` waits for exit or a timeout (default 30 seconds, up to one hour) and
 returns status, exit code, elapsed time, and output produced since the last
 read. `output` reads new output without waiting, `list` reports tracked
@@ -203,11 +215,14 @@ to the prompt as a draft.
 - **Alt+X**: open or close the command menu (typing `/` at the start of the prompt opens it too)
 - **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
-- **Ctrl+C**: clear nonempty input; otherwise cancel a running model (keeping streamed text, thinking, and partial tool output, and marking a running tool failed); otherwise quit. In fullscreen views (tree, branch, providers, resume, MCP) it closes the active view and returns to the chat
+- **Ctrl+C**: close a picker or fullscreen view, clear nonempty input, cancel
+  a running request or compaction, pause a goal evaluation, or quit (in that
+  order). Cancelling a request keeps streamed text, thinking, and partial tool
+  output and marks interrupted tools as failed
 - **Esc**: toggle the session tree (or close the active menu or modal view)
 - **Ctrl+G**: close the active menu or modal view (same cancel behavior as Esc)
 - **PageUp / PageDown**: scroll chat by one page, or move five items in an active list
-- **Home / End**: jump to the top / bottom of chat, or to the first / last item in an active menu
+- **Home / End**: jump to the top / bottom of chat, or to the first / last item in an active menu or list
 - **Ctrl+PageUp / Ctrl+PageDown**: same as Home / End (chat boundaries or first / last menu item)
 - **Mouse wheel**: scroll chat
 - **Left mouse drag**: select chat text; click a tool block to toggle its expansion
@@ -412,11 +427,13 @@ Existing `codemode` settings are read as `direct`, while `deferred` and
 `codemode-deferred` are read as `search`. Newly enabled tools become available
 on the next run. Hiding a tool or disabling its server also stops it from being
 returned by search, declared in later requests, or invoked in an active run.
-Tool results
-become text (images are shown as placeholders, binary resources are saved under `~/.local/share/qw/tool-output/`); text over 20 KB
-keeps its start and end around a truncation marker and the full text is saved
-under the tool-output directory. MCP connections stay open across turns and a
-failed connection is retried on a later turn or with `/mcp`.
+Tool results can include text and images. Images appear as markers in the
+transcript and are forwarded to vision-capable models; invalid images are
+replaced by an omission notice. Binary non-image resources are saved under
+`~/.local/share/qw/tool-output/`. Text over 20 KiB keeps its start and end
+around a truncation marker and the full text is saved in the same directory.
+MCP connections stay open across turns and a failed connection is retried on
+a later turn or with `/mcp`.
 
 Server metadata is cached heavily. The negotiated protocol version,
 capabilities, server info, instructions, and tool list are kept in memory for
@@ -435,12 +452,13 @@ qw sends images to vision-capable models as content blocks alongside text,
 following pi's behavior:
 
 - Image files referenced with `@path` in a prompt (for example `@shot.png`) are
-  attached as images on submit. Text-only models receive
+  attached as images on submit, including when queued for steering or follow-up.
+  Text-only models receive
   `(image omitted: model does not support images)` instead.
 - `Ctrl+V` reads an image from the Wayland or X11 clipboard, saves it under the
-  temp directory as `qw-clipboard-*.png` (or jpg/gif/webp), and inserts its path
-  so submitting the prompt attaches it. Clipboard text and copied file paths
-  fall back to plain insertion.
+  temp directory as a private `qw-clipboard-*.png` (or jpg/gif/webp/bmp), and
+  inserts its path so submitting the prompt attaches it. Clipboard text and
+  copied file paths fall back to plain insertion.
 - MCP tool results and image resources are forwarded as image blocks; binary
   non-image resources still save to `~/.local/share/qw/tool-output/`.
 - Tool results with images reach the model as image content (or a tool image
@@ -493,7 +511,7 @@ Startup flags:
 
 - `--continue`, `-c`: continue the most recent session for this directory
 - `--resume`, `-r`: open the session picker
-- `--session <path|id>`: open a session by file or full/partial id
+- `--session <path|id>`: open a session by path, full ID, or unique ID prefix
 - `--session-dir <dir>`: override the session storage directory
 - `--no-session`: run without persisting; `/resume` is unavailable
 
@@ -525,8 +543,9 @@ redirect callback URL into the prompt (this also works when the local redirect
 cannot be opened). Access and refresh tokens, expiry, and ChatGPT account ID are
 stored in the protected auth file, and expired access tokens are refreshed
 automatically. These subscription models are separate from `OPENAI_API_KEY` and
-the OpenAI API-key provider. The context counter uses the plan catalog's active
-window, falling back to its maximum or 272k when neither is available.
+the OpenAI API-key provider. The context counter and auto-compaction use the
+plan catalog's active window, clamping it to the maximum and falling back to
+that maximum or 272k when the active window is unavailable.
 
 ### OpenCode Go
 

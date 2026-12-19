@@ -307,7 +307,7 @@ pub struct SessionInfo {
     pub archived: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -535,19 +535,24 @@ impl SessionManager {
         if path.is_file() {
             return Self::open_with_fallback_cwd(&path, custom_dir, cwd);
         }
+        anyhow::ensure!(!target.is_empty(), "session ID cannot be empty");
         let sessions = list(cwd, custom_dir, true)?;
-        if let Some(session) = sessions
+        let mut matches = sessions
             .iter()
-            .find(|session| session.id == target)
-            .or_else(|| {
-                sessions
-                    .iter()
-                    .find(|session| session.id.starts_with(target))
-            })
-        {
-            return Self::open_with_fallback_cwd(&session.path, custom_dir, cwd);
-        }
-        anyhow::bail!("session not found: {target}")
+            .filter(|session| session.id.starts_with(target));
+        let session = if let Some(exact) = sessions.iter().find(|session| session.id == target) {
+            exact
+        } else {
+            let first = matches
+                .next()
+                .with_context(|| format!("session not found: {target}"))?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "ambiguous session ID: {target}; use a longer prefix or a file path"
+            );
+            first
+        };
+        Self::open_with_fallback_cwd(&session.path, custom_dir, cwd)
     }
 
     pub fn cwd(&self) -> &Path {
@@ -591,9 +596,8 @@ impl SessionManager {
         self.projected_items(true, false)
     }
 
-    /// Display items plus hidden goal/context prompts. Used by the live chat
-    /// log so hidden prompts remain part of the model history and survive a
-    /// session reload without being drawn.
+    /// The live log serves both the renderer and provider replay. Include
+    /// hidden prompts, tool boundaries and the model form of the checkpoint.
     pub fn chat_items_with_context(&self) -> Vec<ChatItem> {
         self.projected_items(true, true)
     }
@@ -605,12 +609,28 @@ impl SessionManager {
     }
 
     fn projected_items(&self, display: bool, include_context: bool) -> Vec<ChatItem> {
-        self.projected_entries(display, include_context)
-            .into_iter()
-            .filter_map(|entry| entry.message)
-            .filter(|item| display || is_compaction_message(item))
-            .filter(|item| include_context || !item.is_tool_round_boundary())
-            .collect()
+        let mut items = Vec::new();
+        for entry in self.projected_entries(display, include_context) {
+            let Some(item) = entry.message else { continue };
+            if !display && !is_compaction_message(&item) {
+                continue;
+            }
+            if !include_context
+                && (item.is_tool_round_boundary() || matches!(item, ChatItem::Context(_)))
+            {
+                continue;
+            }
+            // UI system notices are never replayed. Pair the displayed
+            // checkpoint with its hidden prompt in the live log only.
+            if entry.is_compaction
+                && include_context
+                && let ChatItem::System { body, .. } = &item
+            {
+                items.push(ChatItem::Context(compaction_summary_text(body)));
+            }
+            items.push(item);
+        }
+        items
     }
 
     fn projected_entries(&self, display: bool, include_context: bool) -> Vec<ProjectedEntry> {
@@ -840,41 +860,46 @@ impl SessionManager {
             .and_then(|entry| entry.thinking_level.clone())
     }
 
-    pub fn tree(&self) -> Vec<SessionTreeNode> {
-        fn build(
-            parent: Option<&str>,
-            entries: &std::collections::HashMap<Option<String>, Vec<&SessionEntry>>,
-        ) -> Vec<SessionTreeNode> {
-            entries
-                .get(&parent.map(str::to_owned))
-                .map(|children| {
-                    children
-                        .iter()
-                        .map(|entry| SessionTreeNode {
-                            entry: (*entry).clone(),
-                            children: build(Some(&entry.id), entries),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-
+    /// Index borrowed entries so browsing a long session doesn't clone tool
+    /// output and image data, or require recursive traversal of the transcript.
+    pub(crate) fn tree_children(&self) -> HashMap<Option<&str>, Vec<&SessionEntry>> {
         let ids = self
             .entries
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        let mut by_parent: std::collections::HashMap<Option<String>, Vec<&SessionEntry>> =
-            std::collections::HashMap::new();
+        let mut children: HashMap<_, Vec<_>> = HashMap::new();
         for entry in &self.entries {
-            let parent = entry
-                .parent_id
-                .as_deref()
-                .filter(|parent| ids.contains(parent))
-                .map(str::to_owned);
-            by_parent.entry(parent).or_default().push(entry);
+            let parent = entry.parent_id.as_deref().filter(|id| ids.contains(id));
+            children.entry(parent).or_default().push(entry);
         }
-        build(None, &by_parent)
+        children
+    }
+
+    pub fn tree(&self) -> Vec<SessionTreeNode> {
+        // Build in postorder, regardless of the order of records in the file.
+        let children = self.tree_children();
+        let mut pending = vec![(None, false)];
+        let mut built = HashMap::new();
+        while let Some((parent, visited)) = pending.pop() {
+            let Some(entries) = children.get(&parent) else {
+                continue;
+            };
+            if !visited {
+                pending.push((parent, true));
+                pending.extend(entries.iter().map(|entry| (Some(entry.id.as_str()), false)));
+                continue;
+            }
+            let nodes = entries
+                .iter()
+                .map(|entry| SessionTreeNode {
+                    entry: (*entry).clone(),
+                    children: built.remove(&Some(entry.id.as_str())).unwrap_or_default(),
+                })
+                .collect();
+            built.insert(parent, nodes);
+        }
+        built.remove(&None).unwrap_or_default()
     }
 
     pub fn effective_leaf_id(&self) -> Option<String> {
@@ -1315,6 +1340,9 @@ impl SessionManager {
     }
 
     pub fn append_message(&mut self, message: ChatItem) -> Result<()> {
+        if let ChatItem::Context(text) = &message {
+            return self.append_context(text);
+        }
         let entry = SessionEntry::message(self.next_id(), self.leaf_id.clone(), message);
         self.append(entry)
     }
@@ -1414,14 +1442,14 @@ impl SessionManager {
         id
     }
 
-    fn branch(&self) -> Vec<&SessionEntry> {
+    pub(crate) fn branch(&self) -> Vec<&SessionEntry> {
         let Some(leaf_id) = self.leaf_id.as_deref() else {
             return Vec::new();
         };
         self.path_to(leaf_id)
     }
 
-    fn path_to(&self, leaf_id: &str) -> Vec<&SessionEntry> {
+    pub(crate) fn path_to(&self, leaf_id: &str) -> Vec<&SessionEntry> {
         let mut by_id = HashMap::with_capacity(self.entries.len());
         for entry in &self.entries {
             // Match the first entry if a malformed session contains duplicate IDs.
@@ -2171,6 +2199,28 @@ mod tests {
 
     fn message(text: &str) -> ChatItem {
         ChatItem::User(text.into())
+    }
+
+    #[test]
+    fn session_resolution_requires_a_unique_prefix_and_prefers_exact_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        for id in ["qw-test-abc", "qw-test-abcd"] {
+            std::fs::write(
+                cwd.join(format!("{id}.jsonl")),
+                format!(r#"{{"type":"session","version":1,"id":"{id}","timestamp":1,"cwd":""}}"#),
+            )
+            .unwrap();
+        }
+        let resolve = |id| SessionManager::resolve(cwd, Some(cwd), id);
+        assert!(resolve("").is_err());
+        assert!(
+            resolve("qw-test-ab")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(resolve("qw-test-abc").unwrap().id(), "qw-test-abc");
     }
 
     #[test]

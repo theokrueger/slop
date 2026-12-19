@@ -56,6 +56,7 @@ impl Provider for OpenAI {
                             .filter(|n| *n > 0)
                             .unwrap_or_else(|| context_window(&id)),
                     ),
+                    max_context_window: entry.max_context_window.filter(|n| *n > 0),
                     id,
                     apis: BTreeMap::from([("chat-completions".to_owned(), BASE_URL.to_owned())]),
                     max_tokens: Some(DEFAULT_MAX_TOKENS),
@@ -90,6 +91,8 @@ struct Entry {
     id: String,
     #[serde(default, alias = "context_length")]
     context_window: Option<u64>,
+    #[serde(default)]
+    max_context_window: Option<u64>,
 }
 
 /// The public /models endpoint normally supplies only an ID. Keep distinct

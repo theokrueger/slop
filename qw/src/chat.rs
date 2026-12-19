@@ -186,6 +186,14 @@ pub enum ChatItem {
 }
 
 impl ChatItem {
+    pub(crate) fn user_with_images(text: String, images: Vec<ImageBlock>) -> Self {
+        if images.is_empty() {
+            Self::User(text)
+        } else {
+            Self::UserWithImages { text, images }
+        }
+    }
+
     pub fn user_text(&self) -> Option<&str> {
         match self {
             Self::User(text) | Self::UserWithImages { text, .. } => Some(text),

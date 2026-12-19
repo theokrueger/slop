@@ -217,7 +217,15 @@ impl Editor {
         for (index, grapheme) in self.text.grapheme_indices(true) {
             if grapheme == "\n" {
                 if self.cursor == index {
-                    cursor = Some((row, column.min(width.saturating_sub(1))));
+                    // At the end of an exactly full line the cursor needs
+                    // its own row, just as it does at the end of the buffer.
+                    if column >= width {
+                        lines.push(String::new());
+                        row_logical.push(logical);
+                        row += 1;
+                        column = 0;
+                    }
+                    cursor = Some((row, column));
                 }
                 lines.push(String::new());
                 logical += 1;
@@ -380,6 +388,14 @@ mod tests {
 
         let wrapped = editor("abcdef", 3).wrapped(3);
         assert_eq!(wrapped.lines, ["abc", "def"]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (1, 0));
+    }
+
+    #[test]
+    fn cursor_before_newline_does_not_cover_a_full_rows_last_character() {
+        let wrapped = editor("a界\nnext", 4).wrapped(3);
+        assert_eq!(wrapped.lines, ["a界", "", "nex", "t"]);
+        assert_eq!(wrapped.row_logical, [0, 0, 1, 1]);
         assert_eq!((wrapped.cursor_row, wrapped.cursor_column), (1, 0));
     }
 

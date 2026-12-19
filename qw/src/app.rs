@@ -8,6 +8,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::aside;
 use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
@@ -51,6 +52,7 @@ struct CompactionRun {
 
 struct GoalRun {
     generation: u64,
+    cost_usd: f64,
     result: anyhow::Result<goal::Evaluation>,
 }
 
@@ -107,6 +109,7 @@ pub(crate) struct SessionView {
     pub(crate) message: Option<String>,
     pub(crate) input: Option<String>,
     pub(crate) rename_path: Option<PathBuf>,
+    pub(crate) pending_delete: Option<PathBuf>,
 }
 
 impl SessionView {
@@ -119,6 +122,7 @@ impl SessionView {
             message: None,
             input: None,
             rename_path: None,
+            pending_delete: None,
         };
         view.reload(cwd, custom, data_dir);
         view
@@ -410,7 +414,7 @@ impl McpAddForm {
     fn pop_text(&mut self) {
         let field = self.selected_field();
         if let Some(value) = self.value_mut(field) {
-            value.pop();
+            pop_grapheme(value);
         }
         self.error = None;
     }
@@ -577,7 +581,7 @@ pub struct App {
     command_menu_draft: Option<(String, usize)>,
     placeholder_fill: Option<PlaceholderFill>,
     prompt_history_index: Option<usize>,
-    prompt_history_draft: Option<String>,
+    prompt_history_draft: Option<Editor>,
     pub(crate) provider_view: Option<ProviderView>,
     pub(crate) mcp_view: Option<McpView>,
     mcp_refresh: Option<Receiver<Result<String, String>>>,
@@ -617,6 +621,7 @@ pub struct App {
     live_tools: HashMap<String, Instant>,
     queued_tools: HashSet<String>,
     compaction: Option<Receiver<CompactionRun>>,
+    resume_after_compaction: bool,
     should_quit: bool,
 }
 
@@ -692,6 +697,7 @@ impl App {
             live_tools: HashMap::new(),
             queued_tools: HashSet::new(),
             compaction: None,
+            resume_after_compaction: false,
             should_quit: false,
         };
         app.refresh_git_branch();
@@ -803,13 +809,14 @@ impl App {
                     self.tps.finish_message(tokens, now);
                     self.refresh_tps(now, true);
                 }
-                StreamUpdate::QueueDelivered(kind, text) => {
+                StreamUpdate::QueueDelivered(kind, item) => {
                     self.status.state = SessionState::Working;
-                    self.deliver_queued(kind, text);
+                    self.deliver_queued(kind, item);
                 }
             }
         }
         if let Some(items) = self.harness.poll_response() {
+            let paused_for_compaction = self.harness.take_compaction_pause();
             if items
                 .iter()
                 .any(|item| matches!(item, ChatItem::Error { .. }))
@@ -819,8 +826,10 @@ impl App {
                 self.restore_queued_drafts();
             } else {
                 self.finish_streaming();
-                self.steer_queue.clear();
-                self.follow_up_queue.clear();
+                if !paused_for_compaction {
+                    self.steer_queue.clear();
+                    self.follow_up_queue.clear();
+                }
             }
             let assistant_replied = items
                 .iter()
@@ -837,12 +846,18 @@ impl App {
                 SessionState::Done
             };
             self.follow_bottom();
-            self.maybe_compact();
-            if assistant_replied
-                && self.goal.is_active()
-                && self.goal_pending_continuation.is_none()
-            {
-                self.goal_pending_eval = true;
+            if paused_for_compaction {
+                if !self.start_compaction_with_resume(false, true) {
+                    self.dispatch_prompt("");
+                }
+            } else {
+                self.maybe_compact();
+                if assistant_replied
+                    && self.goal.is_active()
+                    && self.goal_pending_continuation.is_none()
+                {
+                    self.goal_pending_eval = true;
+                }
             }
         }
         self.tick_live_tool();
@@ -1081,6 +1096,7 @@ impl App {
                         run.system_prompt,
                     ),
                     Err(error) => {
+                        self.resume_after_compaction = false;
                         self.status.state = SessionState::Done;
                         self.push_chat(ChatItem::Error {
                             source: "compaction".into(),
@@ -1093,6 +1109,7 @@ impl App {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.compaction = None;
+                self.resume_after_compaction = false;
                 self.status.state = SessionState::Done;
                 self.push_chat(ChatItem::Error {
                     source: "compaction".into(),
@@ -1336,7 +1353,7 @@ impl App {
                     .and_then(|view| view.login.as_mut())
                     .and_then(|login| login.input.as_mut())
                 {
-                    input.pop();
+                    pop_grapheme(input);
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1707,16 +1724,25 @@ impl App {
         if self.compaction.is_some() || self.status.state != SessionState::Done {
             return;
         }
-        let limit = self.status.context_limit;
-        if limit == 0 {
+        let budget = self
+            .current_model
+            .as_ref()
+            .and_then(compaction::CompactionBudget::from_model)
+            .or_else(|| compaction::CompactionBudget::from_window(self.status.context_limit));
+        let Some(budget) = budget else {
             return;
-        }
-        if self.status.context_used > limit.saturating_sub(compaction::RESERVE_TOKENS) {
+        };
+        if budget.should_compact(self.status.context_used) {
             self.start_compaction(false);
         }
     }
 
     pub(crate) fn start_compaction(&mut self, manual: bool) -> bool {
+        self.start_compaction_with_resume(manual, false)
+    }
+
+    fn start_compaction_with_resume(&mut self, manual: bool, resume: bool) -> bool {
+        self.resume_after_compaction = false;
         if self.compaction.is_some() {
             if manual {
                 self.chat.push(ChatItem::System {
@@ -1732,14 +1758,7 @@ impl App {
             if !manual {
                 return false;
             }
-            // Manual compaction is treated as an interrupt.
-            self.harness.cancel();
-            self.finish_streaming();
-            self.tps.start_message();
-            self.steer_queue.clear();
-            self.follow_up_queue.clear();
-            self.pause_goal_after_interrupt();
-            self.abort_live_tools();
+            self.interrupt_run();
         }
         let Some(model) = self.current_model.clone() else {
             if manual {
@@ -1751,10 +1770,11 @@ impl App {
             }
             return false;
         };
-        let Some(preparation) = self
-            .session
-            .prepare_compaction(compaction::KEEP_RECENT_TOKENS)
-        else {
+        let keep_recent = compaction::CompactionBudget::from_model(&model)
+            .map_or(compaction::KEEP_RECENT_TOKENS, |budget| {
+                budget.keep_recent_tokens
+            });
+        let Some(preparation) = self.session.prepare_compaction(keep_recent) else {
             if manual {
                 self.push_chat(ChatItem::System {
                     name: "compaction".into(),
@@ -1787,6 +1807,7 @@ impl App {
             });
         });
         self.compaction = Some(receiver);
+        self.resume_after_compaction = resume;
         self.status.state = SessionState::Compacting;
         true
     }
@@ -1798,28 +1819,7 @@ impl App {
         model: ModelChoice,
         system_prompt: String,
     ) {
-        let usage = outcome.usage;
-        let cost_usd = (usage.input_tokens as f64 * model.input_cost
-            + usage.output_tokens as f64 * model.output_cost
-            + usage.cache_read_tokens as f64 * model.cache_read_cost
-            + usage.cache_write_tokens as f64 * model.cache_write_cost)
-            / 1_000_000.0;
-        if cost_usd > 0.0 {
-            let _ = self.session.append_usage(SessionUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                context_tokens: 0,
-                context_estimated: false,
-                context_prompt_tokens: 0,
-                context_cache_read_tokens: 0,
-                context_cache_write_tokens: 0,
-                cost_usd,
-                missed_tokens: 0,
-                missed_cost: 0.0,
-            });
-        }
+        self.record_auxiliary_cost(outcome.usage.cost_usd(&model));
         if let Err(error) = self.session.append_compaction(
             &outcome.summary,
             &preparation.first_kept_entry_id,
@@ -1827,6 +1827,7 @@ impl App {
             outcome.details,
             Some(&system_prompt),
         ) {
+            self.resume_after_compaction = false;
             self.status.state = SessionState::Done;
             self.push_chat(ChatItem::Error {
                 source: "compaction".into(),
@@ -1835,10 +1836,18 @@ impl App {
             });
             return;
         }
-        let session = self.session.clone();
-        self.install_session(session);
+        // This is still the same branch: keep its goal, asides and worker team.
+        self.set_chat(self.session.chat_items_with_context());
+        self.clear_selection();
+        self.reset_prompt_history();
+        self.cache_baseline = None;
+        self.status.cache_hit_rate = None;
+        (self.status.context_used, self.status.context_estimated) = self.session.context_usage();
         self.status.state = SessionState::Done;
         self.chat_scroll.scroll_to_bottom();
+        if std::mem::take(&mut self.resume_after_compaction) {
+            self.dispatch_prompt("");
+        }
     }
 
     /// Add a runtime-produced item. ChatScroll preserves the current anchor
@@ -1868,17 +1877,6 @@ impl App {
         self.menu.as_ref()
     }
 
-    /// Stop the current team and start with a fresh subagent hub.
-    pub(crate) fn reset_subagents(&mut self) {
-        self.subagents.shutdown();
-        self.subagents = crate::subagents::SubagentHub::new();
-        self.subagent_running_count = 0;
-        self.subagent_cost_accounted = 0.0;
-        self.process_running_count = 0;
-        self.subagent_wake_suppressed = false;
-        self.sync_active_modes();
-    }
-
     /// Persist/stop the current team and load the team bound to the active
     /// session branch, if any.
     fn reload_subagents_for_current_session(&mut self) {
@@ -1889,7 +1887,7 @@ impl App {
             None
         };
         let mut loaded = None;
-        let has_tree = tree_id.is_some();
+        self.subagent_cost_accounted = 0.0;
         if let Some(tree_id) = tree_id {
             let session_dir = self
                 .session
@@ -1922,9 +1920,6 @@ impl App {
             }
         }
         self.subagents = loaded.unwrap_or_else(crate::subagents::SubagentHub::new);
-        if !has_tree {
-            self.subagent_cost_accounted = 0.0;
-        }
         self.subagent_running_count = 0;
         self.process_running_count = 0;
         self.subagent_wake_suppressed = false;
@@ -1964,11 +1959,13 @@ impl App {
         } else {
             None
         };
-        let switched_tree =
-            session.id() != previous_session_id || target_tree_id != previous_tree_id;
+        let switched_tree = session.id() != previous_session_id
+            || target_tree_id.is_none()
+            || target_tree_id != previous_tree_id;
         self.reset_prompt_history();
         self.harness.cancel();
         self.compaction = None;
+        self.resume_after_compaction = false;
         self.finish_streaming();
         self.live_tools.clear();
         self.queued_tools.clear();
@@ -2007,20 +2004,19 @@ impl App {
                 reported,
             });
         (self.status.context_used, self.status.context_estimated) = self.session.context_usage();
-        self.steer_queue.clear();
-        self.follow_up_queue.clear();
+        self.restore_queued_drafts();
         self.tps.reset();
         self.tps_rendered_at = Instant::now();
         self.status.tokens_per_second = 0.0;
-        if self.session.id() != previous_session_id {
-            self.goal = Goal::default();
-            self.goal_evaluation = None;
-            self.goal_pending_eval = false;
-            self.goal_pending_continuation = None;
-            self.goal_last_turn_used_tools = false;
-            self.aside_runs.clear();
-            self.sync_active_modes();
-        }
+        // Navigation (including /clear and /branch) can change the conversation
+        // without changing the session ID. Never deliver old work to the new leaf.
+        self.goal = Goal::default();
+        self.goal_evaluation = None;
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.goal_last_turn_used_tools = false;
+        self.aside_runs.clear();
+        self.sync_active_modes();
         if switched_tree {
             self.reload_subagents_for_current_session();
         }
@@ -2047,6 +2043,7 @@ impl App {
                         id,
                         name: String::new(),
                         context_window: None,
+                        max_context_window: None,
                         max_tokens: None,
                         input_cost: 0.0,
                         output_cost: 0.0,
@@ -2117,14 +2114,18 @@ impl App {
     }
 
     fn select_model(&mut self, model: ModelChoice) {
-        let provider = model.provider.clone();
-        let id = model.id.clone();
         let previous_level = self.status.thinking_level.clone();
         self.apply_model(model);
-        if self.status.thinking_level != previous_level {
+        if self.status.thinking_level != previous_level || self.session.thinking_level().is_none() {
             self.record_thinking_level();
         }
-        if let Err(error) = self.session.append_model_change(&provider, &id) {
+        self.record_model();
+    }
+
+    fn record_model(&mut self) {
+        if let Some(model) = &self.current_model
+            && let Err(error) = self.session.append_model_change(&model.provider, &model.id)
+        {
             self.chat.push(ChatItem::Error {
                 source: "session".into(),
                 body: format!("Could not record model change: {error:#}"),
@@ -2133,7 +2134,7 @@ impl App {
         }
     }
 
-    fn deliver_queued(&mut self, kind: QueueKind, text: String) {
+    fn deliver_queued(&mut self, kind: QueueKind, item: ChatItem) {
         match kind {
             QueueKind::Steer => {
                 self.steer_queue.pop_front();
@@ -2143,7 +2144,7 @@ impl App {
             }
         }
         self.finish_streaming();
-        self.push_chat(ChatItem::User(text));
+        self.push_chat(item);
         self.follow_bottom();
     }
 
@@ -2179,7 +2180,7 @@ impl App {
             }
             draft.push_str(&text);
         }
-        if self.command_menu || self.model_picker_open || self.command_menu_draft.is_some() {
+        if self.picker_open() || self.command_menu_draft.is_some() {
             let cursor = if let Some((previous, cursor)) = self.command_menu_draft.take() {
                 let offset = draft.len() + 1;
                 draft.push('\n');
@@ -2443,7 +2444,14 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let result = goal::evaluate(&data_dir, &model, &session_id, &objective, &summary);
-            let _ = sender.send(GoalRun { generation, result });
+            let cost_usd = result
+                .as_ref()
+                .map_or(0.0, |evaluation| evaluation.usage.cost_usd(&model));
+            let _ = sender.send(GoalRun {
+                generation,
+                cost_usd,
+                result,
+            });
         });
         self.goal_evaluation = Some(receiver);
         self.goal_pending_eval = false;
@@ -2466,37 +2474,32 @@ impl App {
         });
     }
 
-    fn apply_goal_usage(&mut self, usage: &providers::Usage) {
-        let Some(model) = self.current_model.as_ref() else {
-            return;
-        };
-        let cost_usd = (usage.input_tokens as f64 * model.input_cost
-            + usage.output_tokens as f64 * model.output_cost
-            + usage.cache_read_tokens as f64 * model.cache_read_cost
-            + usage.cache_write_tokens as f64 * model.cache_write_cost)
-            / 1_000_000.0;
+    /// Auxiliary requests count toward cost, not main-conversation context or cache usage.
+    fn record_auxiliary_cost(&mut self, cost_usd: f64) {
         if cost_usd <= 0.0 {
             return;
         }
-        let _ = self.session.append_usage(SessionUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            context_tokens: 0,
-            context_estimated: false,
-            context_prompt_tokens: 0,
-            context_cache_read_tokens: 0,
-            context_cache_write_tokens: 0,
+        if let Err(error) = self.session.append_usage(SessionUsage {
             cost_usd,
-            missed_tokens: 0,
-            missed_cost: 0.0,
-        });
+            ..SessionUsage::default()
+        }) {
+            self.chat.push(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Could not record usage: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
         self.status.cost_usd = (self.status.cost_usd + cost_usd).max(0.0);
     }
 
     fn apply_goal_evaluation(&mut self, run: GoalRun) {
         if run.generation != self.goal.generation() || !self.goal.is_active() {
+            return;
+        }
+        self.record_auxiliary_cost(run.cost_usd);
+        // A newer turn may have started *and finished* before this result arrived.
+        if self.goal_pending_eval || !self.goal_idle() {
+            self.goal_pending_eval = true;
             return;
         }
         let evaluation = match run.result {
@@ -2506,12 +2509,6 @@ impl App {
                 return;
             }
         };
-        self.apply_goal_usage(&evaluation.usage);
-        if !self.goal_idle() {
-            // A new turn started while the evaluator ran; judge it when it ends.
-            self.goal_pending_eval = true;
-            return;
-        }
         if evaluation.reached {
             self.goal.complete(&evaluation.reason);
             self.goal_pending_continuation = None;
@@ -2620,7 +2617,7 @@ impl App {
             queue.remove(index);
         }
 
-        if self.command_menu || self.model_picker_open {
+        if self.picker_open() || self.command_menu_draft.is_some() {
             self.close_menu();
             self.restore_command_draft();
         }
@@ -2686,7 +2683,7 @@ impl App {
             );
             let cost_usd = outcome
                 .as_ref()
-                .map(|answer| model_usage_cost(&model, &answer.usage))
+                .map(|answer| answer.usage.cost_usd(&model))
                 .unwrap_or_default();
             let _ = sender.send(AsideResult {
                 question,
@@ -2746,18 +2743,8 @@ impl App {
             self.subagent_cost_accounted = total;
             if delta > 0.0 {
                 match self.session.append_usage(SessionUsage {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    context_tokens: 0,
-                    context_estimated: false,
-                    context_prompt_tokens: 0,
-                    context_cache_read_tokens: 0,
-                    context_cache_write_tokens: 0,
                     cost_usd: delta,
-                    missed_tokens: 0,
-                    missed_cost: 0.0,
+                    ..SessionUsage::default()
                 }) {
                     Ok(()) => {
                         self.status.cost_usd = (self.status.cost_usd + delta).max(0.0);
@@ -2834,23 +2821,7 @@ impl App {
     }
 
     fn apply_aside(&mut self, result: AsideResult) {
-        if result.cost_usd > 0.0 {
-            let _ = self.session.append_usage(SessionUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                context_tokens: 0,
-                context_estimated: false,
-                context_prompt_tokens: 0,
-                context_cache_read_tokens: 0,
-                context_cache_write_tokens: 0,
-                cost_usd: result.cost_usd,
-                missed_tokens: 0,
-                missed_cost: 0.0,
-            });
-            self.status.cost_usd = (self.status.cost_usd + result.cost_usd).max(0.0);
-        }
+        self.record_auxiliary_cost(result.cost_usd);
         let elapsed_ms = result.elapsed.as_millis() as u64;
         match result.outcome {
             Ok(answer) => {
@@ -2910,7 +2881,7 @@ impl App {
         if let Some(context) = self
             .current_model
             .as_ref()
-            .and_then(|model| model.context_window)
+            .and_then(|model| model.active_context_window())
         {
             self.status.context_limit = context;
         }
@@ -3021,7 +2992,7 @@ impl App {
         } else {
             model.name.clone()
         };
-        self.status.context_limit = model.context_window.unwrap_or_default();
+        self.status.context_limit = model.active_context_window().unwrap_or_default();
         let levels = thinking_levels(&model);
         if !levels
             .iter()
@@ -3082,6 +3053,7 @@ impl App {
             id,
             name,
             context_window,
+            max_context_window,
         }) = self
             .menu
             .as_ref()
@@ -3113,6 +3085,7 @@ impl App {
                 id: id.clone(),
                 name: name.clone(),
                 context_window,
+                max_context_window,
                 max_tokens: None,
                 input_cost: 0.0,
                 output_cost: 0.0,
@@ -3184,6 +3157,8 @@ impl App {
         let closing_model_picker = std::mem::take(&mut self.model_picker_open);
         if closing_model_picker {
             self.model_choices.clear();
+        }
+        if closing_model_picker || self.command_menu {
             self.editor.clear();
         }
         self.menu = None;
@@ -3203,10 +3178,7 @@ impl App {
     }
 
     fn toggle_command_menu(&mut self) {
-        if self.model_picker_open {
-            self.close_menu();
-        }
-        if self.command_menu {
+        if self.picker_open() || self.command_menu_draft.is_some() {
             self.close_menu();
             self.restore_command_draft();
         } else {
@@ -3221,53 +3193,55 @@ impl App {
         }
     }
 
-    pub fn handle_event(&mut self, event: Event) {
-        self.sync_menu();
-        let modal = self.tree_view.is_some()
+    pub(crate) fn picker_open(&self) -> bool {
+        self.command_menu || self.model_picker_open
+    }
+
+    pub(crate) fn modal_open(&self) -> bool {
+        self.tree_view.is_some()
             || self.provider_view.is_some()
             || self.mcp_view.is_some()
             || self.session_view.is_some()
-            || self.branch_view.is_some();
+            || self.branch_view.is_some()
+    }
+
+    pub fn handle_event(&mut self, event: Event) {
+        self.sync_menu();
+        let modal = self.modal_open();
         match event {
             Event::Mouse(mouse) if modal => self.scroll_modal(mouse),
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.handle_key(key);
             }
-            Event::Paste(text) => {
+            Event::Paste(text) if modal => {
+                // Only the focused, single-line field may receive a paste. In
+                // particular, never paste credentials into the underlying prompt.
+                let text = text.lines().collect::<Vec<_>>().join(" ");
+                let text = text.replace('\t', " ").replace(char::is_control, "");
                 if let Some(form) = self.mcp_view.as_mut().and_then(|view| view.add.as_mut()) {
                     form.push_text(&text);
-                    return;
-                }
-                if let Some(input) = self
+                } else if let Some(input) = self
                     .mcp_view
                     .as_mut()
                     .and_then(|view| view.login.as_mut())
                     .and_then(|login| login.input.as_mut())
+                    .or_else(|| {
+                        self.provider_view
+                            .as_mut()
+                            .and_then(|view| view.input.as_mut())
+                    })
+                    .or_else(|| {
+                        self.session_view
+                            .as_mut()
+                            .and_then(|view| view.input.as_mut())
+                    })
                 {
                     input.push_str(&text);
-                    return;
                 }
-                if self.mcp_view.is_some() {
-                    return;
-                }
-                if self.provider_view.is_none() && self.session_view.is_none() {
-                    self.reset_prompt_history();
-                }
-                if let Some(input) = self
-                    .provider_view
-                    .as_mut()
-                    .and_then(|view| view.input.as_mut())
-                {
-                    input.push_str(&text);
-                } else if let Some(input) = self
-                    .session_view
-                    .as_mut()
-                    .and_then(|view| view.input.as_mut())
-                {
-                    input.push_str(&text);
-                } else {
-                    self.editor.insert_str(&text);
-                }
+            }
+            Event::Paste(text) => {
+                self.reset_prompt_history();
+                self.editor.insert_str(&text);
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Resize(_, _) => self.clear_selection(),
@@ -3302,31 +3276,21 @@ impl App {
             self.handle_session_key(key);
             return;
         }
-        if key.code == KeyCode::Esc {
-            if self.menu.is_some() || self.command_menu || self.model_picker_open {
-                let was_command_menu = self.command_menu;
+        let command_active = self.picker_open() || self.command_menu_draft.is_some();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('g')) {
+            if self.menu.is_some() || command_active {
                 self.close_menu();
-                if was_command_menu {
-                    self.restore_command_draft();
-                }
-            } else {
+                self.restore_command_draft();
+            } else if key.code == KeyCode::Esc {
                 self.open_tree();
             }
             return;
         }
-        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.menu.is_some() || self.command_menu || self.model_picker_open {
-                let was_command_menu = self.command_menu;
+        if control && key.code == KeyCode::Char('c') {
+            if command_active {
                 self.close_menu();
-                if was_command_menu {
-                    self.restore_command_draft();
-                }
-            }
-            return;
-        }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.model_picker_open {
-                self.close_menu();
+                self.restore_command_draft();
             } else {
                 self.cancel();
             }
@@ -3396,20 +3360,6 @@ impl App {
                 self.cycle_thinking_level();
             }
             KeyCode::Tab if self.menu.is_some() => self.complete_menu(),
-            KeyCode::PageUp if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.menu.is_some() {
-                    self.select_menu_first();
-                } else {
-                    self.scroll_chat_home();
-                }
-            }
-            KeyCode::PageDown if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.menu.is_some() {
-                    self.select_menu_last();
-                } else {
-                    self.scroll_chat_end();
-                }
-            }
             KeyCode::PageUp if self.menu.is_some() => self.select_menu_page(false),
             KeyCode::PageDown if self.menu.is_some() => self.select_menu_page(true),
             KeyCode::PageUp => {
@@ -3433,8 +3383,15 @@ impl App {
                 self.reset_prompt_history();
                 self.editor.newline();
             }
-            KeyCode::Enter if self.menu.is_some() || self.model_picker_open => {
+            KeyCode::Enter
+                if self.menu.is_some() || self.model_picker_open || self.command_menu =>
+            {
                 self.accept_menu();
+            }
+            KeyCode::Enter if self.command_menu_draft.is_some() => {
+                if slash_invocation(self.editor.text()).is_some() {
+                    self.submit();
+                }
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.follow_up_submit();
@@ -3490,8 +3447,14 @@ impl App {
             }
             KeyCode::Left => self.editor.move_left(),
             KeyCode::Right => self.editor.move_right(),
-            KeyCode::Up if self.at_first_prompt_line() && self.move_prompt_history(false) => {}
-            KeyCode::Down if self.at_last_prompt_line() && self.move_prompt_history(true) => {}
+            KeyCode::Up
+                if !command_active
+                    && self.at_first_prompt_line()
+                    && self.move_prompt_history(false) => {}
+            KeyCode::Down
+                if !command_active
+                    && self.at_last_prompt_line()
+                    && self.move_prompt_history(true) => {}
             KeyCode::Up => self.editor.move_up(),
             KeyCode::Down => self.editor.move_down(),
             KeyCode::Home => self.scroll_chat_home(),
@@ -3507,29 +3470,17 @@ impl App {
         let text = match paste {
             crate::images::ClipboardPaste::Text(text) => text,
             crate::images::ClipboardPaste::Image { bytes, mime_type } => {
-                let extension = match mime_type.as_str() {
-                    "image/png" => "png",
-                    "image/jpeg" | "image/jpg" => "jpg",
-                    "image/gif" => "gif",
-                    "image/webp" => "webp",
-                    _ => "png",
-                };
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_nanos());
-                let path = std::env::temp_dir().join(format!(
-                    "qw-clipboard-{}-{nanos}.{extension}",
-                    std::process::id()
-                ));
-                if let Err(error) = std::fs::write(&path, bytes) {
-                    self.push_chat(ChatItem::Error {
-                        source: "clipboard".into(),
-                        body: format!("Could not save pasted image: {error}"),
-                        timing: Timing::new(0, 0),
-                    });
-                    return;
+                match crate::images::save_clipboard_image(&bytes, &mime_type) {
+                    Ok(path) => shell_words::quote(&path.to_string_lossy()).into_owned(),
+                    Err(error) => {
+                        self.push_chat(ChatItem::Error {
+                            source: "clipboard".into(),
+                            body: format!("Could not save pasted image: {error}"),
+                            timing: Timing::new(0, 0),
+                        });
+                        return;
+                    }
                 }
-                path.to_string_lossy().into_owned()
             }
         };
         let cursor = self.editor.cursor();
@@ -3545,6 +3496,11 @@ impl App {
         }
         self.reset_prompt_history();
         self.editor.insert_str(&insertion);
+    }
+
+    pub(crate) fn apply_external_edit(&mut self, text: &str) {
+        self.reset_prompt_history();
+        self.editor.set_text(text);
     }
 
     fn reset_prompt_history(&mut self) {
@@ -3584,8 +3540,7 @@ impl App {
                 self.editor.set_text(&history[next]);
             } else {
                 self.prompt_history_index = None;
-                self.editor
-                    .set_text(&self.prompt_history_draft.take().unwrap_or_default());
+                self.editor = self.prompt_history_draft.take().unwrap_or_default();
             }
             true
         } else if history.is_empty() {
@@ -3595,7 +3550,7 @@ impl App {
                 .prompt_history_index
                 .map_or(history.len() - 1, |index| index.saturating_sub(1));
             if self.prompt_history_index.is_none() {
-                self.prompt_history_draft = Some(self.editor.text().to_owned());
+                self.prompt_history_draft = Some(self.editor.clone());
             }
             self.prompt_history_index = Some(next);
             self.editor.set_text(&history[next]);
@@ -3663,6 +3618,9 @@ impl App {
         };
         for _ in 0..MOUSE_SCROLL_LINES {
             if let Some(view) = &mut self.mcp_view {
+                if view.add.is_some() || view.login.is_some() {
+                    return;
+                }
                 if view.tool_selection.is_some() {
                     view.move_tool_selection(forward, 1);
                 } else if view.detail {
@@ -3681,7 +3639,7 @@ impl App {
                     view.select(forward);
                 }
             } else if let Some(view) = &mut self.session_view {
-                if view.input.is_none() {
+                if view.input.is_none() && view.pending_delete.is_none() {
                     view.select(forward);
                 }
             } else if let Some(view) = &mut self.branch_view {
@@ -3769,6 +3727,8 @@ impl App {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
+            KeyCode::Home => view.selected = 0,
+            KeyCode::End => view.selected = view.points.len().saturating_sub(1),
             KeyCode::PageUp => {
                 view.selected = view.selected.saturating_sub(5);
             }
@@ -3783,37 +3743,25 @@ impl App {
                     self.branch_view = Some(view);
                     return;
                 };
-                let previous_session = self.session.clone();
-                let result = self
-                    .session
-                    .branch_at(&point.id)
-                    .map(|()| self.session.clone());
+                let mut session = self.session.clone();
+                let result = session.branch_at(&point.id).and_then(|()| {
+                    if session.is_persisted() {
+                        session.begin_agent_tree()?;
+                    }
+                    Ok(())
+                });
                 match result {
-                    Ok(mut session) => {
-                        let message = format!("Branched at: {}", point.text);
-                        session
-                            .append_message(ChatItem::System {
-                                name: "session".into(),
-                                params: String::new(),
-                                body: message,
-                                timing: Timing::new(0, 0),
-                            })
-                            .ok();
-                        if session.is_persisted()
-                            && let Err(error) = session.begin_agent_tree()
-                        {
-                            self.session = previous_session;
-                            view.message = Some(format!("Could not branch: {error:#}"));
-                            self.branch_view = Some(view);
-                            return;
-                        }
+                    Ok(()) => {
                         self.install_session(session);
+                        self.push_chat(ChatItem::System {
+                            name: "session".into(),
+                            params: String::new(),
+                            body: format!("Branched at: {}", point.text),
+                            timing: Timing::new(0, 0),
+                        });
                         return;
                     }
-                    Err(error) => {
-                        self.session = previous_session;
-                        view.message = Some(format!("Could not branch: {error:#}"));
-                    }
+                    Err(error) => view.message = Some(format!("Could not branch: {error:#}")),
                 }
             }
             _ => {}
@@ -3829,6 +3777,25 @@ impl App {
             return;
         };
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
+
+        if let Some(path) = view.pending_delete.take() {
+            if matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                let message = match session::delete_archive(&path) {
+                    Ok(()) => "Archived session permanently deleted.".into(),
+                    Err(error) => format!("Could not delete archive: {error:#}"),
+                };
+                view.reload(&cwd, custom.as_deref(), &data_dir);
+                view.message = Some(message);
+            } else {
+                view.message = Some("Deletion cancelled.".into());
+            }
+            self.session_view = Some(view);
             return;
         }
 
@@ -3860,7 +3827,7 @@ impl App {
                     view.message = message;
                 }
                 KeyCode::Backspace => {
-                    input.pop();
+                    pop_grapheme(input);
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.clear();
@@ -3884,6 +3851,8 @@ impl App {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return,
             KeyCode::Up => view.select(false),
             KeyCode::Down => view.select(true),
+            KeyCode::Home => view.selected = 0,
+            KeyCode::End => view.selected = view.sessions.len().saturating_sub(1),
             KeyCode::PageUp => view.selected = view.selected.saturating_sub(5),
             KeyCode::PageDown => {
                 view.selected = view
@@ -3929,12 +3898,10 @@ impl App {
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 if let Some(info) = view.selected().cloned() {
                     if info.archived {
-                        let message = match session::delete_archive(&info.path) {
-                            Ok(()) => "Archived session permanently deleted.".into(),
-                            Err(error) => format!("Could not delete archive: {error:#}"),
-                        };
-                        view.reload(&cwd, custom.as_deref(), &data_dir);
-                        view.message = Some(message);
+                        view.pending_delete = Some(info.path);
+                        view.message = Some(
+                            "Permanently delete archive? y=yes | any other key cancels".into(),
+                        );
                     } else if Some(info.path.as_path()) == self.session.file() {
                         view.message = Some("Cannot archive the active session.".into());
                     } else {
@@ -4045,6 +4012,16 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Home | KeyCode::End => {
+                if let Some(view) = self.provider_view.as_mut() {
+                    view.selected = if key.code == KeyCode::Home {
+                        0
+                    } else {
+                        view.statuses.len().saturating_sub(1)
+                    };
+                }
+                return;
+            }
             KeyCode::PageUp => {
                 if let Some(view) = self.provider_view.as_mut() {
                     view.selected = view.selected.saturating_sub(5);
@@ -4078,7 +4055,7 @@ impl App {
                                 view.oauth_state = Some(state);
                                 view.input = Some(String::new());
                                 view.message = Some(format!(
-                                    "Browser opened. Paste the final callback URL (or code&state) here: {url}"
+                                    "Open this URL to sign in, then paste the callback URL:\n{url}"
                                 ));
                             }
                             Err(error) => {
@@ -4182,7 +4159,7 @@ impl App {
                     submit = Some(std::mem::take(input));
                 }
                 KeyCode::Backspace => {
-                    input.pop();
+                    pop_grapheme(input);
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.clear();
@@ -4212,7 +4189,8 @@ impl App {
                         view.base_url = Some(url);
                         view.entering_base_url = false;
                         view.input = Some(String::new());
-                        view.message = Some("Gateway saved; enter an API key or leave it blank for a local gateway.".into());
+                        view.message =
+                            Some("Enter an API key or leave it blank for a local gateway.".into());
                     }
                     Some(Err(error)) => {
                         view.input = Some(api_key);
@@ -4265,29 +4243,36 @@ impl App {
         }
     }
 
+    /// Both Ctrl+C and manual compaction interrupt the current request.
+    /// Preserve partial history and return undelivered input to the editor.
+    fn interrupt_run(&mut self) {
+        self.harness.cancel();
+        self.subagent_wake_suppressed = true;
+        self.commit_partial_stream(&[]);
+        self.tps.start_message();
+        self.restore_queued_drafts();
+        self.pause_goal_after_interrupt();
+        self.abort_live_tools();
+        self.push_chat(ChatItem::Error {
+            source: "aborted".into(),
+            body: "Request aborted.".into(),
+            timing: Timing::new(0, 0),
+        });
+        self.status.state = SessionState::Done;
+    }
+
     fn cancel(&mut self) {
         if !self.editor.is_empty() {
+            self.reset_prompt_history();
             self.editor.clear();
         } else if self.harness.is_running() {
-            self.harness.cancel();
-            self.subagent_wake_suppressed = true;
-            self.commit_partial_stream(&[]);
-            self.tps.start_message();
-            self.restore_queued_drafts();
+            self.interrupt_run();
+        } else if self.goal_evaluation.is_some() {
             self.pause_goal_after_interrupt();
-            self.abort_live_tools();
-            self.push_chat(ChatItem::Error {
-                source: "aborted".into(),
-                body: "Request aborted.".into(),
-                timing: Timing::new(0, 0),
-            });
-            self.status.state = if self.chat.is_empty() {
-                SessionState::New
-            } else {
-                SessionState::Done
-            };
+            self.clear_evaluating_state();
         } else if self.compaction.is_some() {
             self.compaction = None;
+            self.resume_after_compaction = false;
             self.status.state = SessionState::Done;
         } else {
             self.should_quit = true;
@@ -4323,25 +4308,25 @@ impl App {
                     self.tree_view = Some(view);
                     return;
                 };
-                let previous_session = self.session.clone();
-                if let Ok(editor_text) = self.session.navigate_to(&id) {
-                    let mut session = self.session.clone();
-                    if session.is_persisted()
-                        && let Err(error) = session.begin_agent_tree()
-                    {
-                        self.session = previous_session;
-                        self.tree_view = Some(view);
-                        self.show_error(format!(
-                            "Could not navigate to a new agent branch: {error:#}"
-                        ));
-                        return;
+                let mut session = self.session.clone();
+                let result = session.navigate_to(&id).and_then(|text| {
+                    if session.is_persisted() {
+                        session.begin_agent_tree()?;
                     }
-                    self.install_session(session);
-                    if let Some(text) = editor_text {
-                        self.editor.set_text(&text);
+                    Ok(text)
+                });
+                match result {
+                    Ok(editor_text) => {
+                        self.install_session(session);
+                        if let Some(text) = editor_text {
+                            self.editor.set_text(&text);
+                        }
                     }
-                    return;
+                    Err(error) => self.show_error(format!(
+                        "Could not navigate to a new agent branch: {error:#}"
+                    )),
                 }
+                return;
             }
             _ => {}
         }
@@ -4439,8 +4424,15 @@ impl App {
                 id,
                 name,
                 context_window,
+                max_context_window,
                 ..
-            } => self.apply_model_selection(provider, id, name, context_window),
+            } => self.apply_model_selection(
+                provider,
+                id,
+                name,
+                context_window,
+                max_context_window,
+            ),
         }
     }
 
@@ -4469,17 +4461,21 @@ impl App {
                 id,
                 name,
                 context_window,
+                max_context_window,
                 ..
-            } => self.apply_model_selection(provider, id, name, context_window),
+            } => self.apply_model_selection(
+                provider,
+                id,
+                name,
+                context_window,
+                max_context_window,
+            ),
         }
     }
 
     fn complete_command(&mut self, command: &'static str) {
-        // Completing from the Alt+X menu moves the editor into slash-command
-        // mode, so drop the saved draft rather than stranding it.
-        if self.command_menu {
-            self.command_menu_draft = None;
-        }
+        // Tab changes the filter into a slash command, but the original
+        // draft remains recoverable until execution or dismissal.
         self.command_menu = false;
         let invocation = command_invocation(command, self.editor.text());
         let completed = if invocation.contains(char::is_whitespace) {
@@ -4571,6 +4567,7 @@ impl App {
         id: String,
         name: String,
         context_window: Option<u64>,
+        max_context_window: Option<u64>,
     ) {
         let model = self
             .model_choices
@@ -4583,6 +4580,7 @@ impl App {
                 id,
                 name,
                 context_window,
+                max_context_window,
                 max_tokens: None,
                 input_cost: 0.0,
                 output_cost: 0.0,
@@ -4660,25 +4658,21 @@ impl App {
         self.clear_selection();
         let prompt = self.editor.take();
         let prompt = prompt.trim_end().to_owned();
-        let cwd = self.session.cwd().to_owned();
-        let extracted = crate::images::extract_prompt_images(&prompt, &cwd);
-        let prompt_text = if extracted.hints.is_empty() {
-            prompt
-        } else {
-            format!("{prompt}\n\n{}", extracted.hints.join("\n"))
-        };
-        if extracted.images.is_empty() {
-            self.push_chat(ChatItem::User(prompt_text.clone()));
-        } else {
-            self.push_chat(ChatItem::UserWithImages {
-                text: prompt_text.clone(),
-                images: extracted.images,
-            });
-        }
+        let (prompt_text, images) =
+            crate::images::extract_prompt_images(&prompt, self.session.cwd()).into_prompt(prompt);
+        self.push_chat(ChatItem::user_with_images(prompt_text.clone(), images));
         self.dispatch_prompt(&prompt_text);
     }
 
     fn dispatch_prompt(&mut self, prompt: &str) {
+        // Configured defaults and models inherited by /new or /clear did not
+        // pass through the picker. Bind them to this branch before first use.
+        if self.current_model.is_some() && self.session.model().is_none() {
+            self.record_model();
+            if self.session.thinking_level().is_none() {
+                self.record_thinking_level();
+            }
+        }
         self.ensure_agent_tree();
         self.subagent_wake_suppressed = false;
         self.chat_scroll.scroll_to_bottom();
@@ -4697,6 +4691,11 @@ impl App {
             .session
             .compaction_system_prompt()
             .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, model.as_ref()));
+        let force_compaction_tokens = model
+            .as_ref()
+            .and_then(compaction::CompactionBudget::from_model)
+            .map(|budget| budget.force_trigger_tokens())
+            .filter(|limit| *limit > 0);
         let responses = self.harness.submit_with_context(HarnessContext {
             prompt,
             history: &self.chat,
@@ -4708,6 +4707,7 @@ impl App {
             thinking_level: &thinking_level,
             system_prompt: &system_prompt,
             subagents: Some(self.subagents.clone()),
+            force_compaction_tokens,
         });
         for response in responses {
             self.push_chat(response);
@@ -4846,14 +4846,20 @@ fn trim_live_tool_output(output: &mut String) {
         }
         output.drain(..start);
     }
-    let line_count = output.bytes().filter(|byte| *byte == b'\n').count();
-    if line_count >= MAX_LIVE_LINES
+    let line_count = output.lines().count();
+    if line_count > MAX_LIVE_LINES
         && let Some(start) = output
             .match_indices('\n')
-            .nth(line_count - MAX_LIVE_LINES)
+            .nth(line_count - MAX_LIVE_LINES - 1)
             .map(|(index, _)| index + 1)
     {
         output.drain(..start);
+    }
+}
+
+fn pop_grapheme(text: &mut String) {
+    if let Some((start, _)) = text.grapheme_indices(true).next_back() {
+        text.truncate(start);
     }
 }
 
@@ -4862,6 +4868,8 @@ fn navigation_key(key: KeyEvent) -> KeyEvent {
         return key;
     }
     let code = match key.code {
+        KeyCode::PageUp => KeyCode::Home,
+        KeyCode::PageDown => KeyCode::End,
         KeyCode::Char('n') => KeyCode::Down,
         KeyCode::Char('p') => KeyCode::Up,
         _ => return key,
@@ -4876,7 +4884,7 @@ fn slash_invocation(text: &str) -> Option<(&'static str, String)> {
     Some((command.name(), text.to_owned()))
 }
 
-/// Start of the argument token under the cursor, after a slash command name.
+/// Keep the placeholder active only while editing the same command’s arguments.
 fn placeholder_matches(text: &str, cursor: usize, command: &str) -> bool {
     let Some(rest) = text.strip_prefix('/') else {
         return false;
@@ -4886,6 +4894,7 @@ fn placeholder_matches(text: &str, cursor: usize, command: &str) -> bool {
     name_len < rest.len() && &rest[..name_len] == command && cursor > name_end
 }
 
+/// Start of the argument token under the cursor, after a slash command name.
 fn argument_token_start(text: &str, cursor: usize) -> Option<usize> {
     let cursor = cursor.min(text.len());
     let rest = text.strip_prefix('/')?;
@@ -4903,14 +4912,6 @@ fn argument_token_start(text: &str, cursor: usize) -> Option<usize> {
         start -= character.len_utf8();
     }
     Some(start)
-}
-
-fn model_usage_cost(model: &ModelChoice, usage: &providers::Usage) -> f64 {
-    (usage.input_tokens as f64 * model.input_cost
-        + usage.output_tokens as f64 * model.output_cost
-        + usage.cache_read_tokens as f64 * model.cache_read_cost
-        + usage.cache_write_tokens as f64 * model.cache_write_cost)
-        / 1_000_000.0
 }
 
 fn command_invocation(name: &str, input: &str) -> String {
@@ -5345,6 +5346,21 @@ mod tests {
     }
 
     #[test]
+    fn history_restores_the_cursor_and_keeps_external_edits() {
+        let mut app = App::new("qw".into());
+        app.push_chat(ChatItem::User("previous".into()));
+        app.editor.set_text("current draft");
+        app.editor.set_cursor(4);
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.cursor(), 4);
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        app.apply_external_edit("edited");
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "edited");
+    }
+
+    #[test]
     fn prompt_up_down_cycles_history_and_restores_the_draft() {
         let mut app = App::new("qw".into());
         app.chat.push(ChatItem::User("first prompt".into()));
@@ -5509,8 +5525,8 @@ mod tests {
         app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT));
 
         updates.lock().unwrap().extend([
-            StreamUpdate::QueueDelivered(QueueKind::Steer, "steer one".into()),
-            StreamUpdate::QueueDelivered(QueueKind::FollowUp, "later".into()),
+            StreamUpdate::QueueDelivered(QueueKind::Steer, ChatItem::User("steer one".into())),
+            StreamUpdate::QueueDelivered(QueueKind::FollowUp, ChatItem::User("later".into())),
         ]);
         app.poll_harness();
 
@@ -6071,6 +6087,55 @@ mod tests {
     }
 
     #[test]
+    fn alt_x_preserves_the_draft_through_tab_execution_and_cancellation() {
+        let mut app = App::new("qw".into());
+        app.editor.set_text("draft text");
+        app.editor.set_cursor(3);
+        for exit in [KeyCode::Esc, KeyCode::Enter] {
+            app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+            app.handle_event(Event::Paste("name".into()));
+            app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+            app.handle_event(Event::Paste("new title".into()));
+            app.handle_event(key(exit, KeyModifiers::NONE));
+            assert_eq!(app.editor.text(), "draft text");
+            assert_eq!(app.editor.cursor(), 3);
+        }
+        assert_eq!(app.session.name().as_deref(), Some("new title"));
+    }
+
+    #[test]
+    fn an_unmatched_command_filter_never_becomes_a_prompt() {
+        let mut app = App::new("qw".into());
+        app.editor.set_text("keep this");
+        run_command(&mut app, "unknown");
+        assert!(app.chat.is_empty());
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.editor.text(), "keep this");
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn modal_paste_only_targets_the_active_field() {
+        let mut app = App::new("qw".into());
+        let data = tempfile::tempdir().unwrap();
+        app.provider_data_dir = data.path().to_owned();
+        app.editor.set_text("draft");
+        run_command(&mut app, "providers");
+        app.handle_event(Event::Paste("not a prompt".into()));
+        app.handle_event(key(KeyCode::PageDown, KeyModifiers::CONTROL));
+        let view = app.provider_view.as_mut().unwrap();
+        assert_eq!(view.selected, view.statuses.len() - 1);
+        view.input = Some(String::new());
+        app.handle_event(Event::Paste("first\r\nsecond\u{7}👩‍💻\n".into()));
+        app.handle_event(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(
+            app.provider_view.as_ref().unwrap().input.as_deref(),
+            Some("first second")
+        );
+        assert_eq!(app.editor.text(), "draft");
+    }
+
+    #[test]
     fn command_menu_saves_and_restores_the_prompt_draft() {
         let mut app = App::new("qw".into());
         app.handle_event(Event::Paste("draft prompt".into()));
@@ -6468,6 +6533,7 @@ mod tests {
             id: "test".into(),
             name: "Test Model".into(),
             context_window: Some(1_000_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -6477,6 +6543,7 @@ mod tests {
             default_thinking_level: String::new(),
             apis: std::collections::BTreeMap::new(),
         };
+        app.apply_model(model.clone());
         let preparation = app.session.prepare_compaction(1).unwrap();
         let (sender, receiver) = mpsc::channel();
         sender
@@ -6495,6 +6562,19 @@ mod tests {
         app.compaction = Some(receiver);
         app.poll_compaction();
 
+        let model = app.current_model().unwrap();
+        let expected = crate::harness::history_messages(&app.session.context_items(), model);
+        assert!(
+            expected[0]
+                .content
+                .contains("<summary>\ncheckpoint summary")
+        );
+        assert_eq!(crate::harness::history_messages(&app.chat, model), expected);
+        let reopened = SessionManager::open(app.session.file().unwrap(), Some(&sessions)).unwrap();
+        assert_eq!(
+            crate::harness::history_messages(&reopened.chat_items_with_context(), model),
+            expected
+        );
         assert_eq!(app.status.state, SessionState::Done);
         assert!(app.session.chat_items().iter().any(|item| {
             matches!(item, ChatItem::System { name, body, .. } if name == "compaction" && body == "checkpoint summary")
@@ -6517,6 +6597,7 @@ mod tests {
             id: "test".into(),
             name: "Test".into(),
             context_window: Some(1_000_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 2.0,
             output_cost: 6.0,
@@ -6577,6 +6658,7 @@ mod tests {
             id: "test".into(),
             name: "Test".into(),
             context_window: Some(1_000_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 2.0,
             output_cost: 6.0,
@@ -6660,6 +6742,7 @@ mod tests {
             id: "test".into(),
             name: "Test Model".into(),
             context_window: Some(1_000_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -6813,6 +6896,7 @@ mod tests {
             id: "test".into(),
             name: "Test Model".into(),
             context_window: Some(100_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -6968,6 +7052,11 @@ mod tests {
             .unwrap();
         app.session_view.as_mut().unwrap().selected = archived;
         app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(walks(&archives));
+        assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 2);
+        app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('y'), KeyModifiers::NONE));
         assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 1);
         assert!(!walks(&archives));
         assert!(
@@ -7059,6 +7148,7 @@ mod tests {
                         name: "Alpha Model".into(),
                         apis: std::collections::BTreeMap::new(),
                         context_window: Some(128_000),
+                        max_context_window: None,
                         max_tokens: None,
                         input_cost: 0.0,
                         output_cost: 0.0,
@@ -7073,6 +7163,7 @@ mod tests {
                         name: "Beta Model".into(),
                         apis: std::collections::BTreeMap::new(),
                         context_window: Some(256_000),
+                        max_context_window: None,
                         max_tokens: None,
                         input_cost: 0.0,
                         output_cost: 0.0,
@@ -7833,6 +7924,17 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn live_tool_output_keeps_exactly_the_limit_with_or_without_final_newline() {
+        for ending in ["", "\n"] {
+            let mut text = format!("old\n{}end{ending}", "line\n".repeat(1999));
+            trim_live_tool_output(&mut text);
+            assert_eq!(text.lines().count(), 2000);
+            assert!(text.starts_with("line"));
+            assert!(text.ends_with(&format!("end{ending}")));
+        }
+    }
+
+    #[test]
     fn live_tool_output_updates_one_visible_item_and_persists_completion_once() {
         let tool = |result: &str, elapsed| ChatItem::ToolCall {
             images: Vec::new(),
@@ -8279,6 +8381,7 @@ for line in sys.stdin:
             id: "test".into(),
             name: "Test".into(),
             context_window: Some(1_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -8312,6 +8415,7 @@ for line in sys.stdin:
             id: "test".into(),
             name: "Test".into(),
             context_window: Some(1_000),
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -8350,12 +8454,74 @@ for line in sys.stdin:
     fn evaluation_runner(app: &App, reached: bool, reason: &str) -> GoalRun {
         GoalRun {
             generation: app.goal.generation(),
+            cost_usd: 0.0,
             result: Ok(goal::Evaluation {
                 reached,
                 reason: reason.into(),
                 usage: providers::Usage::default(),
             }),
         }
+    }
+
+    #[test]
+    fn manual_compaction_preserves_partial_output_and_unsent_messages() {
+        let mut app = goal_test_app();
+        start_queue_run(&mut app);
+        app.append_stream_delta("partial answer");
+        app.handle_event(Event::Paste("not delivered".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.editor.set_text("draft");
+        run_command(&mut app, "compact");
+        assert!(!app.harness.is_running());
+        assert_eq!(app.status.state, SessionState::Done);
+        assert_eq!(app.editor.text(), "not delivered\ndraft");
+        assert!(
+            app.session
+                .chat_items()
+                .contains(&ChatItem::Assistant("partial answer".into()))
+        );
+    }
+
+    #[test]
+    fn clear_detaches_pending_work_even_without_changing_session_id() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "old goal");
+        app.goal_pending_continuation = Some("stale prompt".into());
+        let (_sender, receiver) = mpsc::channel();
+        app.aside_runs.push(receiver);
+        run_command(&mut app, "clear");
+        app.poll_goal();
+        assert!(!app.harness.is_running());
+        assert!(app.aside_runs.is_empty());
+        assert!(app.goal.objective().is_none());
+        assert!(app.chat.is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_pauses_an_evaluation_instead_of_quitting() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "test");
+        let (_sender, receiver) = mpsc::channel();
+        app.goal_evaluation = Some(receiver);
+        app.status.state = SessionState::Evaluating;
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+        assert_eq!(app.status.state, SessionState::Done);
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn late_goal_verdict_cannot_complete_a_newer_turn() {
+        let mut app = goal_test_app();
+        activate_goal_without_a_turn(&mut app, "test");
+        let mut old = evaluation_runner(&app, true, "old turn");
+        old.cost_usd = 0.25;
+        app.goal_pending_eval = true;
+        app.apply_goal_evaluation(old);
+        assert!(app.goal.is_active());
+        assert!(app.goal_pending_eval);
+        assert_eq!(app.status.cost_usd, 0.25);
+        assert_eq!(app.session.total_cost(), 0.25);
     }
 
     #[test]
@@ -8690,6 +8856,23 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn configured_model_and_inherited_level_survive_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        app_provider_catalog(directory.path(), "alpha", Some(128_000));
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.set_configured_model("opencode-go", "alpha");
+        app.install_session(SessionManager::new(directory.path(), Some(&sessions), true));
+        app.status.thinking_level = "high".into();
+        app.editor.set_text("question");
+        app.submit();
+        let saved = SessionManager::open(app.session.file().unwrap(), Some(&sessions)).unwrap();
+        assert_eq!(saved.model(), Some(("opencode-go".into(), "alpha".into())));
+        assert_eq!(saved.thinking_level().as_deref(), Some("high"));
+    }
+
+    #[test]
     fn restoring_a_model_preserves_saved_context_usage() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -8795,6 +8978,7 @@ for line in sys.stdin:
                         name: (*name).into(),
                         apis: std::collections::BTreeMap::new(),
                         context_window,
+                        max_context_window: None,
                         max_tokens: None,
                         input_cost: 0.0,
                         output_cost: 0.0,

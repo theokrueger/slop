@@ -79,17 +79,12 @@ fn main() -> Result<()> {
         project_label(session.cwd()),
         Box::new(LiveHarness::default()),
     );
-    app.install_session(session);
-    if app.current_model().is_none()
-        && let Some((provider, id)) = config.model.reference()
-    {
+    // Register the default even on resume, so /models can mark it. The
+    // session's saved model takes precedence when one is present.
+    if let Some((provider, id)) = config.model.reference() {
         app.set_configured_model(provider, id);
     }
-    if app.current_model().is_none() {
-        app.status.model = "no model".into();
-        app.status.context_used = 0;
-        app.status.context_limit = 0;
-    }
+    app.install_session(session);
     if cli.resume {
         app.open_session_picker(false);
     }

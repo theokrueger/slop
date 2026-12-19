@@ -163,7 +163,7 @@ fn action_display(name: &str, arguments: &str) -> ActionDisplay {
         ("agent", Some("list")) => (field("path_prefix"), None),
         ("bash_background", Some("run")) => (field("handle"), field("command")),
         ("bash_background", Some("list")) => (field("handle_prefix"), None),
-        ("bash_background", Some("await" | "stop" | "output")) => (field("handle"), None),
+        ("bash_background", Some("rerun" | "await" | "stop" | "output")) => (field("handle"), None),
         _ => (None, None),
     };
     ActionDisplay {

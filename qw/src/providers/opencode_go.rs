@@ -58,6 +58,7 @@ impl Provider for OpenCodeGo {
                         .map(|(api, endpoint)| (api, endpoint.base_url))
                         .collect::<BTreeMap<_, _>>(),
                     context_window: entry.limit.context,
+                    max_context_window: entry.limit.max_context,
                     max_tokens: entry.limit.output,
                     input_cost: entry.cost.text.input.price,
                     output_cost: entry.cost.text.output.price,
@@ -117,6 +118,8 @@ struct Modalities {
 struct Limit {
     #[serde(default)]
     context: Option<u64>,
+    #[serde(default)]
+    max_context: Option<u64>,
     #[serde(default)]
     output: Option<u64>,
 }

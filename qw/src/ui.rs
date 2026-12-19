@@ -32,11 +32,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
 
     // Modal screens render over the chat area so both status rows and the
     // prompt stay visible for context.
-    let modal = app.tree_view.is_some()
-        || app.provider_view.is_some()
-        || app.mcp_view.is_some()
-        || app.session_view.is_some()
-        || app.branch_view.is_some();
+    let modal = app.modal_open();
 
     frame.render_widget(
         Block::default().style(Style::default().fg(theme.fg).bg(theme.bg)),
@@ -69,7 +65,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     // room for it alongside a menu header and at least one result.
     let extra = area.height - STATUS_HEIGHT - counters_height - 1;
     let menu_budget = if extra > 2 { extra - 1 } else { extra };
-    let menu_height = menu.map_or(0, |menu| {
+    let no_matches = !modal && menu.is_none() && app.picker_open();
+    let menu_height = menu.map_or(u16::from(no_matches).min(menu_budget), |menu| {
         ((menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16).min(menu_budget)
     });
     let chat_and_queue = extra.saturating_sub(menu_height + 1);
@@ -133,8 +130,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     } else if !modal {
         draw_chat(frame, chat_area, app, theme);
     }
-    if let (Some(menu_area), Some(menu)) = (menu_area, app.menu()) {
-        draw_menu(frame, menu_area, menu, theme);
+    if let Some(menu_area) = menu_area {
+        if let Some(menu) = app.menu() {
+            draw_menu(frame, menu_area, menu, theme);
+        } else {
+            let label = if app.model_picker_open {
+                "No matching models"
+            } else {
+                "No matching commands"
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{label} | esc cancel"))
+                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+                menu_area,
+            );
+        }
     }
     if let Some(queue_area) = queue_area {
         draw_queued(frame, queue_area, &app.queued_messages(), theme);
@@ -183,7 +193,9 @@ fn draw_sessions(
     if area.height < 2 {
         return;
     }
-    let help = if view.input.is_some() {
+    let help = if view.pending_delete.is_some() {
+        "y delete permanently | esc cancel"
+    } else if view.input.is_some() {
         "enter save | esc cancel"
     } else {
         "up/down move | enter resume/restore | e rename | d archive/delete | a archived | tab all/current | n new | r reload | esc close"
@@ -261,21 +273,16 @@ fn draw_sessions(
     if area.height >= 3 {
         let status_row = area.y + area.height.saturating_sub(2);
         if let Some(input) = &view.input {
-            let prefix = "name: ";
-            frame.render_widget(
-                Paragraph::new(format!("{prefix}{input}"))
-                    .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+            draw_modal_input(
+                frame,
                 Rect {
                     y: status_row,
                     height: 1,
                     ..area
                 },
-            );
-            paint_block_cursor(
-                frame,
-                area,
-                (UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(input.as_str())) as u16,
-                status_row,
+                "name: ",
+                input,
+                Style::default().fg(theme.accent).bg(theme.bg),
                 theme,
             );
         } else if let Some(message) = &view.message {
@@ -392,7 +399,7 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
     let help = if view.input.is_some() {
         "enter save | esc cancel"
     } else {
-        "enter=login* h=models l=logout r=refresh esc=close"
+        "enter login | h hide/show | l logout | r refresh | esc close"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(theme.fg_light).bg(theme.bg)),
@@ -405,7 +412,22 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
 
     let height = area.height.saturating_sub(3) as usize;
     if height > 0 {
-        if view.statuses.is_empty() {
+        if view.input.is_some()
+            && let Some(message) = &view.message
+        {
+            // Login guidance and URL validation errors must remain visible
+            // while the input occupies the status row.
+            frame.render_widget(
+                Paragraph::new(message.as_str())
+                    .style(normal)
+                    .wrap(Wrap { trim: false }),
+                Rect {
+                    y: area.y + 1,
+                    height: height as u16,
+                    ..area
+                },
+            );
+        } else if view.statuses.is_empty() {
             frame.render_widget(
                 Paragraph::new("no providers").style(normal),
                 Rect {
@@ -485,22 +507,16 @@ fn draw_providers(frame: &mut Frame<'_>, area: Rect, view: &ProviderView, theme:
         } else {
             "api key"
         };
-        let prefix = format!("{label}: ");
-        frame.render_widget(
-            Paragraph::new(format!("{prefix}{value}"))
-                .style(Style::default().fg(theme.accent).bg(theme.bg)),
+        draw_modal_input(
+            frame,
             Rect {
                 y: status_row,
                 height: 1,
                 ..area
             },
-        );
-        paint_block_cursor(
-            frame,
-            area,
-            (UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(value.as_str()))
-                as u16,
-            status_row,
+            &format!("{label}: "),
+            &value,
+            Style::default().fg(theme.accent).bg(theme.bg),
             theme,
         );
     } else if let Some(message) = &view.message {
@@ -672,7 +688,7 @@ fn draw_mcp_list(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Them
 fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
     let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
     let accent = Style::default().fg(theme.accent).bg(theme.bg);
-    let Some(form) = view.add.clone() else {
+    let Some(form) = view.add.as_ref() else {
         return;
     };
     frame.render_widget(
@@ -705,6 +721,22 @@ fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme
             let style = Style::default().fg(theme.fg).bg(background);
             let label_style = Style::default().fg(theme.accent).bg(background);
             let value = form.value(*field);
+            let row = area.y + 1 + (index - start) as u16;
+            if selected && !field.is_toggle() {
+                draw_modal_input(
+                    frame,
+                    Rect {
+                        y: row,
+                        height: 1,
+                        ..area
+                    },
+                    &format!("> {:<12}", field.label()),
+                    value,
+                    style,
+                    theme,
+                );
+                continue;
+            }
             let placeholder = match field {
                 McpAddField::Name | McpAddField::Command | McpAddField::Url => "required",
                 McpAddField::Args => "e.g. -y server",
@@ -725,7 +757,6 @@ fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme
             } else {
                 spans.push(Span::styled(value.to_owned(), style));
             }
-            let row = area.y + 1 + (index - start) as u16;
             frame.render_widget(
                 Paragraph::new(Line::from(spans)).style(style),
                 Rect {
@@ -734,15 +765,6 @@ fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme
                     ..area
                 },
             );
-            if selected && !field.is_toggle() {
-                paint_block_cursor(
-                    frame,
-                    area,
-                    14 + UnicodeWidthStr::width(value) as u16,
-                    row,
-                    theme,
-                );
-            }
         }
     }
     if area.height >= 3 {
@@ -765,7 +787,7 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
     let accent = Style::default().fg(theme.accent).bg(theme.bg);
-    let Some(login) = view.login.clone() else {
+    let Some(login) = view.login.as_ref() else {
         return;
     };
     frame.render_widget(
@@ -796,41 +818,33 @@ fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &The
             "If the browser runs on another machine, paste the URL it was redirected to:",
             muted,
         )));
-        let input = login.input.as_deref().unwrap_or_default();
-        lines.push(Line::from(vec![
-            Span::styled("> ", accent),
-            Span::styled(input.to_owned(), normal),
-        ]));
     } else {
         lines.push(Line::from(Span::styled(
             "Waiting for OAuth discovery and client registration…",
             muted,
         )));
     }
-    let cursor_input = login
-        .url
-        .as_ref()
-        .map(|_| login.input.as_deref().unwrap_or_default().to_owned());
-    let cursor_line = lines.len().saturating_sub(1);
-    let body_height = area.height.saturating_sub(3) as usize;
-    for (offset, line) in lines.iter().take(body_height).enumerate() {
-        frame.render_widget(
-            Paragraph::new(line.clone()).style(normal),
+    let body_height = area.height.saturating_sub(3);
+    let show_input = login.url.is_some() && body_height > 0;
+    frame.render_widget(
+        Paragraph::new(lines).style(normal),
+        Rect {
+            y: area.y + 1,
+            height: body_height - u16::from(show_input),
+            ..area
+        },
+    );
+    if show_input {
+        draw_modal_input(
+            frame,
             Rect {
-                y: area.y + 1 + offset as u16,
+                y: area.y + body_height,
                 height: 1,
                 ..area
             },
-        );
-    }
-    if let Some(input) = cursor_input
-        && cursor_line < body_height
-    {
-        paint_block_cursor(
-            frame,
-            area,
-            (UnicodeWidthStr::width("> ") + UnicodeWidthStr::width(input.as_str())) as u16,
-            area.y + 1 + cursor_line as u16,
+            "> ",
+            login.input.as_deref().unwrap_or_default(),
+            normal,
             theme,
         );
     }
@@ -2012,11 +2026,41 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, menu: &Menu, theme: &Theme) {
     }
 }
 
+/// Modal fields edit at the end. Keep the most recent complete graphemes
+/// visible and reserve a cell for the cursor, even for very long URLs.
+fn draw_modal_input(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    prefix: &str,
+    value: &str,
+    style: Style,
+    theme: &Theme,
+) {
+    let width = usize::from(area.width).saturating_sub(1);
+    let prefix = if prefix.width() < width { prefix } else { "" };
+    let mut column = prefix.width();
+    let mut start = value.len();
+    for (index, grapheme) in value.grapheme_indices(true).rev() {
+        let cells = grapheme.width();
+        if column + cells > width {
+            break;
+        }
+        start = index;
+        column += cells;
+    }
+    let line = Line::from(vec![
+        Span::styled(prefix, style.fg(theme.accent)),
+        Span::styled(&value[start..], style),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(style), area);
+    paint_block_cursor(frame, area, column as u16, area.y, theme);
+}
+
 fn paint_block_cursor(frame: &mut Frame<'_>, area: Rect, column: u16, row: u16, theme: &Theme) {
     if area.is_empty() {
         return;
     }
-    let x = (area.x + column).min(area.x + area.width.saturating_sub(1));
+    let x = area.x + column.min(area.width - 1);
     if let Some(cell) = frame.buffer_mut().cell_mut((x, row)) {
         cell.fg = theme.fg;
         cell.bg = theme.cursor;
@@ -3707,6 +3751,29 @@ third"
     }
 
     #[test]
+    fn long_login_fields_show_the_end_and_keep_validation_feedback_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        run_command(&mut app, "providers");
+        let view = app.provider_view.as_mut().unwrap();
+        view.entering_base_url = true;
+        view.input = Some(format!("{}終/last", "a".repeat(65_536)));
+        view.message = Some("Invalid Bifrost URL".into());
+        let mut terminal = Terminal::new(TestBackend::new(36, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 1).contains("Invalid Bifrost URL"));
+        assert!(row(&terminal, 5).contains("/last"));
+        assert_eq!(
+            terminal.backend().buffer().cell((35, 5)).unwrap().bg,
+            theme.cursor
+        );
+    }
+
+    #[test]
     fn providers_view_lists_status_and_login_input() {
         let directory = tempfile::tempdir().unwrap();
         let theme = Theme::from(&Config::default());
@@ -3991,7 +4058,7 @@ third"
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(!row(&terminal, 8).contains("commands"));
+        assert!(row(&terminal, 8).contains("No matching commands"));
     }
 
     #[test]
@@ -4824,6 +4891,21 @@ third"
             !all.contains("\"status\""),
             "successful result JSON is hidden"
         );
+
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call_2".into(),
+            name: "bash_background".into(),
+            arguments: r#"{"action":"rerun","handle":"build"}"#.into(),
+            result: r#"{"handle":"build","status":"running"}"#.into(),
+            is_error: false,
+            timing: Timing::new(1_200, 1_200),
+        }]);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0).trim_end(), "& rerun build");
+        assert!(row(&terminal, 1).trim().is_empty());
 
         app.show_tool_content = false;
         app.set_chat(vec![ChatItem::System {

@@ -56,6 +56,7 @@ pub enum MenuAction {
         id: String,
         name: String,
         context_window: Option<u64>,
+        max_context_window: Option<u64>,
     },
 }
 
@@ -235,6 +236,7 @@ impl Menu {
                         id: model.id.clone(),
                         name: model.name.clone(),
                         context_window: model.context_window,
+                        max_context_window: model.max_context_window,
                     },
                 }
             })
@@ -912,6 +914,7 @@ mod tests {
                 id: "kimi-k3".into(),
                 name: "Kimi K3".into(),
                 context_window: Some(256_000),
+                max_context_window: None,
                 max_tokens: None,
                 input_cost: 0.0,
                 output_cost: 0.0,
@@ -928,6 +931,7 @@ mod tests {
                 id: "deepseek-v4.1-flash".into(),
                 name: "DeepSeek V4.1 Flash".into(),
                 context_window: Some(1_000_000),
+                max_context_window: None,
                 max_tokens: None,
                 input_cost: 0.0,
                 output_cost: 0.0,

@@ -79,6 +79,8 @@ pub struct ModelEndpoint {
     /// API family to base URL, for example `messages` or `chat-completions`.
     pub apis: BTreeMap<String, String>,
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     #[serde(default)]
     pub input_cost: f64,
@@ -112,6 +114,8 @@ pub struct ModelChoice {
     pub id: String,
     pub name: String,
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     pub input_cost: f64,
     pub output_cost: f64,
@@ -124,6 +128,25 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
+    /// Codex-style active window: the model's normal input budget, clamped to
+    /// any maximum the catalog exposes.
+    pub fn active_context_window(&self) -> Option<u64> {
+        let window = self.context_window.filter(|limit| *limit > 0);
+        let max = self.max_context_window.filter(|limit| *limit > 0);
+        match (window, max) {
+            (Some(window), Some(max)) => Some(window.min(max)),
+            (window, max) => window.or(max),
+        }
+    }
+
+    /// Hard ceiling for context use and compaction retention. Falls back to
+    /// the active window when the provider does not expose a maximum.
+    pub fn context_ceiling(&self) -> Option<u64> {
+        self.max_context_window
+            .filter(|limit| *limit > 0)
+            .or(self.active_context_window())
+    }
+
     pub fn supports_images(&self) -> bool {
         let supports = |modalities: &[String]| {
             modalities.iter().any(|modality| {
@@ -265,12 +288,18 @@ pub fn models(data_dir: &Path) -> Vec<ModelChoice> {
                             _ => None,
                         }
                     });
+                let max_context_window = model.max_context_window.filter(|limit| *limit > 0);
+                let context_window = match (context_window, max_context_window) {
+                    (Some(window), Some(max)) => Some(window.min(max)),
+                    (window, max) => window.or(max),
+                };
                 ModelChoice {
                     provider: status.id.clone(),
                     provider_name: status.name.clone(),
                     id: model.id,
                     name: model.name,
                     context_window,
+                    max_context_window,
                     max_tokens: model.max_tokens,
                     input_cost: model.input_cost,
                     output_cost: model.output_cost,
@@ -316,6 +345,15 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Catalog prices are per million tokens. Unclassified totals are not billable.
+    pub(crate) fn cost_usd(self, model: &ModelChoice) -> f64 {
+        (self.input_tokens as f64 * model.input_cost
+            + self.output_tokens as f64 * model.output_cost
+            + self.cache_read_tokens as f64 * model.cache_read_cost
+            + self.cache_write_tokens as f64 * model.cache_write_cost)
+            / 1_000_000.0
+    }
+
     pub(crate) fn has_context(self) -> bool {
         self.prompt_tokens() > 0 || self.unclassified_tokens > 0
     }
@@ -2773,6 +2811,7 @@ mod tests {
             id: "test".into(),
             name: "Test".into(),
             context_window: Some(1_000),
+            max_context_window: None,
             max_tokens: Some(1_000),
             input_cost: 0.0,
             output_cost: 0.0,
@@ -3835,6 +3874,7 @@ mod tests {
                     name: "Kimi K3".into(),
                     apis: BTreeMap::new(),
                     context_window: Some(256_000),
+                    max_context_window: None,
                     max_tokens: None,
                     input_cost: 0.0,
                     output_cost: 0.0,
@@ -3869,6 +3909,7 @@ mod tests {
                     "https://openrouter.ai/api/v1".into(),
                 )]),
                 context_window: Some(128_000),
+                max_context_window: None,
                 max_tokens: Some(8_192),
                 input_cost: 0.0,
                 output_cost: 0.0,
@@ -3915,6 +3956,7 @@ mod tests {
                     name: "Test".into(),
                     apis: BTreeMap::new(),
                     context_window: None,
+                    max_context_window: None,
                     max_tokens: None,
                     input_cost: 0.0,
                     output_cost: 0.0,
@@ -3967,6 +4009,7 @@ mod tests {
             name: name.into(),
             apis: BTreeMap::new(),
             context_window: None,
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -4011,6 +4054,7 @@ mod tests {
             name: name.into(),
             apis: BTreeMap::new(),
             context_window: None,
+            max_context_window: None,
             max_tokens: None,
             input_cost: 0.0,
             output_cost: 0.0,
@@ -4117,6 +4161,7 @@ mod tests {
                     "https://opencode.ai/inference/go/openai/v1".into(),
                 )]),
                 context_window: Some(256_000),
+                max_context_window: None,
                 max_tokens: Some(32_000),
                 input_cost: 0.0,
                 output_cost: 0.0,
