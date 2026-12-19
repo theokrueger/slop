@@ -6,8 +6,8 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -64,8 +64,12 @@ struct ProcessOutput {
 
 impl ProcessOutput {
     fn new(data_dir: &std::path::Path) -> Self {
+        Self::from_accumulator(OutputAccumulator::new(data_dir))
+    }
+
+    fn from_accumulator(accumulator: OutputAccumulator) -> Self {
         Self {
-            accumulator: OutputAccumulator::new(data_dir),
+            accumulator,
             pending: String::new(),
             pending_omitted_bytes: 0,
             final_text: None,
@@ -168,11 +172,79 @@ impl ProcessRecord {
 struct HubState {
     closed: bool,
     records: Vec<ProcessRecord>,
+    next_detached_id: u64,
+}
+
+#[derive(Debug, Default)]
+struct DetachRegistry {
+    next_id: AtomicU64,
+    active: Mutex<Vec<ActiveDetach>>,
+}
+
+#[derive(Debug)]
+struct ActiveDetach {
+    id: u64,
+    signal: Arc<AtomicBool>,
+}
+
+impl DetachRegistry {
+    fn register(self: &Arc<Self>) -> DetachToken {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let signal = Arc::new(AtomicBool::new(false));
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ActiveDetach {
+                id,
+                signal: Arc::clone(&signal),
+            });
+        DetachToken {
+            id,
+            signal,
+            registry: Arc::clone(self),
+        }
+    }
+
+    fn request(&self) -> bool {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = active
+            .iter_mut()
+            .find(|entry| !entry.signal.load(Ordering::Relaxed))
+        else {
+            return false;
+        };
+        entry.signal.store(true, Ordering::Relaxed);
+        true
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DetachToken {
+    id: u64,
+    signal: Arc<AtomicBool>,
+    registry: Arc<DetachRegistry>,
+}
+
+impl DetachToken {
+    pub(crate) fn requested(&self) -> bool {
+        self.signal.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for DetachToken {
+    fn drop(&mut self) {
+        self.registry
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|entry| entry.id != self.id);
+    }
 }
 
 struct Inner {
     state: Mutex<HubState>,
     changed: Condvar,
+    detach: Arc<DetachRegistry>,
 }
 
 /// Shared handle to the background processes of one session. Clones refer to
@@ -234,6 +306,27 @@ struct StartRequest {
     timeout: Option<Timeout>,
 }
 
+pub(crate) struct AdoptedProcess {
+    pub(crate) owner: String,
+    pub(crate) command: String,
+    pub(crate) child: Child,
+    pub(crate) receiver: Receiver<StreamMessage>,
+    pub(crate) stream_count: usize,
+    pub(crate) streams_ended: usize,
+    pub(crate) output: OutputAccumulator,
+    pub(crate) started: Instant,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) timeout: Option<Timeout>,
+}
+
+struct AdoptedChannel {
+    receiver: Receiver<StreamMessage>,
+    stream_count: usize,
+    streams_ended: usize,
+    started: Instant,
+    deadline: Option<Instant>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessInfo {
     pub(crate) handle: String,
@@ -259,6 +352,7 @@ impl ProcessHub {
             inner: Arc::new(Inner {
                 state: Mutex::new(HubState::default()),
                 changed: Condvar::new(),
+                detach: Arc::new(DetachRegistry::default()),
             }),
         }
     }
@@ -280,6 +374,38 @@ impl ProcessHub {
             .iter()
             .filter(|record| record.status == ProcessStatus::Running)
             .count()
+    }
+
+    pub(crate) fn register_detach(&self) -> DetachToken {
+        DetachRegistry::register(&self.inner.detach)
+    }
+
+    /// Convert the next running foreground bash tool call into a background
+    /// process. Returns false when no detachable bash call is running.
+    pub(crate) fn request_detach(&self) -> bool {
+        self.inner.detach.request()
+    }
+
+    fn ensure_capacity(state: &mut HubState) -> Result<(), String> {
+        if state.records.len() < MAX_PROCESSES {
+            return Ok(());
+        }
+        let finished = state
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.status != ProcessStatus::Running)
+            .min_by_key(|(_, record)| record.last_used)
+            .map(|(index, _)| index);
+        match finished {
+            Some(index) => {
+                state.records.remove(index);
+                Ok(())
+            }
+            None => Err(format!(
+                "No free background process slots ({MAX_PROCESSES} processes are already running). Stop one first."
+            )),
+        }
     }
 
     /// Stop every tracked process and discard the table.
@@ -403,25 +529,7 @@ impl ProcessHub {
                 request.handle
             ));
         }
-        if state.records.len() >= MAX_PROCESSES {
-            let finished = state
-                .records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| record.status != ProcessStatus::Running)
-                .min_by_key(|(_, record)| record.last_used)
-                .map(|(index, _)| index);
-            match finished {
-                Some(index) => {
-                    state.records.remove(index);
-                }
-                None => {
-                    return Err(format!(
-                        "No free background process slots ({MAX_PROCESSES} processes are already running). Stop one first."
-                    ));
-                }
-            }
-        }
+        Self::ensure_capacity(&mut state)?;
         let StartRequest {
             handle,
             owner,
@@ -456,7 +564,7 @@ impl ProcessHub {
         let thread_handle = handle.clone();
         let spawn_result = std::thread::Builder::new()
             .name(format!("qw-bg-{thread_handle}"))
-            .spawn(move || hub.supervise(thread_handle, child, stop_requested, timeout));
+            .spawn(move || hub.supervise(thread_handle, child, stop_requested, timeout, None));
         if let Err(error) = spawn_result {
             kill_process_tree(pid);
             let mut state = self.lock();
@@ -466,29 +574,130 @@ impl ProcessHub {
         Ok(())
     }
 
+    pub(crate) fn adopt(&self, adopted: AdoptedProcess) -> Result<String, String> {
+        let AdoptedProcess {
+            owner,
+            command,
+            mut child,
+            receiver,
+            stream_count,
+            streams_ended,
+            output,
+            started,
+            deadline,
+            timeout,
+        } = adopted;
+        let pid = child.id();
+        let mut state = self.lock();
+        if state.closed {
+            drop(state);
+            let _ = child.kill();
+            kill_process_tree(pid);
+            let _ = child.wait();
+            return Err("Background processes were shut down.".into());
+        }
+        if let Err(error) = Self::ensure_capacity(&mut state) {
+            drop(state);
+            let _ = child.kill();
+            kill_process_tree(pid);
+            let _ = child.wait();
+            return Err(error);
+        }
+        let handle = loop {
+            let id = state.next_detached_id.saturating_add(1);
+            state.next_detached_id = id;
+            let candidate = format!("bash_{id}");
+            if !state
+                .records
+                .iter()
+                .any(|record| record.handle == candidate)
+            {
+                break candidate;
+            }
+        };
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let timeout_duration = timeout.map(|timeout| timeout.duration);
+        let record = ProcessRecord {
+            handle: handle.clone(),
+            owner,
+            command,
+            pid,
+            timeout: timeout_duration,
+            status: ProcessStatus::Running,
+            exit_code: None,
+            error: None,
+            started_at: started,
+            finished_at: None,
+            last_used: Instant::now(),
+            notified: false,
+            stop_requested: Arc::clone(&stop_requested),
+            output: ProcessOutput::from_accumulator(output),
+        };
+        state.records.push(record);
+        drop(state);
+        let hub = self.clone();
+        let thread_handle = handle.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("qw-bg-{thread_handle}"))
+            .spawn(move || {
+                hub.supervise(
+                    thread_handle,
+                    child,
+                    stop_requested,
+                    timeout,
+                    Some(AdoptedChannel {
+                        receiver,
+                        stream_count,
+                        streams_ended,
+                        started,
+                        deadline,
+                    }),
+                )
+            });
+        if let Err(error) = spawn_result {
+            kill_process_tree(pid);
+            let mut state = self.lock();
+            state.records.retain(|record| record.handle != handle);
+            return Err(format!("could not start background supervisor: {error}"));
+        }
+        Ok(handle)
+    }
+
     fn supervise(
         &self,
         handle: String,
         mut child: Child,
         stop_requested: Arc<AtomicBool>,
         timeout: Option<Timeout>,
+        adopted: Option<AdoptedChannel>,
     ) {
-        let (sender, receiver) = mpsc::channel();
-        let mut stream_count = 0;
-        if let Some(stdout) = child.stdout.take() {
-            spawn_reader(stdout, sender.clone());
-            stream_count += 1;
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_reader(stderr, sender.clone());
-            stream_count += 1;
-        }
-        drop(sender);
+        let (receiver, stream_count, mut streams_ended, started, deadline) = match adopted {
+            Some(adopted) => (
+                adopted.receiver,
+                adopted.stream_count,
+                adopted.streams_ended,
+                adopted.started,
+                adopted.deadline,
+            ),
+            None => {
+                let (sender, receiver) = mpsc::channel();
+                let mut stream_count = 0;
+                if let Some(stdout) = child.stdout.take() {
+                    spawn_reader(stdout, sender.clone());
+                    stream_count += 1;
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    spawn_reader(stderr, sender.clone());
+                    stream_count += 1;
+                }
+                drop(sender);
+                let started = Instant::now();
+                let deadline = timeout.map(|timeout| started + timeout.duration);
+                (receiver, stream_count, 0, started, deadline)
+            }
+        };
 
         let pid = child.id();
-        let started = Instant::now();
-        let deadline = timeout.map(|timeout| started + timeout.duration);
-        let mut streams_ended = 0;
         let mut exit: Option<ExitInfo> = None;
         let mut last_activity = started;
         let mut timed_out = false;
@@ -1448,6 +1657,64 @@ mod tests {
         let count = app.chat.len();
         app.poll_processes();
         assert_eq!(app.chat.len(), count, "notice is emitted only once");
+    }
+
+    #[test]
+    fn ctrl_b_detaches_a_running_bash_tool_into_a_background_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let hub = ProcessHub::new();
+        let mut tools =
+            crate::tools::RunTools::with_processes(directory.path(), directory.path(), hub.clone());
+        let environment = environment(directory.path());
+        let calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: json!({"command":"sleep 5"}).to_string(),
+        }];
+        let cancelled = AtomicBool::new(false);
+        let results = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                execute_batch(
+                    &mut tools,
+                    &calls,
+                    &environment,
+                    &cancelled,
+                    &|_| {},
+                    &|_, _| {},
+                    &mut |_, _, _| {},
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !hub.request_detach() {
+                assert!(Instant::now() < deadline, "bash tool never registered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap()
+        });
+        assert!(!results[0].0.is_error, "{}", results[0].0.output);
+        assert!(
+            results[0]
+                .0
+                .output
+                .contains("Command moved to background as `bash_1`"),
+            "{}",
+            results[0].0.output
+        );
+        assert_eq!(hub.running_count(), 1);
+        let view = hub.status_view();
+        assert_eq!(view.processes[0].handle, "bash_1");
+        assert_eq!(view.processes[0].owner, "root");
+
+        let stopped = execute_with_owner(
+            &hub,
+            "root",
+            BACKGROUND_TOOL,
+            &json!({"action":"stop","handle":"bash_1"}).to_string(),
+            &environment,
+            None,
+        );
+        assert!(!stopped.is_error, "{}", stopped.output);
+        assert_eq!(hub.running_count(), 0);
     }
 
     #[test]

@@ -22,6 +22,8 @@ use crate::theme::Theme;
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(150);
+/// Branch names change outside the editor, so the status bar polls HEAD.
+const GIT_BRANCH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn run(app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
     TerminalSession::new()?.run(app, theme, editor_command)
@@ -113,11 +115,16 @@ impl TerminalSession {
         let mut blink = true;
         let mut last_blink = Instant::now();
         let mut last_spinner = Instant::now();
+        let mut last_git = Instant::now() - GIT_BRANCH_INTERVAL;
         while !app.should_quit() {
             app.set_cursor_blink(blink);
             if last_spinner.elapsed() >= SPINNER_INTERVAL {
                 app.advance_spinner();
                 last_spinner = Instant::now();
+            }
+            if last_git.elapsed() >= GIT_BRANCH_INTERVAL {
+                app.refresh_git_branch();
+                last_git = Instant::now();
             }
             app.poll_harness();
             app.poll_compaction();

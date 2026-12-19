@@ -17,6 +17,9 @@ use crate::theme::Theme;
 use crate::tree::{FlatTreeEntry, TreeEntryKind, TreeView};
 
 const MAX_PROMPT_HEIGHT: u16 = 7;
+/// Height of the metrics row. The counters row stacked under it is the same
+/// height, and both sit above the prompt.
+const STATUS_HEIGHT: u16 = 1;
 const MAX_QUEUE_LINES: u16 = 3;
 const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
@@ -27,8 +30,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         return;
     }
 
-    // Modal screens render over the chat area so the status bar and prompt
-    // stay visible for context.
+    // Modal screens render over the chat area so both status rows and the
+    // prompt stay visible for context.
     let modal = app.tree_view.is_some()
         || app.provider_view.is_some()
         || app.mcp_view.is_some()
@@ -42,7 +45,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if area.height == 1 {
         app.chat_area = Rect::ZERO;
         app.chat_visible_start = 0;
-        draw_status(frame, area, &app.status, app.spinner_frame(), theme);
+        draw_status(
+            frame,
+            area,
+            Rect::ZERO,
+            &app.status,
+            app.spinner_frame(),
+            theme,
+        );
         return;
     }
 
@@ -51,11 +61,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         .saturating_sub(PROMPT_PREFIX.width() as u16)
         .max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
-    let status_height = 1;
+    // Drop the counters row when the terminal is too short to keep the menu
+    // header, the metrics row and the prompt visible at once.
+    let counters_height = if area.height >= 4 { 1 } else { 0 };
     let menu = if modal { None } else { app.menu() };
-    // Status and prompt always get a row. Reserve a chat row when there is
+    // Metrics and prompt always get a row. Reserve a chat row when there is
     // room for it alongside a menu header and at least one result.
-    let extra = area.height - 2;
+    let extra = area.height - STATUS_HEIGHT - counters_height - 1;
     let menu_budget = if extra > 2 { extra - 1 } else { extra };
     let menu_height = menu.map_or(0, |menu| {
         ((menu.items.len().min(MAX_MENU_VISIBLE_ITEMS) + 1) as u16).min(menu_budget)
@@ -74,10 +86,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if queue_height > 0 {
         constraints.push(Constraint::Length(queue_height));
     }
-    constraints.extend([
-        Constraint::Length(status_height),
-        Constraint::Length(prompt_height),
-    ]);
+    constraints.push(Constraint::Length(STATUS_HEIGHT));
+    if counters_height > 0 {
+        constraints.push(Constraint::Length(counters_height));
+    }
+    constraints.push(Constraint::Length(prompt_height));
     let areas = Layout::vertical(constraints).split(area);
     let chat_area = areas[0];
     let mut next = 1;
@@ -91,8 +104,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         next += 1;
         area
     });
-    let status_area = areas[areas.len() - 2];
-    let prompt_area = areas[areas.len() - 1];
+    let status_area = areas[next];
+    next += 1;
+    let counters_area = if counters_height > 0 {
+        let area = areas[next];
+        next += 1;
+        area
+    } else {
+        Rect::ZERO
+    };
+    let prompt_area = areas[next];
 
     if modal {
         app.chat_area = Rect::ZERO;
@@ -118,9 +139,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     if let Some(queue_area) = queue_area {
         draw_queued(frame, queue_area, &app.queued_messages(), theme);
     }
-    draw_status(frame, status_area, &app.status, app.spinner_frame(), theme);
+    draw_status(
+        frame,
+        status_area,
+        counters_area,
+        &app.status,
+        app.spinner_frame(),
+        theme,
+    );
     if !modal && !chat_area.is_empty() {
-        draw_query_indicator(frame, chat_area, app, theme);
+        // The indicator hugs the status rows in the same place whether or not
+        // something is queued, so it draws over the queued messages.
+        draw_query_indicator(frame, queue_area.unwrap_or(chat_area), app, theme);
     }
     draw_prompt(
         frame,
@@ -1690,7 +1720,9 @@ fn apply_chat_selection(
     (!selected.is_empty()).then_some(selected)
 }
 
-fn draw_query_indicator(frame: &mut Frame<'_>, chat_area: Rect, app: &App, theme: &Theme) {
+/// The centered `query N/Tot` overlay on the last row of `area`, the queued
+/// messages when any are shown and the chat area otherwise.
+fn draw_query_indicator(frame: &mut Frame<'_>, area: Rect, app: &App, theme: &Theme) {
     let prompts = &app.chat_layout.user_prompts;
     if app.chat_scroll.offset() == 0 || prompts.is_empty() {
         return;
@@ -1699,10 +1731,10 @@ fn draw_query_indicator(frame: &mut Frame<'_>, chat_area: Rect, app: &App, theme
     let previous = prompts.partition_point(|range| range.start <= app.chat_visible_start);
     let current = previous.max(1);
     let text = format!(" query {current}/{total} ");
-    let width = text.width().min(chat_area.width as usize) as u16;
+    let width = text.width().min(area.width as usize) as u16;
     let area = Rect {
-        x: chat_area.x + chat_area.width.saturating_sub(width) / 2,
-        y: chat_area.bottom() - 1,
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.bottom() - 1,
         width,
         height: 1,
     };
@@ -1750,9 +1782,32 @@ fn format_tps(value: f64) -> String {
     format!("{formatted:>5}TPS")
 }
 
+/// Compact token counts for the counters row, matching pi's footer: `700`,
+/// `12.3k`, `123k`, `1.2M`, `12M`.
+fn format_tokens(count: u64) -> String {
+    let count = count as f64;
+    if count < 1_000.0 {
+        return format!("{count:.0}");
+    }
+    if count < 10_000.0 {
+        return format!("{:.1}k", count / 1_000.0);
+    }
+    if count < 1_000_000.0 {
+        return format!("{:.0}k", count / 1_000.0);
+    }
+    if count < 10_000_000.0 {
+        return format!("{:.1}M", count / 1_000_000.0);
+    }
+    format!("{:.0}M", count / 1_000_000.0)
+}
+
+/// Draws the metrics row and the counters row stacked above the prompt. An
+/// empty `counters_area` means the terminal is too short for a second row, so
+/// the counters fold into the metrics row.
 fn draw_status(
     frame: &mut Frame<'_>,
     area: Rect,
+    counters_area: Rect,
     status: &Status,
     spinner_frame: usize,
     theme: &Theme,
@@ -1762,6 +1817,13 @@ fn draw_status(
     }
 
     let normal = Style::default().fg(theme.fg).bg(theme.status_bg);
+    // The counters row sits between the metrics and the prompt on the normal
+    // background, so all of its text stays light.
+    let counters_style = Style::default().fg(theme.fg_light).bg(theme.status_bg);
+    // Cells keep their modifiers when styled again, so text drawn over other
+    // text has to clear them explicitly.
+    let overlay = normal.remove_modifier(Modifier::all());
+    let counters_overlay = counters_style.remove_modifier(Modifier::all());
     // Emacs' mode-line-buffer-id uses a red underline (and overline, which
     // terminals cannot draw) around the buffer/project name.
     let mut project_style = Style::default()
@@ -1770,6 +1832,9 @@ fn draw_status(
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     project_style.underline_color = Some(theme.status_highlight);
     frame.render_widget(Block::default().style(normal), area);
+    if !counters_area.is_empty() {
+        frame.render_widget(Block::default().style(counters_style), counters_area);
+    }
 
     let spinner = match status.state {
         SessionState::Working
@@ -1781,6 +1846,11 @@ fn draw_status(
     };
     let session = format!("{spinner} {:<5} ", status.state.abbreviation());
     let project = status.directory.clone();
+    let modes = if status.active_modes.is_empty() {
+        String::new()
+    } else {
+        format!("({}) ", status.active_modes.join(" "))
+    };
     let context = format!(
         "{:.2}%/{} ",
         status.context_percent(),
@@ -1793,44 +1863,84 @@ fn draw_status(
         0.0
     };
     let cost = format!("${cost_value:.3} ");
-    let modes = if status.active_modes.is_empty() {
-        String::new()
-    } else {
-        format!("({}) ", status.active_modes.join(" "))
+    // Prompt-cache hit rate of the latest request, like pi's `CH98.2%`. It is
+    // only meaningful once a request actually reported cache reads or writes.
+    let cache = match status.cache_hit_rate {
+        Some(rate) if status.cache_read_tokens > 0 || status.cache_write_tokens > 0 => {
+            format!("CH{rate:.1}% ")
+        }
+        _ => String::new(),
     };
-    let left_width = session.width()
-        + project.width()
-        + context.width()
-        + speed.width()
-        + cost.width()
-        + modes.width();
-    let left = Paragraph::new(Line::from(vec![
+    // Session prompt/output totals like pi's `↑12k ↓4.5k`, but with ASCII
+    // arrows so the field reads the same in any terminal font.
+    let tokens_in = format!("^{} ", format_tokens(status.input_tokens));
+    let tokens_out = format!("v{} ", format_tokens(status.output_tokens));
+    // The counters are ordered TPS, CTX, Cost, cache hit, token up/down.
+    let mut counters = vec![
+        Span::styled(speed, counters_style),
+        Span::styled(context, counters_style),
+        Span::styled(cost, counters_style),
+        Span::styled(cache, counters_style),
+        Span::styled(tokens_in, counters_style),
+        Span::styled(tokens_out, counters_style),
+    ];
+    let mut spans = vec![
         Span::styled(session, normal),
         Span::styled(project, project_style),
         Span::raw(" "),
-        Span::styled(context, normal),
-        Span::styled(speed, normal),
-        Span::styled(cost, normal),
         Span::styled(modes, normal),
-    ]))
-    .style(normal);
-
-    if left_width >= area.width as usize {
-        frame.render_widget(left, area);
-        return;
+    ];
+    if !counters_area.is_empty() {
+        // The counters get their own row under the metrics, with the git
+        // branch right-aligned over them.
+        frame.render_widget(
+            Paragraph::new(Line::from(std::mem::take(&mut counters))).style(counters_style),
+            counters_area,
+        );
+        if let Some(branch) = &status.git_branch {
+            let branch = format!("{branch} ");
+            let branch_width = branch.width().min(counters_area.width as usize) as u16;
+            if branch_width > 0 {
+                frame.render_widget(
+                    Paragraph::new(branch)
+                        .style(counters_overlay)
+                        .alignment(Alignment::Right),
+                    Rect {
+                        x: counters_area.x + counters_area.width - branch_width,
+                        width: branch_width,
+                        height: 1,
+                        ..counters_area
+                    },
+                );
+            }
+        }
+    } else {
+        // A single row has to carry the counters too.
+        spans.append(&mut counters);
     }
-    let [left_area, right_area] =
-        Layout::horizontal([Constraint::Length(left_width as u16), Constraint::Min(0)]).areas(area);
-    frame.render_widget(left, left_area);
-    frame.render_widget(
-        Paragraph::new(format!("{} ({}) ", status.model, status.thinking_level))
-            .style(normal)
-            .alignment(Alignment::Right),
-        right_area,
-    );
+
+    let main_area = Rect { height: 1, ..area };
+    // The metrics claim the whole row; the model on the right is drawn over
+    // them, so it stays visible and overlaps the metrics on narrow terminals.
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(normal), main_area);
+    let model = format!("{} ({}) ", status.model, status.thinking_level);
+    let model_width = model.width().min(main_area.width as usize) as u16;
+    if model_width > 0 {
+        frame.render_widget(
+            Paragraph::new(model)
+                .style(overlay)
+                .alignment(Alignment::Right),
+            Rect {
+                x: main_area.x + main_area.width - model_width,
+                width: model_width,
+                height: 1,
+                ..main_area
+            },
+        );
+    }
 }
 
-/// Pending mid-run messages, shown dim above the status bar.
+/// Pending mid-run messages, shown dim above the status rows.
 fn draw_queued(frame: &mut Frame<'_>, area: Rect, queued: &[(&'static str, &str)], theme: &Theme) {
     let style = Style::default().fg(theme.fg_light).bg(theme.bg);
     let shown = area.height as usize;
@@ -2050,54 +2160,54 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).starts_with("  new"));
+        assert!(row(&terminal, 3).starts_with("  new"));
 
         app.status.state = SessionState::Done;
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).starts_with("  done"));
+        assert!(row(&terminal, 3).starts_with("  done"));
 
         app.status.state = SessionState::Working;
         app.advance_spinner();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).starts_with(SPINNER_FRAMES[1]));
-        assert!(row(&terminal, 4).contains("work"));
+        assert!(row(&terminal, 3).starts_with(SPINNER_FRAMES[1]));
+        assert!(row(&terminal, 3).contains("work"));
 
         app.status.state = SessionState::Thinking;
         app.advance_spinner();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).starts_with(SPINNER_FRAMES[2]));
-        assert!(row(&terminal, 4).contains("thnk"));
+        assert!(row(&terminal, 3).starts_with(SPINNER_FRAMES[2]));
+        assert!(row(&terminal, 3).contains("thnk"));
 
         app.status.state = SessionState::Tool;
         app.advance_spinner();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).contains("tool"));
+        assert!(row(&terminal, 3).contains("tool"));
 
         app.status.state = SessionState::Compacting;
         app.advance_spinner();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).contains("comp"));
+        assert!(row(&terminal, 3).contains("comp"));
 
         app.status.state = SessionState::Evaluating;
         app.advance_spinner();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 4).contains("eval"));
+        assert!(row(&terminal, 3).contains("eval"));
     }
 
     #[test]
-    fn status_uses_one_line_with_left_priority_and_model_on_the_right() {
+    fn status_uses_two_lines_with_counters_ordered_tps_ctx_cost() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("slop/qw".into());
         app.status.context_used = 54_000;
@@ -2106,24 +2216,31 @@ mod tests {
         app.status.cost_usd = 0.137;
         app.status.model = "claude-sonnet-4.5".into();
         app.status.thinking_level = "high".into();
+        app.status.git_branch = None;
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        let status = row(&terminal, 4);
-        assert!(status.starts_with("  new   slop/qw 42.19%/130k 42.80TPS $0.137 "));
+        let status = row(&terminal, 3);
+        assert!(status.starts_with("  new   slop/qw "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
-        let project_cell = terminal.backend().buffer().cell((8, 4)).unwrap();
+        assert!(!status.contains("TPS"));
+        assert_eq!(
+            row(&terminal, 4).trim_end(),
+            "42.80TPS 42.19%/130k $0.137 ^0 v0"
+        );
+        assert!(row(&terminal, 5).starts_with("> "));
+        let project_cell = terminal.backend().buffer().cell((8, 3)).unwrap();
         assert_eq!(project_cell.fg, theme.fg);
         assert_eq!(project_cell.bg, theme.status_bg);
         assert!(project_cell.modifier.contains(Modifier::UNDERLINED));
         assert_eq!(project_cell.underline_color, theme.status_highlight);
-        let project_padding = terminal.backend().buffer().cell((15, 4)).unwrap();
+        let project_padding = terminal.backend().buffer().cell((15, 3)).unwrap();
         assert_eq!(project_padding.bg, theme.status_bg);
         assert_eq!(project_padding.fg, theme.fg);
-        let status_cell = terminal.backend().buffer().cell((0, 4)).unwrap();
+        let status_cell = terminal.backend().buffer().cell((0, 3)).unwrap();
         assert_eq!(status_cell.fg, theme.fg);
         assert_eq!(status_cell.bg, theme.status_bg);
     }
@@ -2394,7 +2511,7 @@ mod tests {
 
         assert!(app.chat_scroll.offset() > 0);
         assert_ne!(app.chat_scroll.offset(), usize::MAX);
-        assert_eq!(app.chat_scroll.viewport_height(), 6);
+        assert_eq!(app.chat_scroll.viewport_height(), 5);
     }
 
     #[test]
@@ -2421,16 +2538,18 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(!row(&terminal, 7).contains("query"));
+        assert!(!row(&terminal, 6).contains("query"));
 
         let second_query = app.chat_layout.user_prompts[1].start;
         app.chat_scroll.scroll_to(second_query);
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(row(&terminal, 7).contains("query 2/3"));
-        assert!(row(&terminal, 8).contains("done"));
-        let indicator = terminal.backend().buffer().cell((25, 7)).unwrap();
+        assert!(row(&terminal, 6).contains("query 2/3"));
+        assert!(row(&terminal, 7).contains("done"));
+        assert!(row(&terminal, 8).contains("TPS"));
+        assert!(row(&terminal, 9).starts_with("> "));
+        let indicator = terminal.backend().buffer().cell((25, 6)).unwrap();
         assert_eq!(indicator.bg, theme.status_bg);
         assert!(!indicator.modifier.contains(Modifier::ITALIC));
 
@@ -2438,11 +2557,178 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
-        assert!(!row(&terminal, 7).contains("query"));
+        assert!(!row(&terminal, 6).contains("query"));
     }
 
     #[test]
-    fn active_modes_render_after_cost() {
+    fn query_indicator_renders_over_queued_messages() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let mut items = Vec::new();
+        for query in 1..=3 {
+            items.push(ChatItem::User(format!("question {query}")));
+            items.push(ChatItem::Assistant(
+                (0..20)
+                    .map(|line| format!("answer {query} line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
+        }
+        app.set_chat(items);
+        app.status.state = SessionState::Done;
+        app.steer_queue
+            .push_back("do this and then some more work here".into());
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let second_query = app.chat_layout.user_prompts[1].start;
+        app.chat_scroll.scroll_to(second_query);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        // The indicator draws over the queued row just above the status rows,
+        // covering the queued text under it and leaving the rest of the row.
+        let queued = row(&terminal, 6);
+        assert!(queued.contains("query 2/3"), "{queued}");
+        assert!(queued.starts_with("Steering: "), "{queued}");
+        assert!(queued.contains("work here"), "{queued}");
+        // Columns 24..35 carry the indicator instead of the queued text.
+        let indicator = terminal.backend().buffer().cell((25, 6)).unwrap();
+        assert_eq!(indicator.bg, theme.status_bg);
+        assert_eq!(indicator.fg, theme.fg);
+        assert_eq!(indicator.modifier, Modifier::empty());
+        let queued_cell = terminal.backend().buffer().cell((4, 6)).unwrap();
+        assert_eq!(queued_cell.fg, theme.fg_light);
+        assert_eq!(queued_cell.bg, theme.bg);
+        assert!(row(&terminal, 7).contains("done"));
+        assert!(row(&terminal, 8).contains("TPS"));
+        assert!(row(&terminal, 9).starts_with("> "));
+    }
+
+    #[test]
+    fn status_shows_the_git_branch_right_aligned_in_light_text() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.status.tokens_per_second = 42.8;
+        app.status.git_branch = Some("feature/nested".into());
+        let backend = TestBackend::new(60, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let counters = row(&terminal, 4);
+        assert!(counters.starts_with("42.80TPS "), "{counters}");
+        assert!(counters.ends_with("feature/nested "), "{counters}");
+        let branch_cell = terminal.backend().buffer().cell((59, 4)).unwrap();
+        assert_eq!(branch_cell.fg, theme.fg_light);
+        assert_eq!(branch_cell.bg, theme.bg);
+        // Every counter on that line is light on the normal background too.
+        for x in [0, 9, 18, 25, 31, 36] {
+            let cell = terminal.backend().buffer().cell((x, 4)).unwrap();
+            assert_eq!(cell.fg, theme.fg_light, "x={x}");
+            assert_eq!(cell.bg, theme.bg, "x={x}");
+        }
+
+        // A long branch overlaps the counters on a narrow terminal.
+        let backend = TestBackend::new(20, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 4), "42.80feature/nested ");
+    }
+
+    #[test]
+    fn model_overlaps_the_metrics_when_the_status_row_is_narrow() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("a/deeply/nested/project/path".into());
+        app.status.model = "claude-sonnet-4.5".into();
+        app.status.thinking_level = "high".into();
+        let backend = TestBackend::new(30, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let status = row(&terminal, 3);
+        assert!(status.starts_with("  new"));
+        assert!(status.ends_with("claude-sonnet-4.5 (high) "), "{status}");
+        assert!(!status.contains("project/path"), "{status}");
+        // The model text keeps no modifiers from the project name it covers.
+        for x in 6..30 {
+            let cell = terminal.backend().buffer().cell((x, 3)).unwrap();
+            assert_eq!(cell.modifier, Modifier::empty(), "x={x}");
+            assert_eq!(cell.fg, theme.fg, "x={x}");
+            assert_eq!(cell.bg, theme.status_bg, "x={x}");
+        }
+
+        // A model wider than the row keeps its leading characters.
+        let mut app = App::new("qw".into());
+        app.status.model = "claude-sonnet-4.5".into();
+        app.status.thinking_level = "high".into();
+        let backend = TestBackend::new(12, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 3), "claude-sonne");
+        let cell = terminal.backend().buffer().cell((2, 3)).unwrap();
+        assert_eq!(cell.modifier, Modifier::empty());
+        assert_eq!(cell.fg, theme.fg);
+    }
+
+    #[test]
+    fn status_shows_cache_hit_rate_and_token_up_down_totals() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.status.context_used = 54_000;
+        app.status.context_limit = 128_000;
+        app.status.cost_usd = 0.137;
+        app.status.git_branch = None;
+        let backend = TestBackend::new(100, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // No cache activity yet: the hit rate is omitted, tokens still show.
+        app.status.input_tokens = 12_300;
+        app.status.output_tokens = 4_500;
+        app.status.cache_hit_rate = Some(98.24);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            row(&terminal, 4).trim_end(),
+            "0.000TPS 42.19%/130k $0.137 ^12k v4.5k"
+        );
+
+        app.status.cache_read_tokens = 98_000;
+        app.status.cache_write_tokens = 1_200;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(
+            row(&terminal, 4).trim_end(),
+            "0.000TPS 42.19%/130k $0.137 CH98.2% ^12k v4.5k"
+        );
+    }
+
+    #[test]
+    fn status_token_counts_use_compact_magnitude_suffixes() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1_000), "1.0k");
+        assert_eq!(format_tokens(12_345), "12k");
+        assert_eq!(format_tokens(123_456), "123k");
+        assert_eq!(format_tokens(1_234_567), "1.2M");
+        assert_eq!(format_tokens(12_345_678), "12M");
+    }
+
+    #[test]
+    fn active_modes_render_on_the_main_status_line() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.status.cost_usd = 0.137;
@@ -2453,7 +2739,8 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert!(row(&terminal, 4).contains("$0.137 (goal vthink vtools) "));
+        assert!(row(&terminal, 3).contains("(goal vthink vtools) "));
+        assert!(row(&terminal, 4).contains("$0.137 "));
     }
 
     #[test]
@@ -2472,8 +2759,9 @@ mod tests {
         let screen = rows.join("\n");
         assert!(screen.contains("Steering: do this"));
         assert!(screen.contains("Follow-up: then that"));
-        // The status bar stays on the last row above the prompt.
+        // The counters line sits just above the prompt, under the queued rows.
         assert!(rows[6].contains("0.000TPS"));
+        assert!(rows[7].starts_with("> "));
     }
 
     #[test]
@@ -3302,7 +3590,7 @@ third"
         assert!(row(&terminal, 0).contains("branch at prompt"));
         assert!(row(&terminal, 1).contains("first prompt"));
         assert!(row(&terminal, 2).contains("second prompt"));
-        assert!(row(&terminal, 7).contains("enter branch"));
+        assert!(row(&terminal, 6).contains("enter branch"));
         assert!(row(&terminal, 8).contains("TPS"));
         assert!(row(&terminal, 9).starts_with("> "));
     }
@@ -3331,7 +3619,7 @@ third"
         assert!(row(&terminal, 0).contains("resume session (current folder)"));
         assert!(row(&terminal, 1).contains("saved session"));
         assert!(row(&terminal, 1).contains("1 msgs"));
-        assert!(row(&terminal, 7).contains("enter resume"));
+        assert!(row(&terminal, 6).contains("enter resume"));
         assert!(row(&terminal, 8).contains("TPS"));
         assert!(row(&terminal, 9).starts_with("> "));
     }
@@ -3399,7 +3687,7 @@ third"
         app.provider_data_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
 
-        let backend = TestBackend::new(60, 10);
+        let backend = TestBackend::new(60, 11);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
@@ -3412,8 +3700,8 @@ third"
         assert!(row(&terminal, 4).contains("OpenCode Go"));
         assert!(row(&terminal, 5).contains("OpenRouter"));
         assert!(row(&terminal, 7).contains("refresh"));
-        assert!(row(&terminal, 8).contains("TPS"));
-        assert!(row(&terminal, 9).starts_with("> "));
+        assert!(row(&terminal, 9).contains("TPS"));
+        assert!(row(&terminal, 10).starts_with("> "));
 
         app.provider_view.as_mut().unwrap().selected = 1;
         app.handle_event(Event::Key(KeyEvent::new(
@@ -3450,13 +3738,13 @@ third"
         app.install_session(crate::session::SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
 
-        let backend = TestBackend::new(70, 12);
+        let backend = TestBackend::new(70, 13);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
         let screen_rows = |terminal: &Terminal<TestBackend>| {
-            (0..12)
+            (0..13)
                 .map(|y| row(terminal, y))
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -3645,22 +3933,22 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 8).trim(), "commands");
-        let commands_header = terminal.backend().buffer().cell((0, 8)).unwrap();
+        assert_eq!(row(&terminal, 7).trim(), "commands");
+        let commands_header = terminal.backend().buffer().cell((0, 7)).unwrap();
         assert_eq!(commands_header.fg, theme.fg);
         assert_eq!(commands_header.bg, theme.status_bg);
-        assert!(row(&terminal, 9).contains("tree"));
-        assert!(row(&terminal, 9).contains("Browse the session tree"));
+        assert!(row(&terminal, 8).contains("tree"));
+        assert!(row(&terminal, 8).contains("Browse the session tree"));
         assert_eq!(
-            terminal.backend().buffer().cell((0, 9)).unwrap().bg,
+            terminal.backend().buffer().cell((0, 8)).unwrap().bg,
             theme.menu_selection
         );
         assert_eq!(
-            terminal.backend().buffer().cell((2, 9)).unwrap().fg,
+            terminal.backend().buffer().cell((2, 8)).unwrap().fg,
             theme.menu_command
         );
         assert_eq!(
-            terminal.backend().buffer().cell((9, 9)).unwrap().fg,
+            terminal.backend().buffer().cell((9, 8)).unwrap().fg,
             theme.fg
         );
         assert_eq!(
@@ -3693,8 +3981,8 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        let branch = row(&terminal, 5);
-        let clear = row(&terminal, 6);
+        let branch = row(&terminal, 4);
+        let clear = row(&terminal, 5);
         assert!(branch.contains("branch"));
         assert!(clear.contains("clear"));
         assert_eq!(
@@ -3768,10 +4056,10 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 3).trim(), "commands");
-        assert!(row(&terminal, 4).contains("aside"));
-        assert!(row(&terminal, 10).contains("mcp"));
-        assert!(row(&terminal, 13).contains("new"));
+        assert_eq!(row(&terminal, 2).trim(), "commands");
+        assert!(row(&terminal, 3).contains("aside"));
+        assert!(row(&terminal, 9).contains("mcp"));
+        assert!(row(&terminal, 12).contains("new"));
         assert!(!row(&terminal, 14).contains("resume"));
     }
 
@@ -3812,9 +4100,9 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 8).trim(), "files");
-        assert!(row(&terminal, 9).contains("main.rs  src/main.rs"));
-        let label = terminal.backend().buffer().cell((2, 9)).unwrap();
+        assert_eq!(row(&terminal, 7).trim(), "files");
+        assert!(row(&terminal, 8).contains("main.rs  src/main.rs"));
+        let label = terminal.backend().buffer().cell((2, 8)).unwrap();
         assert_eq!(label.fg, theme.menu_command);
         assert_eq!(label.bg, theme.menu_selection);
     }
@@ -4165,7 +4453,9 @@ third"
         assert_eq!(row(&terminal, 1).trim(), "... (5 earlier lines)");
         assert_eq!(row(&terminal, 2).trim(), "line 5");
         assert_eq!(row(&terminal, 16).trim(), "line 19");
-        assert!(row(&terminal, 17).trim().is_empty());
+        assert!(row(&terminal, 17).starts_with("  new"));
+        assert!(row(&terminal, 18).contains("TPS"));
+        assert!(row(&terminal, 19).starts_with("> "));
     }
 
     #[test]

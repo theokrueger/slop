@@ -214,6 +214,7 @@ to the prompt as a draft.
 - **Alt+Backspace**: delete the previous word
 - **Shift+Tab**: cycle the selected model's available thinking levels
 - **Ctrl+T**: toggle display of thinking traces (hidden by default)
+- **Ctrl+B**: while a normal `bash` tool call is running, move it to a background process and continue with its new `bash_1`-style handle
 - **Ctrl+O**: expand / collapse all tool results and subagent status details and clear per-block overrides (collapsed by default)
 - **Ctrl+A / Ctrl+E**: beginning / end of the current line
 - **Ctrl+U**: clear the prompt

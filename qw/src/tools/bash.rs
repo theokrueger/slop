@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::output::{OutputAccumulator, format_output};
 use super::{Tool, ToolEnvironment, ToolResult};
+use crate::processes::{DetachToken, ProcessHub};
 use crate::providers::ToolCall;
 
 #[derive(Debug)]
@@ -100,11 +101,38 @@ pub(crate) fn resolve_timeout(
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BashDetach<'a> {
+    pub(crate) hub: &'a ProcessHub,
+    pub(crate) owner: &'a str,
+    pub(crate) token: &'a DetachToken,
+}
+
 fn bash(
     call: &ToolCall,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
     on_output: Option<&mut dyn FnMut(&str)>,
+) -> ToolResult {
+    bash_with_detach(call, environment, cancelled, on_output, None)
+}
+
+pub(crate) fn execute_detachable(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+    on_output: Option<&mut dyn FnMut(&str)>,
+    detach: BashDetach<'_>,
+) -> ToolResult {
+    bash_with_detach(call, environment, cancelled, on_output, Some(detach))
+}
+
+fn bash_with_detach(
+    call: &ToolCall,
+    environment: &ToolEnvironment<'_>,
+    cancelled: Option<&AtomicBool>,
+    on_output: Option<&mut dyn FnMut(&str)>,
+    detach: Option<BashDetach<'_>>,
 ) -> ToolResult {
     let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
         Ok(arguments) => arguments,
@@ -134,7 +162,7 @@ fn bash(
         };
     };
 
-    run(command, timeout, environment, cancelled, on_output)
+    run(command, timeout, environment, cancelled, on_output, detach)
 }
 
 pub(crate) fn shell_command(command_text: &str, environment: &ToolEnvironment<'_>) -> Command {
@@ -177,6 +205,7 @@ fn run(
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
     mut on_output: Option<&mut dyn FnMut(&str)>,
+    detach: Option<BashDetach<'_>>,
 ) -> ToolResult {
     if !environment.cwd.exists() {
         return ToolResult {
@@ -285,6 +314,44 @@ fn run(
                 timed_out = true;
                 killed = true;
                 terminate(&mut child);
+            } else if let Some(detach) = detach
+                && detach.token.requested()
+            {
+                let snapshot = output.snapshot();
+                let current = format_output(&snapshot, "");
+                return match detach.hub.adopt(crate::processes::AdoptedProcess {
+                    owner: detach.owner.to_owned(),
+                    command: command_text.to_owned(),
+                    child,
+                    receiver,
+                    stream_count,
+                    streams_ended,
+                    output,
+                    started,
+                    deadline,
+                    timeout,
+                }) {
+                    Ok(handle) => {
+                        let mut message = if current.is_empty() {
+                            format!("Command moved to background as `{handle}`.")
+                        } else {
+                            format!("{current}\n\nCommand moved to background as `{handle}`.")
+                        };
+                        message.push_str(&format!(
+                            " Use bash_background await/output/stop with handle `{handle}`."
+                        ));
+                        ToolResult {
+                            images: Vec::new(),
+                            output: message,
+                            is_error: false,
+                        }
+                    }
+                    Err(error) => ToolResult {
+                        images: Vec::new(),
+                        output: format!("bash: could not move command to background: {error}"),
+                        is_error: true,
+                    },
+                };
             }
         }
 

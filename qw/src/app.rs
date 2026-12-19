@@ -626,7 +626,7 @@ impl App {
     }
 
     pub fn with_harness(directory: String, harness: Box<dyn Harness>) -> Self {
-        Self {
+        let mut app = Self {
             chat: ChatLog::default(),
             editor: Editor::default(),
             status: Status::new(directory),
@@ -693,7 +693,9 @@ impl App {
             queued_tools: HashSet::new(),
             compaction: None,
             should_quit: false,
-        }
+        };
+        app.refresh_git_branch();
+        app
     }
 
     pub fn set_chat(&mut self, items: Vec<ChatItem>) {
@@ -728,6 +730,12 @@ impl App {
 
     pub(crate) fn set_cursor_blink(&mut self, visible: bool) {
         self.cursor_blink = visible;
+    }
+
+    /// Re-read the checked-out branch for the status bar. The `.git` HEAD file
+    /// is read directly, so this is cheap enough to poll.
+    pub fn refresh_git_branch(&mut self) {
+        self.status.git_branch = crate::git::branch(self.session.cwd());
     }
 
     pub(crate) fn spinner_frame(&self) -> usize {
@@ -1965,6 +1973,7 @@ impl App {
             self.menu_key = None;
         }
         self.session = session;
+        self.refresh_git_branch();
         self.session_view = None;
         self.stream_text_index = None;
         self.stream_thinking_index = None;
@@ -3326,6 +3335,10 @@ impl App {
             } else {
                 self.cancel();
             }
+            return;
+        }
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.subagents.processes().request_detach();
             return;
         }
         if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::ALT) {
@@ -5617,6 +5630,15 @@ mod tests {
             app.chat.last(),
             Some(ChatItem::Error { source, .. }) if source == "aborted"
         ));
+    }
+
+    #[test]
+    fn ctrl_b_requests_detaching_a_running_bash_tool() {
+        let mut app = App::new("qw".into());
+        let token = app.subagents.processes().register_detach();
+        assert!(!token.requested());
+        app.handle_event(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(token.requested());
     }
 
     #[test]

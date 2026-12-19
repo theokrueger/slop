@@ -76,6 +76,12 @@ pub fn specs_for(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
     specifications
 }
 
+#[derive(Clone)]
+struct BashDetachContext {
+    processes: crate::processes::ProcessHub,
+    owner: String,
+}
+
 /// The tool declarations for one model run. Search results add declarations to
 /// subsequent requests in the run without changing config or later runs.
 pub(crate) struct RunTools {
@@ -230,7 +236,7 @@ fn error_result(output: String) -> ToolResult {
 }
 
 pub fn execute(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult {
-    execute_inner(call, environment, None, None)
+    execute_inner(call, environment, None, None, None)
 }
 
 /// Execute a batch of calls in call order, grouping consecutive parallel-safe
@@ -244,6 +250,15 @@ pub(crate) fn execute_batch(
     on_output: &(dyn Fn(usize, &str) + Sync),
     on_complete: &mut dyn FnMut(usize, &ToolResult, Duration),
 ) -> Vec<(ToolResult, Duration)> {
+    let bash_context = tools.processes.clone().map(|processes| BashDetachContext {
+        processes,
+        owner: tools
+            .subagents
+            .as_ref()
+            .map_or(crate::subagents::ROOT, |surface| surface.path.as_str())
+            .to_owned(),
+    });
+    let bash_context_ref = bash_context.as_ref();
     let mut results = Vec::with_capacity(calls.len());
     let mut start = 0;
     while start < calls.len() {
@@ -295,7 +310,14 @@ pub(crate) fn execute_batch(
                 let result = tools.execute_mcp(call, environment, cancelled);
                 (result, started.elapsed())
             } else {
-                run_one(calls, start, environment, cancelled, on_output)
+                run_one(
+                    calls,
+                    start,
+                    environment,
+                    cancelled,
+                    on_output,
+                    bash_context_ref,
+                )
             };
             on_complete(start, &result, elapsed);
             results.push((result, elapsed));
@@ -303,7 +325,14 @@ pub(crate) fn execute_batch(
         } else {
             if end - start == 1 {
                 on_start(start);
-                let (result, elapsed) = run_one(calls, start, environment, cancelled, on_output);
+                let (result, elapsed) = run_one(
+                    calls,
+                    start,
+                    environment,
+                    cancelled,
+                    on_output,
+                    bash_context_ref,
+                );
                 on_complete(start, &result, elapsed);
                 results.push((result, elapsed));
             } else {
@@ -315,9 +344,16 @@ pub(crate) fn execute_batch(
                     let handles = (start..end)
                         .map(|index| {
                             let sender = sender.clone();
+                            let context = bash_context_ref;
                             scope.spawn(move || {
-                                let (result, elapsed) =
-                                    run_one(calls, index, environment, cancelled, on_output);
+                                let (result, elapsed) = run_one(
+                                    calls,
+                                    index,
+                                    environment,
+                                    cancelled,
+                                    on_output,
+                                    context,
+                                );
                                 let _ = sender.send((index, result, elapsed));
                             })
                         })
@@ -363,6 +399,7 @@ fn run_one(
     environment: &ToolEnvironment<'_>,
     cancelled: &AtomicBool,
     on_output: &(dyn Fn(usize, &str) + Sync),
+    bash_context: Option<&BashDetachContext>,
 ) -> (ToolResult, Duration) {
     let started = Instant::now();
     let mut callback = |delta: &str| on_output(index, delta);
@@ -371,6 +408,7 @@ fn run_one(
         environment,
         Some(cancelled),
         Some(&mut callback),
+        bash_context,
     );
     (result, started.elapsed())
 }
@@ -392,7 +430,7 @@ pub(crate) fn execute_cancellable(
     environment: &ToolEnvironment<'_>,
     cancelled: &AtomicBool,
 ) -> ToolResult {
-    execute_inner(call, environment, Some(cancelled), None)
+    execute_inner(call, environment, Some(cancelled), None, None)
 }
 
 #[cfg(test)]
@@ -402,7 +440,7 @@ pub(crate) fn execute_cancellable_streaming(
     cancelled: &AtomicBool,
     on_output: &mut dyn FnMut(&str),
 ) -> ToolResult {
-    execute_inner(call, environment, Some(cancelled), Some(on_output))
+    execute_inner(call, environment, Some(cancelled), Some(on_output), None)
 }
 
 fn execute_inner(
@@ -410,9 +448,29 @@ fn execute_inner(
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
     on_output: Option<&mut dyn FnMut(&str)>,
+    bash_context: Option<&BashDetachContext>,
 ) -> ToolResult {
     match find(&call.name) {
-        Some(tool) => tool.execute(call, environment, cancelled, on_output),
+        Some(tool) => {
+            if call.name == "bash"
+                && let Some(context) = bash_context
+            {
+                let token = context.processes.register_detach();
+                crate::tools::bash::execute_detachable(
+                    call,
+                    environment,
+                    cancelled,
+                    on_output,
+                    crate::tools::bash::BashDetach {
+                        hub: &context.processes,
+                        owner: &context.owner,
+                        token: &token,
+                    },
+                )
+            } else {
+                tool.execute(call, environment, cancelled, on_output)
+            }
+        }
         None if call.name.starts_with("mcp__") => {
             crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
         }

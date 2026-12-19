@@ -56,7 +56,10 @@ pub struct Status {
     pub cache_missed_cost: f64,
     pub model: String,
     pub thinking_level: String,
-    /// Enabled modes shown after the cost (for example `["goal"]`).
+    /// Branch checked out in the session directory, right-aligned on the
+    /// counters line; the short commit hash when HEAD is detached.
+    pub git_branch: Option<String>,
+    /// Enabled modes shown after the project name (for example `["goal"]`).
     pub active_modes: Vec<String>,
 }
 
@@ -78,6 +81,7 @@ impl Status {
             cache_missed_cost: 0.0,
             model: "no model".to_owned(),
             thinking_level: "medium".to_owned(),
+            git_branch: None,
             active_modes: Vec::new(),
         }
     }

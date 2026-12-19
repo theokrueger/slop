@@ -9,6 +9,7 @@ pub mod compaction;
 pub mod config;
 pub mod editor;
 pub mod external_editor;
+pub mod git;
 pub mod goal;
 pub mod harness;
 pub mod highlight;
