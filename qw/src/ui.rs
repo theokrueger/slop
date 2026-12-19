@@ -1844,7 +1844,8 @@ fn draw_status(
         | SessionState::Evaluating => SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()],
         SessionState::New | SessionState::Done => " ",
     };
-    let session = format!("{spinner} {:<5} ", status.state.abbreviation());
+    // Pad to the longest state abbreviation so the project name stays put.
+    let session = format!("{spinner} {:<4} ", status.state.abbreviation());
     let project = status.directory.clone();
     let modes = if status.active_modes.is_empty() {
         String::new()
@@ -2228,7 +2229,7 @@ mod tests {
             .unwrap();
 
         let status = row(&terminal, 3);
-        assert!(status.starts_with("  new   slop/qw "));
+        assert!(status.starts_with("  new  slop/qw "));
         assert!(status.contains("claude-sonnet-4.5 (high)"));
         assert!(!status.contains("TPS"));
         assert_eq!(
@@ -2236,7 +2237,7 @@ mod tests {
             "42.80TPS 42.19%/128k $0.137 ^0 v0"
         );
         assert!(row(&terminal, 5).starts_with("> "));
-        let project_cell = terminal.backend().buffer().cell((8, 3)).unwrap();
+        let project_cell = terminal.backend().buffer().cell((7, 3)).unwrap();
         assert_eq!(project_cell.fg, theme.fg);
         assert_eq!(project_cell.bg, theme.status_bg);
         assert!(project_cell.modifier.contains(Modifier::UNDERLINED));
