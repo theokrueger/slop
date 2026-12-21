@@ -1584,7 +1584,7 @@ fn extend_chat_layout(
             continue;
         }
 
-        let block = crate::blocks::block(item);
+        let block = crate::blocks::block_with_width(item, width);
         let is_model = block.is_model();
         if previous_was_model.is_some_and(|previous| previous != is_model) {
             lines.push(ChatLine {
@@ -3229,6 +3229,93 @@ mod tests {
         assert!(all.contains("many"));
         assert!(all.contains("arguments"));
         assert!(all.contains("expanded result"));
+    }
+
+    #[test]
+    fn view_image_heading_is_a_bold_star_and_expansion_renders_ascii_art() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let mut png = Vec::new();
+        let image = image::RgbImage::from_fn(16, 8, |x, y| {
+            if (x + y) % 2 == 0 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: vec![crate::images::ImageBlock::new("image/png", encoded)],
+            id: "call_1".into(),
+            is_error: false,
+            name: "view_image".into(),
+            arguments: r#"{"path":"screens/shot.png"}"#.into(),
+            result: "Image: 16x8".into(),
+            timing: Timing::new(1, 1),
+        }]);
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert_eq!(row(&terminal, 0).trim_end(), "* screens/shot.png");
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((0, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .cell((2, 0))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(app.chat_layout.total_height, 1);
+
+        app.show_tool_content = true;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(
+            app.chat_layout.total_height > 1,
+            "expanded image should occupy ascii rows"
+        );
+        let all = (0..10)
+            .map(|y| row(&terminal, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all.contains("[image 1:"), "{all}");
+        assert!(
+            (1..10).any(|y| !row(&terminal, y).trim().is_empty()),
+            "no ascii art rendered: {all}"
+        );
+        let buffer = terminal.backend().buffer();
+        let mut shaded = false;
+        let mut colored = false;
+        for y in 0..10 {
+            for x in 0..40 {
+                let cell = buffer.cell((x, y)).unwrap();
+                if "█▓▒░".contains(cell.symbol()) {
+                    shaded = true;
+                }
+                if cell.fg != theme.fg && cell.symbol().trim() != "" {
+                    colored = true;
+                }
+            }
+        }
+        assert!(shaded, "expected unicode shade blocks: {all}");
+        assert!(colored, "expected colored image spans: {all}");
     }
 
     #[test]

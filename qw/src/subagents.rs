@@ -3317,6 +3317,7 @@ mod tests {
         };
         let expected = vec![
             "bash".to_owned(),
+            "view_image".to_owned(),
             AGENT_TOOL.to_owned(),
             crate::processes::BACKGROUND_TOOL.to_owned(),
         ];

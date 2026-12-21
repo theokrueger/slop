@@ -14,6 +14,7 @@ pub(super) struct ToolBlock<'a> {
     pub arguments: &'a str,
     pub result: &'a str,
     pub images: &'a [crate::images::ImageBlock],
+    pub width: u16,
     pub is_error: bool,
     pub timing: Timing,
 }
@@ -50,6 +51,9 @@ impl ChatBlock for ToolBlock<'_> {
                     )));
                 }
             }
+        } else if self.name == "view_image" {
+            let path = view_image_path(self.arguments);
+            lines.push(styled_heading("*", &path, theme));
         } else if self.name == "bash" {
             let command = bash_command(self.arguments);
             if show_tool_content {
@@ -75,16 +79,24 @@ impl ChatBlock for ToolBlock<'_> {
         } else {
             lines.push(styled_heading(self.name, self.arguments, theme));
         }
-        for (index, image) in self.images.iter().enumerate() {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "[image {}: {} · {}KB]",
-                    index + 1,
-                    image.mime_type,
-                    image.expected_bytes().div_ceil(1024)
-                ),
-                Style::default().fg(theme.fg_light),
-            )));
+        if self.name == "view_image" {
+            if show_tool_content {
+                let background = if self.is_error {
+                    theme.err_bg
+                } else {
+                    theme.tool_bg
+                };
+                lines.extend(ascii_image_lines(
+                    self.images,
+                    self.width,
+                    theme,
+                    background,
+                ));
+            }
+        } else {
+            for (index, image) in self.images.iter().enumerate() {
+                lines.push(image_marker(index, image, theme));
+            }
         }
         let show_result =
             show_tool_content && !self.result.is_empty() && (!hide_success || self.is_error);
@@ -171,6 +183,55 @@ fn action_display(name: &str, arguments: &str) -> ActionDisplay {
         target,
         message,
     }
+}
+
+fn view_image_path(arguments: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .or_else(|| value.get("file_path"))
+                .or_else(|| value.get("filepath"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| arguments.trim().to_owned())
+}
+
+fn image_marker(index: usize, image: &crate::images::ImageBlock, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        format!(
+            "[image {}: {} · {}KB]",
+            index + 1,
+            image.mime_type,
+            image.expected_bytes().div_ceil(1024)
+        ),
+        Style::default().fg(theme.fg_light),
+    ))
+}
+
+fn ascii_image_lines(
+    images: &[crate::images::ImageBlock],
+    width: u16,
+    theme: &Theme,
+    background: Color,
+) -> Vec<Line<'static>> {
+    use base64::Engine as _;
+
+    let mut lines = Vec::new();
+    for (index, image) in images.iter().enumerate() {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(image.data.as_bytes())
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok());
+        let Some(decoded) = decoded else {
+            lines.push(image_marker(index, image, theme));
+            continue;
+        };
+        lines.extend(crate::ascii::image_lines(decoded, width, theme, background));
+    }
+    lines
 }
 
 fn bash_command(arguments: &str) -> String {

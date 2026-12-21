@@ -2897,6 +2897,56 @@ mod tests {
     }
 
     #[test]
+    fn view_image_tool_results_are_forwarded_to_vision_models() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        std::fs::write(&path, png).unwrap();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "view_image".into(),
+            arguments: serde_json::json!({"path": "shot.png"}).to_string(),
+        };
+        let environment = crate::tools::ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+            conversation: &[],
+        };
+        let result = crate::tools::execute(&call, &environment);
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.images.len(), 1);
+        let data = result.images[0].data.clone();
+        let messages = vec![
+            ChatMessage::user("look"),
+            ChatMessage::assistant_tools("", vec![call]),
+            ChatMessage::tool_with_images(result.output, "call_1", result.images, false),
+        ];
+        for api in [
+            "messages",
+            "chat-completions",
+            "responses",
+            "generate-content",
+        ] {
+            let body = request_body(api, &image_model(api), &messages, &[], None, "off").unwrap();
+            assert!(
+                body.to_string().contains(&data),
+                "{api} dropped the view_image image"
+            );
+        }
+    }
+
+    #[test]
     fn chat_completions_replays_all_tool_results_before_their_images() {
         let calls = ["call_1", "call_2", "call_3"]
             .map(|id| ToolCall {

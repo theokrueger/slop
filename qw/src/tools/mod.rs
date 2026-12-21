@@ -3,6 +3,7 @@
 pub(crate) mod bash;
 pub(crate) mod output;
 mod search;
+pub(crate) mod view_image;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -33,7 +34,7 @@ pub trait Tool: Sync {
     ) -> ToolResult;
 }
 
-pub static TOOLS: &[&dyn Tool] = &[&bash::Bash];
+pub static TOOLS: &[&dyn Tool] = &[&bash::Bash, &view_image::ViewImage];
 
 pub struct ToolResult {
     pub output: String,

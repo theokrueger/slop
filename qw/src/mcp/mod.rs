@@ -1325,7 +1325,7 @@ for line in sys.stdin:
                 .map(|spec| spec.name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&mut tools), ["bash", "tool_search"]);
+        assert_eq!(names(&mut tools), ["bash", "view_image", "tool_search"]);
         let call = |name: &str, arguments: Value| ToolCall {
             id: String::new(),
             name: name.to_owned(),
@@ -1353,21 +1353,24 @@ for line in sys.stdin:
             results[1].0.is_error,
             "the tool was not declared for this batch"
         );
-        assert_eq!(names(&mut tools), ["bash", "tool_search", "mcp__fake__sum"]);
         assert_eq!(
-            tools.specifications(&environment)[2].parameters["properties"]["a"]["type"],
+            names(&mut tools),
+            ["bash", "view_image", "tool_search", "mcp__fake__sum"]
+        );
+        assert_eq!(
+            tools.specifications(&environment)[3].parameters["properties"]["a"]["type"],
             "number"
         );
         let results = batch(&mut tools, &[search.clone(), sum.clone()]);
         assert_eq!(results[1].0.output, "5");
         assert_eq!(
             tools.specifications(&environment).len(),
-            3,
+            4,
             "repeated searches do not duplicate declarations"
         );
         assert_eq!(
             names(&mut RunTools::new(&data_dir, &cwd)),
-            ["bash", "tool_search"]
+            ["bash", "view_image", "tool_search"]
         );
 
         // Hiding a previously revealed tool takes effect at execution too.
@@ -1380,8 +1383,11 @@ for line in sys.stdin:
         let search_result: Value = serde_json::from_str(&results[0].0.output).unwrap();
         assert_eq!(search_result["tools"], json!([]));
         assert!(results[1].0.is_error);
-        assert_eq!(names(&mut tools), ["bash"]);
-        assert_eq!(names(&mut RunTools::new(&data_dir, &cwd)), ["bash"]);
+        assert_eq!(names(&mut tools), ["bash", "view_image"]);
+        assert_eq!(
+            names(&mut RunTools::new(&data_dir, &cwd)),
+            ["bash", "view_image"]
+        );
     }
 
     #[test]
@@ -1420,7 +1426,7 @@ for line in sys.stdin:
         let specs = overlapping.specifications(&environment);
         assert_eq!(
             specs.len(),
-            1,
+            2,
             "ambiguous tools must not be discoverable or declared"
         );
         assert_eq!(specs[0].name, "bash");

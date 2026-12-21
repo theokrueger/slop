@@ -52,7 +52,12 @@ impl ChatBlock for HiddenBlock {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
+    block_with_width(item, 80)
+}
+
+pub(crate) fn block_with_width(item: &ChatItem, width: u16) -> Box<dyn ChatBlock + '_> {
     match item {
         ChatItem::User(text) => Box::new(user::UserBlock { text, images: &[] }),
         ChatItem::UserWithImages { text, images } => Box::new(user::UserBlock { text, images }),
@@ -94,6 +99,7 @@ pub(crate) fn block(item: &ChatItem) -> Box<dyn ChatBlock + '_> {
             arguments,
             result,
             images,
+            width,
             is_error: *is_error,
             timing: *timing,
         }),

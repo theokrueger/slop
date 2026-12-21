@@ -1,0 +1,1084 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{courier}
+\usepackage[a4paper,left=18mm,right=18mm,top=19mm,bottom=17mm,headsep=5mm,footskip=8mm]{geometry}
+\usepackage[table]{xcolor}
+\definecolor{ink}{gray}{0}
+\definecolor{muted}{gray}{0.45}
+\definecolor{accent}{gray}{0.15}
+\definecolor{amber}{gray}{0.15}
+\definecolor{teal}{gray}{0.10}
+\definecolor{panel}{gray}{0.92}
+\definecolor{panel2}{gray}{0.85}
+\definecolor{line}{gray}{0.55}
+\definecolor{hi}{gray}{0.88}
+\definecolor{screen}{gray}{0.08}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,decorations.pathreplacing,backgrounds,fit,patterns}
+\usepackage{booktabs,tabularx,array,multirow}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\usepackage{amsmath,amssymb}
+\usepackage{needspace}
+\usepackage{multicol}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{tocloft}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={PACOPI User Manual},pdfsubject={Monophonic subtractive synthesizer user manual, Rev A}}
+\usepackage{microtype}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\setlength{\emergencystretch}{2em}
+\renewcommand{\arraystretch}{1.12}
+\setlist[itemize]{leftmargin=1.2em,itemsep=1pt,topsep=2pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=1pt,topsep=2pt,parsep=0pt}
+
+\titleformat{\section}{\needspace{5\baselineskip}\normalfont\Large\bfseries}{\thesection}{0.6em}{}[\vspace{-0.4em}\rule{\linewidth}{0.8pt}]
+\titlespacing*{\section}{0pt}{14pt}{8pt}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{ink}PACOPI}
+\fancyhead[R]{}
+\fancyfoot[C]{\small\color{muted}\thepage\ of \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\renewcommand{\sectionmark}[1]{\markboth{\thesection\ \ #1}{}}
+
+\captionsetup{font=small,labelfont={bf},justification=raggedright,singlelinecheck=false,skip=4pt}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\thd}[1]{\textbf{#1}}
+\newcommand{\tabhead}{\rowcolor{black!14}}
+\newcommand{\zebra}{\rowcolors{2}{black!5}{white}}
+
+\tcbset{plainnote/.style={enhanced,breakable,frame hidden,colback=white,sharp corners,
+  borderline west={1.2pt}{0pt}{black},left=8pt,right=2pt,top=1pt,bottom=2pt,fontupper=\small}}
+\newtcolorbox{rulebox}[1][Note]{plainnote,before upper={\textbf{#1}\quad}}
+\newtcolorbox{trybox}[1][Example]{plainnote,before upper={\textbf{#1}\quad}}
+\newtcolorbox{warnbox}[1][Caution]{plainnote,before upper={\textbf{#1}\quad}}
+\newtcolorbox{notebox}[1][Note]{plainnote,before upper={\textbf{#1}\quad}}
+
+\tikzset{
+  >={Stealth[length=1.9mm,width=1.5mm]},
+  block/.style={draw=ink,fill=white,align=center,minimum height=1.14cm,font=\small\bfseries,inner sep=3pt,line width=0.7pt},
+  mod/.style={draw=ink,fill=white,align=center,minimum height=1.0cm,font=\scriptsize\bfseries,inner sep=2.5pt,line width=0.45pt},
+  flow/.style={->,draw=ink,line width=0.8pt,>={Stealth[length=2.0mm,width=1.6mm]}},
+  modarr/.style={->,dashed,draw=ink,line width=0.65pt,>={Stealth[length=1.8mm,width=1.4mm]}},
+  wave/.style={draw=ink,line width=1.0pt,line cap=round,line join=round},
+  subwave/.style={draw=ink,line width=1.0pt,line cap=round,line join=round},
+  noisewave/.style={draw=ink,line width=0.75pt,line join=round},
+  curve/.style={draw=ink,line width=1.1pt},
+  rescurve/.style={draw=ink,dashed,line width=1.25pt},
+  arp/.style={->,draw=ink,line width=0.8pt,>={Stealth[length=1.8mm,width=1.4mm]}},
+  arpd/.style={->,dashed,draw=ink,line width=0.65pt,>={Stealth[length=1.8mm,width=1.4mm]}},
+  panelframe/.style={draw=ink!70,line width=0.5pt,fill=white},
+  paneltitle/.style={anchor=west,font=\fontsize{6.2}{7}\selectfont\bfseries,text=ink},
+  plabel/.style={align=center,text width=1.0cm,inner sep=0pt,anchor=north,font=\fontsize{5.0}{5.6}\selectfont,text=ink}
+}
+
+\newcommand{\pot}[4]{%
+  \fill[white,draw=line] (#1-0.17,#2) rectangle (#1+0.17,#2+0.92);
+  \fill[ink!45] (#1-0.025,#2+0.14) rectangle (#1+0.025,#2+0.78);
+  \pgfmathsetmacro{\capy}{#2+0.14+#3*0.62}
+  \fill[ink!78,draw=ink] (#1-0.19,\capy) rectangle (#1+0.19,\capy+0.10);
+  \node[plabel] at (#1,#2-0.06) {#4};
+}
+\newcommand{\sel}[4]{%
+  \fill[white,draw=line] (#1-0.22,#2) rectangle (#1+0.22,#2+0.92);
+  \foreach \i in {0,1,2} {\fill[ink!30] (#1+0.10,{#2+0.20+\i*0.26}) circle (0.035);}
+  \pgfmathsetmacro{\sy}{#2+0.20+(2-#4)*0.26}
+  \fill[ink!78,draw=ink] (#1-0.16,\sy) rectangle (#1+0.10,\sy+0.09);
+  \node[plabel] at (#1,#2-0.06) {#3};
+}
+
+\setlength{\cftbeforesecskip}{2pt}
+\renewcommand{\cftsecfont}{\small}
+\renewcommand{\cftsecpagefont}{\small}
+\renewcommand{\cfttoctitlefont}{\large\bfseries}
+\renewcommand{\cftaftertoctitleskip}{4pt}
+\renewcommand{\cftsecleader}{\cftdotfill{\cftdotsep}}
+
+\begin{document}
+
+% ======================================================================
+% FRONT PAGE: title, contents, quick start
+% ======================================================================
+\thispagestyle{empty}
+\noindent
+\begin{minipage}[b]{0.65\textwidth}
+  {\large\bfseries PACOPI}\\[0.5mm]
+  {\small\ttfamily MONOPHONIC SUBTRACTIVE SYNTHESIZER}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.32\textwidth}\raggedleft
+  {\small\ttfamily USER MANUAL}\\
+  {\small\ttfamily REV A}
+\end{minipage}
+
+\vspace{2mm}
+\noindent\rule{\textwidth}{1.2pt}
+\vspace{6mm}
+
+{\raggedright
+{\fontsize{36}{38}\selectfont\bfseries PACOPI}\par\vspace{1mm}
+{\Large User manual}\par}
+\vspace{4mm}
+
+\tableofcontents
+\vspace{4mm}
+
+\noindent\begin{minipage}[t]{0.47\textwidth}\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000
+  {\normalsize\bfseries Quick start}\par\vspace{-1mm}
+  \rule{\linewidth}{0.5pt}\par\vspace{1.5mm}
+  \small
+  \begin{enumerate}[label=\arabic*.,leftmargin=1.6em,itemsep=1pt]
+    \item Power off. Connect headphones or an amplifier to \textbf{AUDIO OUT}; start listening level low.
+    \item Power the Pico 2 from a \textbf{5\,V, 1\,A} supply (or USB).
+    \item Switch \textbf{POWER} on. The OLED lights; the factory acid-bass patch loads.
+    \item Turn \textbf{MASTER VOL} up slowly. Play keys; press \textbf{PLAY} for the sequence.
+    \item If a slider does nothing, sweep it to the recalled value (soft takeover, p.~\pageref{sec:saveload}).
+  \end{enumerate}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\textwidth}\raggedright\hyphenpenalty=10000\exhyphenpenalty=10000
+  {\normalsize\bfseries Specifications}\par\vspace{-1mm}
+  \rule{\linewidth}{0.5pt}\par\vspace{1.5mm}
+  \small
+  \begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+    \item 32 keys, F2--C5; monophonic.
+    \item Pulse, saw, sub and noise mixer.
+    \item 24\,dB/oct resonant low-pass; one-pole high-pass.
+    \item ADSR envelope; triangle, square and noise LFO.
+    \item Arpeggiator: Up, Down, Up/Down, Random; 1--4 octaves.
+    \item 16-step sequencer with internal BPM or external clock/reset.
+    \item 48\,kHz, 12-bit mono output; one saved patch and sequence.
+  \end{itemize}
+\end{minipage}
+
+\vspace{4mm}
+{\normalsize\bfseries Terminology}\par\vspace{-1mm}
+\rule{\linewidth}{0.5pt}\par\vspace{1.5mm}
+\begingroup\small
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.0cm} X@{}}
+\tabhead \thd{Term} & \thd{Meaning} \\
+\textbf{ADSR} & Attack, Decay, Sustain, Release envelope. \\
+\textbf{Gate} & Note-on state while a key or step is active. \\
+\textbf{HPF} & High-pass filter; removes low frequencies. \\
+\textbf{LFO} & Low-frequency oscillator; used for modulation. \\
+\textbf{PWM} & Pulse-width modulation; varies pulse width. \\
+\textbf{Soft takeover} & A recalled slider is ignored until moved to its stored value. \\
+\textbf{Trigger} & Restarts the envelope. \\
+\textbf{VCA} & Voltage-controlled amplifier; sets note level. \\
+\textbf{VCF} & Voltage-controlled filter; low-pass plus high-pass. \\
+\textbf{VCO} & Voltage-controlled oscillator; generates pulse, saw and sub. \\
+\end{tabularx}
+\endgroup
+
+\vfill
+{\small Read section 1 first (p.~\pageref{sec:first}); the later sections refer back to the signal path.}
+
+\newpage
+
+% ======================================================================
+\clearpage
+\section{First principles}\label{sec:first}
+% ======================================================================
+Sound is made in a fixed order: note selection sets pitch, oscillators generate the raw signal, a mixer blends the sources, a filter shapes tone, and an amplifier amplifies the signal.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,
+  box/.style={draw=black,fill=white,line width=0.55pt},
+  arr/.style={->,draw=black,line width=0.8pt,>={Stealth[length=2.0mm,width=1.6mm]}},
+  marr/.style={->,draw=black,dashed,line width=0.65pt,>={Stealth[length=1.8mm,width=1.4mm]}},
+  modline/.style={draw=black,dashed,line width=0.65pt},
+  ml/.style={font=\scriptsize,text=black,inner sep=1pt}
+]
+  % ---- audio / note path
+  \draw[box] (0.10,-0.85) rectangle (2.05,0.85);
+  \node[align=center,inner sep=0pt] at (1.075,0) {\footnotesize\bfseries PLAY\\[1pt]\scriptsize keys · arp · seq};
+
+  \draw[box] (2.40,-0.85) rectangle (4.85,0.85);
+  \node[align=center,inner sep=0pt,text width=2.30cm] at (3.625,0) {\footnotesize\bfseries PITCH\\[1pt]\scriptsize octave · transpose\\[0pt] range · tune · bend\\[0pt] bend · glide};
+
+  \draw[box] (5.20,-0.85) rectangle (7.55,0.85);
+  \node[align=center,inner sep=0pt,text width=2.15cm] at (6.375,0) {\footnotesize\bfseries OSC\\[1pt]\scriptsize pulse · saw · sub};
+
+  \draw[box] (7.90,-0.85) rectangle (9.30,0.85);
+  \node[align=center,inner sep=0pt] at (8.60,0) {\footnotesize\bfseries MIX\\[1pt]\scriptsize 4 levels};
+
+  \draw[box] (9.65,-0.85) rectangle (11.95,0.85);
+  \node[align=center,inner sep=0pt] at (10.80,0) {\footnotesize\bfseries VCF\\[1pt]\scriptsize LP + HPF};
+
+  \draw[box] (12.30,-0.85) rectangle (14.10,0.85);
+  \node[align=center,inner sep=0pt] at (13.20,0) {\footnotesize\bfseries VCA\\[1pt]\scriptsize ENV / GATE};
+
+  \draw[box] (14.45,-0.85) rectangle (16.95,0.85);
+  \node[align=center,inner sep=0pt] at (15.70,0) {\footnotesize\bfseries OUT\\[1pt]\scriptsize level $\times$ master};
+
+  \draw[arr] (2.05,0) -- (2.40,0);
+  \draw[arr] (4.85,0) -- (5.20,0);
+  \draw[arr] (7.55,0) -- (7.90,0);
+  \draw[arr] (9.30,0) -- (9.65,0);
+  \draw[arr] (11.95,0) -- (12.30,0);
+  \draw[arr] (14.10,0) -- (14.45,0);
+
+  % ---- modulation sources
+  \draw[box] (0.15,-4.05) rectangle (2.55,-2.70);
+  \node[align=center,inner sep=0pt] at (1.35,-3.375) {\footnotesize\bfseries BENDER\\[1pt]\scriptsize PITCH · FILTER};
+
+  \draw[box] (3.20,-4.05) rectangle (6.20,-2.70);
+  \node[align=center,inner sep=0pt,text width=2.70cm] at (4.70,-3.375) {\footnotesize\bfseries LFO\\[1pt]\scriptsize rate · tri / sqr / noise};
+
+  \draw[box] (11.00,-4.05) rectangle (13.95,-2.70);
+  \node[align=center,inner sep=0pt] at (12.475,-3.375) {\footnotesize\bfseries ADSR ENVELOPE\\[1pt]\scriptsize attack · decay\\[0pt] sustain · release};
+
+  % BENDER to PITCH
+  \draw[marr] (1.35,-2.70) -- node[ml,midway,right] {PITCH} (3.35,-0.85);
+  % BENDER to FILTER (VCF), routed under the other modulators
+  \draw[marr] (1.35,-4.05) -- (1.35,-4.45) -- (10.15,-4.45) -- (10.15,-0.85);
+  \node[ml,anchor=north] at (5.90,-4.49) {FILTER};
+
+  % LFO to OSC
+  \draw[marr] (4.70,-2.70) -- node[ml,midway,right] {PITCH / PWM} (6.25,-0.85);
+  % LFO to VCF
+  \draw[modline] (6.20,-3.375) -- node[ml,midway,above] {MOD DEPTH} (9.80,-3.375);
+  \draw[marr] (9.80,-3.375) -- (9.80,-0.85);
+
+  % ADSR to VCF and VCA
+  \draw[marr] (11.75,-2.70) -- node[ml,midway,right] {ENV DEPTH} (11.75,-0.85);
+  \draw[marr] (13.20,-2.70) -- node[ml,midway,right] {VCA = ENV} (13.20,-0.85);
+\end{tikzpicture}
+\caption{Signal flow. Solid arrows carry the note/audio path; dashed arrows carry modulation. Everything after the oscillators is subtractive: the mixer feeds one filter, then one amplifier.}
+\label{fig:flow}
+\end{figure}
+
+\subsection*{Signal path summary}
+Use this table to locate the control for a given part of the sound.
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.5cm} L{4.1cm} X@{}}
+\tabhead \thd{Stage} & \thd{What it determines} & \thd{Panel controls} \\
+Oscillators & Raw tone and pitch & RANGE, TUNE, PULSE WIDTH, PWM MODE, PWM DEPTH; PULSE, SAW, SUB, SUB WAVE, NOISE. \\
+Filter (VCF) & Brightness and resonance & CUTOFF, RESONANCE, ENV DEPTH, MOD DEPTH, KEY FOLLOW, HPF. \\
+Amplifier (VCA) & Note start, level and release & VCA MODE, ATTACK, DECAY, SUSTAIN, RELEASE, ENV TRIG. \\
+Modulation and performance & Movement and overall level & LFO, BENDER, PORTAMENTO, PATCH LEVEL, MASTER VOL, BPM. \\
+\end{tabularx}
+
+\subsection*{Basic terms}
+\begin{itemize}
+  \item \textbf{Pitch} is repetition rate. Doubling frequency is up one octave; twelve equal steps (semitones) make an octave. A4 = 440\,Hz.
+  \item \textbf{Tone colour} is the shape of the repeating wave. A sine is pure; a saw has every harmonic; a square has odd harmonics; narrower pulses add a nasal character; noise is random and unpitched.
+  \item \textbf{Loudness} is amplitude. The VCA sets how amplitude evolves over time; PATCH LEVEL and MASTER VOL set how much reaches the output.
+  \item \textbf{Subtractive synthesis} starts bright (saw/pulse/noise) and removes frequencies with a filter. The envelope and LFO decide how the filter and amplifier move.
+\end{itemize}
+
+\begin{rulebox}[Monophonic playing]
+This instrument is monophonic: one note at a time. Pressing a new key steals the pitch. Releasing it falls back to the previously held key. The arpeggiator turns a held chord into a single-note pattern; the sequencer is a clocked note source. Live keys (or arp) override the sequencer while held.
+\end{rulebox}
+
+\subsection*{Engine and output}
+The audio engine runs at 48\,kHz and feeds a 12-bit mono DAC. Control values refresh at 1\,kHz, or 48 audio samples per control tick. Output is mono; use the 3.5\,mm \textbf{AUDIO OUT} jack for headphones or an amplifier.
+
+% ======================================================================
+\clearpage
+\section{Panel layout}\label{sec:panel}
+% ======================================================================
+The panel is one two-layer PCB, 361.95\,mm $\times$ 192.595\,mm with 6\,mm rounded corners. Control positions quoted in this manual follow the board placement: the upper two bands hold the sound controls and transport, the lower band holds the bender/octave block and the 16-step row, and the 32-key keyboard runs across the bottom.
+
+\subsection*{Board layout notes}
+\begin{itemize}
+  \item Top band, left to right: \textbf{VCO}, \textbf{SOURCE MIXER}, \textbf{VCF}, \textbf{ENV / VCA}.
+  \item Second band: \textbf{MASTER} (MASTER VOL and BPM pots), \textbf{CONTROLLER}, \textbf{LFO}, \textbf{TRANSPORT}, and the right-hand I/O area with the Pico 2 socket, display, power switch and audio output jack.
+  \item Top left: the sync input jack sits beside the printed \textbf{SYNC / CLOCK / RESET} legend and a checkerboard strip.
+  \item Right edge: the audio jack overhangs the board edge; the Pico 2 plugs into two 1$\times$20 sockets and its USB connector overhangs the top edge.
+  \item Lower band: the \textbf{BENDER / OCTAVE} block (thumbstick, PITCH and FILTER arrows, octave switch and its vertical \textbf{-- Octave +} scale), then the 16 step switches with one LED above each.
+  \item Keyboard: 19 white keys on 19.05\,mm centres and 13 black keys. White keycaps are 1.5u deep (28.575\,mm); black keycaps are 1u deep (19.05\,mm).
+\end{itemize}
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.7cm} L{5.0cm} X@{}}
+\tabhead \thd{Section} & \thd{Controls} & \thd{Function} \\
+VCO & Range, tune, pulse width/shape & Pitch source and pulse shape. \\
+Source mixer & Pulse, saw, sub, noise levels + sub wave & Blend of the four raw sources. Levels are normalised to their sum. \\
+VCF & Cutoff, resonance, modulation, HPF & Which frequencies stay, which get removed, and what makes the filter move. \\
+ENV / VCA & VCA mode, ADSR, envelope trigger & Amplitude shape of each note, and when the envelope restarts. \\
+Master + Controller & Master volume, BPM, patch level, bender depths, portamento & Output level, tempo, live bend depth, glide. \\
+LFO + Transport & LFO rate/wave/pitch mod; transport buttons & Movement and transport/performance state. \\
+Sequencer + keys & 16 step buttons/LEDs + 32 keys F2--C5 & Pattern entry/playback and live playing. \\
+\end{tabularx}
+
+\begin{notebox}[Display]
+Top line \textbf{BPM}; then \textbf{MASTER}, \textbf{CUTOFF}, \textbf{RES}, \textbf{TUNE} (cents), \textbf{PW} (pulse width), \textbf{LFO} (Hz). The bottom line shows temporary feedback: arp mode/octaves, key transpose, \textbf{SAVING}, \textbf{SAVED}, \textbf{SAVE FAILED}.
+\end{notebox}
+
+% ======================================================================
+\clearpage
+\section{Oscillators and source mixer}\label{sec:osc}
+% ======================================================================
+The PACOPI has no waveform selector: all four sources are always available and you blend them with the four level sliders. \textbf{Pulse}, \textbf{saw} and \textbf{sub} are pitched by the keyboard (and pitch controls); \textbf{noise} is unpitched.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % separators
+  \draw[line!60,line width=0.4pt] (0.2,7.55) -- (17.2,7.55);
+  \draw[line!60,line width=0.4pt] (0.2,5.15) -- (17.2,5.15);
+
+  % pulse panels
+  \node[anchor=west,font=\small\bfseries,text=ink] at (0.5,9.55) {PULSE WIDTH \normalfont\small\color{muted} — moves 50\% (up here) to 5\% (narrow)};
+  \newcommand{\pulsepanel}[3]{% x0, duty, ybase
+    \foreach \i in {0,...,5}{
+      \draw[wave] ({#1+\i*0.78},#3) -- ++(0,0.82) -- ++({0.78*#2},0) -- ++(0,-0.82) -- ++({0.78*(1-#2)},0);
+    }
+  }
+  \pulsepanel{0.65}{0.50}{8.10}
+  \pulsepanel{6.10}{0.25}{8.10}
+  \pulsepanel{11.40}{0.10}{8.10}
+  \node[anchor=north,font=\small\bfseries,text=teal!80!black] at (2.7,7.88) {50\% square};
+  \node[anchor=north,font=\scriptsize,text=muted] at (2.7,7.68) {hollow, classic PWM};
+  \node[anchor=north,font=\small\bfseries,text=teal!80!black] at (8.2,7.88) {25\% pulse};
+  \node[anchor=north,font=\scriptsize,text=muted] at (8.2,7.68) {nasal, reedy};
+  \node[anchor=north,font=\small\bfseries,text=teal!80!black] at (13.5,7.88) {10\% narrow};
+  \node[anchor=north,font=\scriptsize,text=muted] at (13.5,7.68) {thin, buzzy};
+
+  % saw and noise
+  \node[anchor=west,font=\small\bfseries,text=ink] at (0.5,6.95) {SAW};
+  \foreach \i in {0,...,4}{
+    \draw[wave] ({0.7+\i*1.0},5.85) -- ++(0.95,0.85) -- ++(0.05,-0.85);
+  }
+  \node[anchor=north,font=\scriptsize,text=muted] at (3.2,5.62) {bright, full harmonic series};
+  \node[anchor=west,font=\small\bfseries,text=ink] at (9.1,6.95) {NOISE};
+  \draw[noisewave] (9.15,6.15) -- (9.35,6.85) -- (9.55,5.82) -- (9.75,6.65) -- (9.95,5.78) -- (10.15,6.75) -- (10.35,5.90) -- (10.55,6.55) -- (10.75,5.75) -- (10.95,6.80) -- (11.15,5.95) -- (11.35,6.65) -- (11.55,5.82) -- (11.75,6.72) -- (11.95,5.88) -- (12.15,6.60) -- (12.35,5.80) -- (12.55,6.78) -- (12.75,5.92) -- (12.95,6.62) -- (13.15,5.85) -- (13.35,6.70) -- (13.55,5.90) -- (13.75,6.58) -- (13.95,5.82) -- (14.15,6.74) -- (14.35,5.95) -- (14.55,6.50) -- (14.75,5.80) -- (14.95,6.78) -- (15.15,5.88) -- (15.35,6.60) -- (15.55,5.84) -- (15.75,6.70) -- (15.95,5.92) -- (16.15,6.50) -- (16.35,5.82) -- (16.55,6.72) -- (16.75,5.90) -- (16.95,6.40);
+  \node[anchor=north,font=\scriptsize,text=muted] at (13.0,5.62) {unpitched white noise: wind, hats, grit};
+
+  % sub
+  \node[anchor=west,font=\small\bfseries,text=ink] at (0.5,4.78) {SUB OSC \normalfont\small\color{muted} — one or two octaves below the main oscillator; grey ticks mark main-oscillator cycles};
+  \newcommand{\maintick}[1]{\foreach \i in {0,...,8}{\draw[line!80,line width=0.5pt] ({#1+\i*0.6},4.50) -- ({#1+\i*0.6},4.63);}}
+  \maintick{0.70}
+  \maintick{6.10}
+  \maintick{11.40}
+  \foreach \i in {0,...,3}{\draw[subwave] ({0.7+\i*1.2},3.50) -- ++(0,0.85) -- ++(0.6,0) -- ++(0,-0.85) -- ++(0.6,0);}
+  \foreach \i in {0,1}{\draw[subwave] ({6.10+\i*2.4},3.50) -- ++(0,0.85) -- ++(1.2,0) -- ++(0,-0.85) -- ++(1.2,0);}
+  \foreach \i in {0,1}{\draw[subwave] ({11.40+\i*2.4},3.50) -- ++(0,0.85) -- ++(0.6,0) -- ++(0,-0.85) -- ++(1.8,0);}
+  \node[anchor=north,font=\small\bfseries,text=amber!80!black] at (2.7,3.36) {1 OCT\ \normalfont\scriptsize\color{muted} (square)};
+  \node[anchor=north,font=\small\bfseries,text=amber!80!black] at (8.2,3.36) {2 OCT\ \normalfont\scriptsize\color{muted} (square)};
+  \node[anchor=north,font=\small\bfseries,text=amber!80!black] at (13.5,3.36) {2 OCT N\ \normalfont\scriptsize\color{muted} (narrow pulse)};
+  \node[anchor=north,font=\scriptsize,text=muted] at (8.5,3.00) {The sub follows the main pitch and thickens the low end.};
+\end{tikzpicture}
+\caption{Wave shapes. Widths are illustrative. Pulse width changes the duty cycle; the sub-oscillator is a frequency divider locked to the main oscillator.}
+\label{fig:waves}
+\end{figure}
+
+\subsection*{VCO section}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.5cm} L{3.45cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{VCO RANGE} & Continuous 0--36 semitones, 16$'$ at bottom to 2$'$ at top \textperiodcentered\ default 8$'$ (12 st) & Coarse pitch in organ-foot units. \textbf{16$'$}=0, \textbf{8$'$}=+12, \textbf{4$'$}=+24, \textbf{2$'$}=+36 semitones. It is a pot, so the beats between footages are playable. \\
+\thd{VCO TUNE} & $\pm$50 cents \textperiodcentered\ default 0 & Fine tuning around the centre. One semitone is 100 cents; use it to tune to another instrument or detune against a second recording. \\
+\thd{PULSE WIDTH} & 50\% at bottom to 5\% at top \textperiodcentered\ default 50\% & Base duty cycle of the pulse oscillator. Up = narrower = thinner/nasal. At 50\% it is a square. PWM modulation adds to or subtracts from this base. \\
+\thd{PWM MODE} & \textbf{MAN} / \textbf{LFO} / \textbf{ENV} \textperiodcentered\ default MAN & What moves pulse width: \textbf{MAN} uses only PULSE WIDTH; \textbf{LFO} adds the LFO (rate set by LFO RATE); \textbf{ENV} sweeps it with the envelope. \\
+\thd{PWM DEPTH} & 0--100\% \textperiodcentered\ default 0\% & Amount of PWM movement. Does nothing in \textbf{MAN}. Start modest (15--30\%) or it gets very thin. \\
+\end{tabularx}
+
+\subsection*{Source mixer}
+Levels are summed and normalised by their total (minimum total 1). They set the \emph{blend}; turning everything up does not stack output level beyond full scale.
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.5cm} L{3.45cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{PULSE} & 0--100\% \textperiodcentered\ default 80\% & Level of the pulse oscillator. Use PULSE WIDTH/PWM to shape it. Hollow at 50\%, reedy when narrow. \\
+\thd{SAW} & 0--100\% \textperiodcentered\ default 80\% & Level of the sawtooth. Bright, dense harmonics; the classic subtractive starting point. \\
+\thd{SUB} & 0--100\% \textperiodcentered\ default 0\% & Level of the sub-oscillator. Adds weight and low-end body without bright harmonics. \\
+\thd{SUB WAVE} & \textbf{1 OCT} / \textbf{2 OCT} / \textbf{2 OCT N} \textperiodcentered\ default 1 OCT & \textbf{1 OCT}: square one octave down (half frequency). \textbf{2 OCT}: square two octaves down (quarter frequency). \textbf{2 OCT N}: narrow pulse two octaves down. \\
+\thd{NOISE} & 0--100\% \textperiodcentered\ default 0\% & Level of white noise, independent of key pitch. Use it for air, hats, snares and breath. \\
+\end{tabularx}
+
+\begin{trybox}[Exercise: the sources]
+Push \textbf{SAW} to 100, turn the others down, set \textbf{CUTOFF} about halfway, and play low and high keys. Then add \textbf{PULSE} and sweep \textbf{PULSE WIDTH} with \textbf{PWM MODE = MAN}. Finally raise \textbf{SUB} with \textbf{SUB WAVE = 1 OCT}—you should hear the same note one octave below the main pitch.
+\end{trybox}
+
+\begin{rulebox}[Mixer levels]
+With all four sources at 100\%, the mixer divides each by 4. If only SAW is up at 100\%, it passes at full level. When you add a new source, the existing blend gets quieter relative to the sum; use the levels as a balance, not as a volume control.
+\end{rulebox}
+
+% ======================================================================
+\clearpage
+\section{Filter (VCF)}\label{sec:vcf}
+% ======================================================================
+The low-pass filter is a four-pole ladder: it passes frequencies below \textbf{CUTOFF} and rolls off highs at 24\,dB per octave. \textbf{RESONANCE} feeds energy back around that cutoff, making a peak; in the top $\approx$10\% of travel it self-oscillates. The \textbf{HPF} is a separate non-resonant high-pass after it, useful for thinning bass.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % ---------- left: low-pass
+  \node[anchor=west,font=\small\bfseries,text=ink] at (0.5,5.25) {Low-pass response (conceptual)};
+  \draw[line] (0.8,0.75) -- (8.4,0.75);
+  \draw[line] (0.8,0.75) -- (0.8,4.65);
+  \foreach \yy in {1.55,2.35,3.15,3.95} \draw[line!30] (0.8,\yy) -- (8.4,\yy);
+  \foreach \xx in {0.8,2.48,4.88,7.28,8.0} \draw[line] (\xx,0.75) -- (\xx,0.64);
+  \node[anchor=north,font=\scriptsize,text=muted] at (0.8,0.62) {20};
+  \node[anchor=north,font=\scriptsize,text=muted] at (2.48,0.62) {100};
+  \node[anchor=north,font=\scriptsize,text=muted] at (4.88,0.62) {1k};
+  \node[anchor=north,font=\scriptsize,text=muted] at (7.28,0.62) {10k};
+  \node[anchor=north,font=\scriptsize,text=muted] at (8.0,0.62) {20k};
+  \node[anchor=north,font=\scriptsize,text=muted] at (4.6,0.30) {frequency (Hz, log scale)};
+  \node[rotate=90,anchor=south,font=\scriptsize,text=muted] at (0.40,2.7) {level};
+  \draw[curve] (0.85,3.75) .. controls (2.5,3.75) and (3.7,3.75) .. (4.35,3.65) .. controls (4.75,3.55) and (4.85,2.8) .. (5.15,2.05) .. controls (5.45,1.25) and (5.65,0.95) .. (6.2,0.90) -- (8.3,0.86);
+  \draw[rescurve] (0.85,3.70) .. controls (2.5,3.70) and (3.6,3.70) .. (4.25,3.72) .. controls (4.55,3.80) and (4.72,4.25) .. (4.88,4.28) .. controls (5.04,4.28) and (5.15,3.15) .. (5.45,2.10) .. controls (5.70,1.15) and (5.95,0.92) .. (6.50,0.88) -- (8.3,0.86);
+  \draw[line,dashed] (4.88,0.75) -- (4.88,4.35);
+  \node[anchor=south,font=\scriptsize,text=accent,font=\bfseries] at (4.88,4.36) {cutoff};
+  \node[anchor=west,font=\scriptsize,text=ink] at (5.12,4.08) {resonance peak (dashed)};
+  \node[anchor=north,font=\scriptsize,text=muted] at (2.6,3.62) {low resonance (solid)};
+  \node[anchor=west,font=\scriptsize,text=muted] at (0.95,4.40) {passband};
+  \draw[->,accent,line width=0.6pt] (5.0,4.68) -- (6.35,4.68);
+  \node[anchor=south,font=\scriptsize,text=accent] at (5.65,4.68) {opening CUTOFF moves knee right};
+  \node[anchor=north west,font=\scriptsize,text=muted,align=left] at (5.35,1.65) {4 poles\\ $-24$\,dB/oct};
+
+  % ---------- right: high-pass
+  \node[anchor=west,font=\small\bfseries,text=ink] at (10.05,5.25) {High-pass (HPF)};
+  \draw[line] (10.4,0.75) -- (16.95,0.75);
+  \draw[line] (10.4,0.75) -- (10.4,4.65);
+  \foreach \yy in {1.55,2.35,3.15,3.95} \draw[line!30] (10.4,\yy) -- (16.95,\yy);
+  \foreach \xx in {10.4,11.8,13.8,15.8} \draw[line] (\xx,0.75) -- (\xx,0.64);
+  \node[anchor=north,font=\scriptsize,text=muted] at (10.4,0.62) {20};
+  \node[anchor=north,font=\scriptsize,text=muted] at (11.8,0.62) {100};
+  \node[anchor=north,font=\scriptsize,text=muted] at (13.8,0.62) {1k};
+  \node[anchor=north,font=\scriptsize,text=muted] at (15.8,0.62) {10k};
+  \node[anchor=north,font=\scriptsize,text=muted] at (13.7,0.30) {frequency (Hz, log scale)};
+  \node[rotate=90,anchor=south,font=\scriptsize,text=muted] at (10.02,2.7) {level};
+  \draw[curve] (10.45,1.10) .. controls (11.3,0.90) and (12.2,0.95) .. (12.8,1.35) .. controls (13.25,1.75) and (13.65,2.85) .. (14.25,3.40) .. controls (14.8,3.75) and (15.4,3.75) .. (16.9,3.75);
+  \node[anchor=west,font=\scriptsize,text=muted] at (11.0,2.00) {cuts lows};
+  \node[anchor=west,font=\scriptsize,text=muted] at (14.55,2.60) {passes highs};
+  \node[anchor=north west,font=\scriptsize,text=muted,align=left] at (14.2,1.70) {one pole\\ $-6$\,dB/oct};
+\end{tikzpicture}
+\caption{Filter response. Left: low-pass shown with low resonance (solid) and high resonance (dashed); raising CUTOFF moves the knee right. Right: the high-pass leaves highs and removes lows. Curves are illustrative; the real low-pass is a four-pole TPT ladder.}
+\label{fig:filter}
+\end{figure}
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.55cm} L{3.65cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{CUTOFF} & 10\,Hz--20\,kHz, logarithmic \textperiodcentered\ default $\approx$654\,Hz & The main brightness control. Lower = darker and more muffled; higher = more harmonics pass. Huge range because hearing is logarithmic. \\
+\thd{RESONANCE} & 0--100\% \textperiodcentered\ default 25\% & Boosts the band around cutoff. Moderate = vocal peak; high = ringing; top $\approx$10\% self-oscillates at CUTOFF. Keep a little source/noise up to excite the oscillation; don't turn all four source levels fully down. \\
+\thd{ENV DEPTH} & 0--100\% \textperiodcentered\ default 35\% & How far the ADSR envelope opens the filter. Positive-only: the envelope sweeps cutoff brighter on attack and lets it fall on decay. 0 = no envelope sweep. \\
+\thd{MOD DEPTH} & 0--100\% \textperiodcentered\ default 0\% & How far the LFO wobbles the cutoff. Bipolar: cutoff swings above and below its base. Shape and speed come from LFO WAVE and RATE. \\
+\thd{KEY FOLLOW} & 0--100\% \textperiodcentered\ default 50\% & Makes cutoff track pitch. 100\% = one octave of cutoff per octave played (high notes stay as bright as low ones); 50\% = half tracking; 0\% = fixed cutoff. \\
+\thd{HPF} & 20\,Hz--5\,kHz, logarithmic \textperiodcentered\ default 20\,Hz & Post-filter high-pass. At minimum it is nearly transparent; up = thins low end, tightens bass, or makes a thin radio/telephone tone. Non-resonant, one pole. \\
+\end{tabularx}
+
+\begin{rulebox}[Filter starting points]
+\begin{itemize}
+  \item \textbf{Acid / vowel:} low CUTOFF, RESONANCE 45--80, high ENV DEPTH, short DECAY, low SUSTAIN.
+  \item \textbf{Pluck:} mid CUTOFF, ENV DEPTH 40--70, short DECAY, low SUSTAIN.
+  \item \textbf{Wobble:} MOD DEPTH 10--35, slow LFO RATE (0.2--2\,Hz), triangle or square.
+  \item \textbf{Self-oscillating sine:} RESONANCE near 100, CUTOFF sets pitch; keep some source or noise up to excite it, and add KEY FOLLOW for pitch tracking.
+\end{itemize}
+\end{rulebox}
+
+\begin{notebox}[Key follow and bender]
+Key follow tracks the played note including range/octave/transpose/tune; it does not follow the horizontal pitch bender or LFO vibrato. The vertical bender multiplies the base cutoff before the filter; set \textbf{BEND VCF} to give it range.
+\end{notebox}
+
+% ======================================================================
+\clearpage
+\section{Envelope and VCA}\label{sec:env}
+% ======================================================================
+The \textbf{ADSR} envelope is a one-shot shape triggered by a gate: it rises during \textbf{Attack}, falls during \textbf{Decay} to the \textbf{Sustain} level, stays there while the gate is held, then falls during \textbf{Release} when the gate ends. Sustain is a \emph{level}, not a time. The segments are exponential, like charging capacitors.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % ---- gate trace
+  \node[anchor=east,font=\scriptsize\bfseries,text=muted] at (0.65,4.30) {gate};
+  \draw[line,line width=0.4pt] (0.8,3.85) -- (0.8,4.45);
+  \draw[curve,line width=0.9pt] (0.9,4.12) -- (1.8,4.12) -- (1.8,4.40) -- (8.8,4.40) -- (8.8,4.12) -- (10.6,4.12);
+
+  % ---- envelope axes
+  \draw[line] (0.8,0.80) -- (11.4,0.80);
+  \draw[line] (0.8,0.80) -- (0.8,3.75);
+  \node[rotate=90,anchor=south,font=\scriptsize,text=muted] at (0.42,2.4) {level};
+  \node[anchor=north,font=\scriptsize,text=muted] at (6.0,0.45) {time};
+
+  % envelope
+  \draw[line!45,dashed] (0.8,2.45) -- (11.2,2.45);
+  \node[anchor=west,font=\scriptsize,text=muted] at (9.15,2.58) {SUSTAIN level};
+  \draw[rescurve,line width=1.35pt] (1.8,0.82) .. controls (2.05,2.4) and (2.35,3.42) .. (2.7,3.55)
+    .. controls (3.1,3.50) and (3.55,2.55) .. (4.2,2.45)
+    -- (8.8,2.45)
+    .. controls (9.25,2.45) and (9.75,0.95) .. (10.4,0.82);
+  \foreach \xx in {1.8,2.7,4.2,8.8,10.4}{
+    \draw[line!55,line width=0.4pt,dash pattern=on 2pt off 2pt] (\xx,0.80) -- (\xx,3.75);
+  }
+  % segment arrows and labels
+  \foreach \xa/\xb/\lab in {1.8/2.7/A,2.7/4.2/D,4.2/8.8/S,8.8/10.4/R}{
+    \draw[<->,line,line width=0.5pt] (\xa,0.58) -- (\xb,0.58);
+    \node[anchor=south,font=\scriptsize\bfseries,text=ink] at ({(\xa+\xb)/2},0.58) {\lab};
+  }
+  \node[anchor=south,font=\scriptsize,text=muted] at (2.25,0.88) {attack};
+  \node[anchor=south,font=\scriptsize,text=muted] at (3.45,0.88) {decay};
+  \node[anchor=south,font=\scriptsize,text=muted] at (6.5,0.88) {sustain (held)};
+  \node[anchor=south,font=\scriptsize,text=muted] at (9.6,0.88) {release};
+  \node[anchor=south west,font=\scriptsize\bfseries,text=accent] at (2.65,3.52) {peak};
+  \node[anchor=north west,font=\scriptsize,text=muted] at (4.25,2.42) {};
+  \node[anchor=north,font=\scriptsize,text=muted] at (5.6,0.20) {schematic shape only: real segments are exponential};
+
+  % ---- side panels: VCA modes
+  \draw[line,fill=white] (11.85,2.65) rectangle (17.05,4.55);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=ink] at (11.98,4.42) {VCA MODE = ENV};
+  \draw[curve,line width=1.0pt] (12.05,2.95) -- (12.35,2.95) .. controls (12.55,3.25) and (12.75,3.75) .. (12.95,3.95)
+    .. controls (13.15,3.95) and (13.35,3.45) .. (13.7,3.45) -- (14.75,3.45)
+    .. controls (14.95,3.45) and (15.15,3.0) .. (15.5,2.95) -- (16.9,2.95);
+  \node[anchor=north west,font=\scriptsize,text=muted,align=left] at (12.05,2.86) {amplitude follows the ADSR};
+
+  \draw[line,fill=white] (11.85,0.80) rectangle (17.05,2.45);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=ink] at (11.98,2.32) {VCA MODE = GATE};
+  \draw[curve,line width=1.0pt] (12.05,1.10) -- (12.35,1.10) .. controls (12.45,1.10) and (12.45,1.90) .. (12.58,1.90) -- (14.75,1.90)
+    .. controls (14.88,1.90) and (14.88,1.10) .. (15.02,1.10) -- (16.9,1.10);
+  \node[anchor=north west,font=\scriptsize,text=muted,align=left] at (12.05,1.00) {constant while held; short fades (smoothing)};
+\end{tikzpicture}
+\caption{ADSR envelope and how the VCA uses it. With VCA = ENV the amplifier follows the whole shape. With VCA = GATE the amplifier simply switches on and off; the envelope still runs, so it can still modulate the filter or pulse width.}
+\label{fig:adsr}
+\end{figure}
+
+\subsection*{Controls}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.55cm} L{3.65cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{VCA MODE} & \textbf{ENV} / \textbf{GATE} \textperiodcentered\ default ENV & \textbf{ENV}: the VCA follows the ADSR shape—normal synth notes. \textbf{GATE}: the VCA is on while held and off when released (fast smoothing), so the envelope cannot shape loudness. Use GATE for organ-like sustained tones or when only the filter should move. \\
+\thd{ATTACK} & 1.5\,ms--4\,s, exponential \textperiodcentered\ default 1.5\,ms & Time to climb from zero to peak. Near bottom = instant click/pluck; long = slow swell. With VCA = GATE, ATTACK still shapes filter/PWM sweeps. \\
+\thd{DECAY} & 2\,ms--10\,s, exponential \textperiodcentered\ default 0.22\,s & Time to fall from peak to the SUSTAIN level. Short decay = plucks, percussion, acid blips; long decay = pads and bowed swells. \\
+\thd{SUSTAIN} & 0--100\% \textperiodcentered\ default 80\% & Level held while a key stays down, after decay. It is not a duration. 0 = percussive note dies even while held; 100 = full-level organ. \\
+\thd{RELEASE} & 2\,ms--10\,s, exponential \textperiodcentered\ default 0.14\,s & Time to fall from current level to silence after key/gate release (or note-off). Short = tight; long = tail that rings into the next note. \\
+\thd{ENV TRIG} & \textbf{GATE+TRIG} / \textbf{GATE} / \textbf{LFO} \textperiodcentered\ default GATE+TRIG & When the envelope restarts: \textbf{GATE+TRIG} on every new note (even legato); \textbf{GATE} only on a fresh gate; \textbf{LFO} on gate plus every LFO cycle while held. See below. \\
+\end{tabularx}
+
+\subsection*{Envelope trigger modes}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.6cm} X@{}}
+\tabhead \thd{Mode} & \thd{Behaviour} \\
+\thd{GATE+TRIG} & Most common. A new note while another is held (or a sequencer note while the gate is open) restarts the attack from zero. Great with portamento off for clearly articulated notes. \\
+\thd{GATE} & Envelope attack starts only when the gate goes from off to on. A legato note change while the gate stays on does not retrigger; the envelope continues and only pitch changes. Use with PORTAMENTO + AUTO/ON for smooth leads. \\
+\thd{LFO} & Attack starts on gate-on and again every time the LFO wraps while the gate is held. The note breathes or pulses at LFO RATE; LFO WAVE does not choose what triggers, only the rate. Use short ATTACK/DECAY with a slow LFO for rhythmic swells. \\
+\end{tabularx}
+
+\begin{rulebox}[Envelope checks]
+No sustain? Check \textbf{SUSTAIN} is not 0 and \textbf{VCA MODE = ENV}. Slow attack with no sound at key-down? Check \textbf{ATTACK}; with \textbf{VCA = ENV} a long attack fades in slowly. Click on every note? A very fast ATTACK/RELEASE is normal at the bottom of their range; add a little release to soften.
+\end{rulebox}
+
+% ======================================================================
+\clearpage
+\section{LFO and modulation}\label{sec:lfo}
+% ======================================================================
+The \textbf{LFO} (low-frequency oscillator) is a slow control source, normally below hearing. It does not add audio itself; it nudges other controls. One LFO feeds pitch, pulse width, filter cutoff and (optionally) envelope retriggering.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \x in {0,5.6,11.2}{
+    \draw[line,fill=white] (\x,0.55) rectangle ({\x+4.9},2.55);
+  }
+  % triangle
+  \draw[wave] (0.25,1.55) -- (0.8,2.25) -- (1.8,0.85) -- (2.8,2.25) -- (3.8,0.85) -- (4.55,2.05);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=teal!80!black] at (0.18,0.42) {TRI};
+  % square
+  \draw[wave] (5.85,0.85) -- (5.85,2.25) -- (6.6,2.25) -- (6.6,0.85) -- (7.35,0.85) -- (7.35,2.25) -- (8.1,2.25) -- (8.1,0.85) -- (8.85,0.85) -- (8.85,2.25) -- (9.6,2.25) -- (9.6,0.85) -- (10.2,0.85);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=teal!80!black] at (5.78,0.42) {SQR};
+  % noise
+  \draw[noisewave] (11.45,1.55) -- (11.65,2.2) -- (11.85,1.0) -- (12.05,2.05) -- (12.25,1.15) -- (12.45,2.25) -- (12.65,0.95) -- (12.85,1.9) -- (13.05,1.1) -- (13.25,2.2) -- (13.45,1.25) -- (13.65,1.95) -- (13.85,0.9) -- (14.05,2.1) -- (14.25,1.3) -- (14.45,1.95) -- (14.65,1.0) -- (14.85,2.15) -- (15.05,1.2) -- (15.25,1.9) -- (15.45,1.05) -- (15.65,2.2) -- (15.85,1.2);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=muted] at (11.38,0.42) {NOISE (broadband random)};
+\end{tikzpicture}
+\caption{LFO waveforms. Triangle and square repeat at LFO RATE. NOISE is broadband random at audio rate; LFO RATE does not shape the noise waveform (it still clocks the LFO phase for ENV TRIG = LFO).}
+\label{fig:lfo}
+\end{figure}
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.55cm} L{3.65cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{LFO RATE} & 0.1--30\,Hz, exponential \textperiodcentered\ default $\approx$1.7\,Hz & Speed of the LFO. Bottom = slow wobble; middle = classic vibrato/pulse; top = fast flutter/tremolo-like movement. \\
+\thd{LFO WAVE} & \textbf{TRI} / \textbf{SQR} / \textbf{NOISE} \textperiodcentered\ default TRI & \textbf{TRI}: smooth up/down vibrato and filter wobble. \textbf{SQR}: stepped alternation (trill-like pitch, filter jump, pulse width on/off). \textbf{NOISE}: jagged random movement. \\
+\thd{LFO PITCH} & 0--100\% \textperiodcentered\ default 0\% & Vibrato depth on pitch. At 100\% the LFO swings roughly $\pm$6\% frequency ($\approx\pm$1 semitone peak). Start 5--15\% for musical vibrato. \\
+\end{tabularx}
+
+\subsection*{LFO destinations}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{4.1cm} X@{}}
+\tabhead \thd{Destination} & \thd{Set these controls} \\
+Pitch (vibrato) & \textbf{LFO PITCH} sets depth; \textbf{LFO RATE} + \textbf{LFO WAVE} set speed/shape. \\
+Pulse width (PWM) & \textbf{PWM MODE = LFO}; \textbf{PWM DEPTH} sets depth; \textbf{PULSE WIDTH} sets the centre. \\
+Filter cutoff & \textbf{MOD DEPTH} sets depth; \textbf{LFO RATE} + \textbf{LFO WAVE} set speed/shape. \\
+Envelope retrigger & \textbf{ENV TRIG = LFO}; the ADSR restarts once per LFO cycle while a note is held. \\
+\end{tabularx}
+
+% ----------------------------------------------------------------------
+\clearpage
+\section{Pitch, portamento and bender}\label{sec:pitch}
+% ----------------------------------------------------------------------
+Pitch is built by adding shifts to the note you play. Each octave is 12 semitones; each semitone is a frequency ratio of $2^{1/12}$ ($\approx$5.95\%). \textbf{TUNE} is in cents: 100 cents = 1 semitone.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,
+  pb/.style={draw=ink,fill=panel!65,align=center,minimum height=1.05cm,inner sep=2.2pt,font=\fontsize{5.8}{6.4}\selectfont,line width=0.5pt}]
+  \node[pb,minimum width=2.0cm] (key) at (1.15,1.55) {\textbf{KEY}\\\scriptsize F2--C5};
+  \node[pb,minimum width=1.8cm] (oct) at (3.45,1.55) {\textbf{OCTAVE}\\\scriptsize $-1 / 0 / +1$ oct};
+  \node[pb,minimum width=1.9cm] (tr) at (5.75,1.55) {\textbf{TRANSPOSE}\\\scriptsize L / M / H oct};
+  \node[pb,minimum width=1.9cm] (kt) at (8.05,1.55) {\textbf{KEY TR.}\\\scriptsize +0\ldots+11 st};
+  \node[pb,minimum width=2.0cm] (rng) at (10.45,1.55) {\textbf{RANGE}\\\scriptsize 0--36 st};
+  \node[pb,minimum width=1.7cm] (tune) at (12.65,1.55) {\textbf{TUNE}\\\scriptsize $\pm$50 cents};
+  \node[pb,minimum width=1.6cm] (bx) at (14.65,1.55) {\textbf{BEND X}\\\scriptsize live pitch};
+  \node[pb,minimum width=1.6cm] (hz) at (16.45,1.55) {\textbf{PITCH}\\\scriptsize $\leftrightarrow$ Hz};
+  \foreach \a/\b in {key/oct,oct/tr,tr/kt,kt/rng,rng/tune,tune/bx,bx/hz}{
+    \draw[flow] (\a) -- (\b);
+  }
+  \node[anchor=north,font=\scriptsize,text=muted,align=center] at (8.7,0.82)
+    {\textbf{semitones} $=$ note $+$ $12\cdot$(octave $+$ transpose) $+$ key transpose $+$ range $+$ tune$/100$ $+$ BEND X $\cdot$ BEND VCO $\cdot$ 12\\
+     \textbf{frequency} $= 440 \times 2^{(\mathrm{semitones}-69)/12}$ Hz};
+\end{tikzpicture}
+\caption{Pitch assembly line. Octave switch and TRANSPOSE add whole octaves; long-press TRANSPOSE adds semitones; RANGE adds the organ-foot offset; TUNE and BEND X add fine shifts.}
+\label{fig:pitch}
+\end{figure}
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.55cm} L{3.65cm} X@{}}
+\tabhead \thd{Control} & \thd{Range; default} & \thd{Function} \\
+\thd{PORTAMENTO} & 0--5\,s \textperiodcentered\ default 0 & Glide time between pitches. 0 = instant pitch change. Higher = slower slide (one-pole glide). \\
+\thd{PORTA MODE} & \textbf{AUTO} / \textbf{OFF} / \textbf{ON} \textperiodcentered\ default AUTO & \textbf{AUTO}: glide only when a new note arrives legato (gate already open). \textbf{OFF}: never glide. \textbf{ON}: always glide between notes. Set PORTAMENTO above 0 or all modes sound instant. \\
+\thd{BEND VCO} & 0--100\% \textperiodcentered\ default 50\% & Horizontal thumbstick depth on pitch. Full right/left = $\pm$BEND VCO $\times$ 12 semitones: at 50\% = $\pm$6 st; at 100\% = $\pm$12 st. \\
+\thd{BEND VCF} & 0--100\% \textperiodcentered\ default 0\% & Vertical thumbstick depth on cutoff. Full travel = $\pm$4 octaves at 100\%. 0 = thumbstick does not move the filter. \\
+\thd{PATCH LEVEL} & 0--100\% \textperiodcentered\ default 80\% & Per-patch output level, before MASTER. Balanced patches against each other. \\
+\end{tabularx}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % stick
+  \fill[white] (0.25,0.3) rectangle (3.25,3.5);
+  \draw[line] (0.25,0.3) rectangle (3.25,3.5);
+  \draw[line!50] (0.55,1.9) -- (2.95,1.9);
+  \draw[line!50] (1.75,0.6) -- (1.75,3.2);
+  \fill[white,draw=line,dashed] (1.75,1.9) circle (0.40);
+  \draw[<->,line width=0.8pt] (0.70,1.90) -- (2.80,1.90);
+  \draw[<->,line width=0.8pt] (1.75,0.70) -- (1.75,3.10);
+  \node[anchor=south,font=\scriptsize\bfseries,text=ink] at (2.30,1.92) {PITCH};
+  \node[anchor=west,font=\scriptsize\bfseries,text=ink,rotate=90] at (1.86,1.05) {FILTER};
+  \node[anchor=north,font=\scriptsize,text=muted] at (1.75,0.26) {stick rests in centre; dead zone snaps to 0};
+
+  % depth bars
+  \node[anchor=west,font=\scriptsize\bfseries,text=ink] at (4.1,3.25) {BEND VCO: pitch interval at full stick};
+  \foreach \y/\p/\lab in {2.75/0.5/50\% (default) = $\pm$6 semitones,2.35/1.0/100\% = $\pm$12 semitones}{
+    \fill[panel!70,draw=line] (4.2,\y-0.10) rectangle (12.4,\y+0.12);
+    \fill[teal!75] (4.2,\y-0.10) rectangle ({4.2+8.2*\p},\y+0.12);
+    \node[anchor=west,font=\scriptsize,text=ink] at (12.55,\y) {\lab};
+  }
+  \node[anchor=west,font=\scriptsize\bfseries,text=ink] at (4.1,1.85) {BEND VCF: cutoff shift at full stick};
+  \foreach \y/\p/\lab in {1.35/0.5/50\% = $\pm$2 oct,0.95/1.0/100\% = $\pm$4 octaves}{
+    \fill[panel!70,draw=line] (4.2,\y-0.10) rectangle (12.4,\y+0.12);
+    \fill[amber!80] (4.2,\y-0.10) rectangle ({4.2+8.2*\p},\y+0.12);
+    \node[anchor=west,font=\scriptsize,text=ink] at (12.55,\y) {\lab};
+  }
+  \node[anchor=west,font=\scriptsize,text=muted,align=left] at (4.1,0.42) {Right = higher pitch; away (up) = opens filter. Centre is dead-band $\pm$8\% so the stick rests at exactly zero.};
+\end{tikzpicture}
+\caption{Thumbstick axes and depth scaling. The PCB prints PITCH for the horizontal axis and FILTER for the vertical axis. BEND VCO is a patch slider (default 50\%); BEND VCF is another (default 0\%, so enable it first).}
+\label{fig:bender}
+\end{figure}
+
+\begin{trybox}[Example: vibrato lead]
+Set \textbf{PULSE} 55, \textbf{SAW} 65, \textbf{SUB} 25 (1 OCT). Set \textbf{CUTOFF} 1.6\,kHz, \textbf{RESONANCE} 30, \textbf{ENV DEPTH} 45. Use \textbf{VCA MODE = ENV}, ATTACK low, DECAY 0.3\,s, SUSTAIN 65\%, RELEASE 0.2\,s. Set \textbf{LFO RATE} $\approx$5.5\,Hz, WAVE TRI, \textbf{LFO PITCH} 10--15\%. Add \textbf{PORTAMENTO} 0.08\,s and PORTAMENTO MODE AUTO for legato slides.
+\end{trybox}
+
+% ======================================================================
+\clearpage
+\section{Keyboard, arpeggiator and HOLD}\label{sec:play}
+% ======================================================================
+The keyboard is 32 keys from F2 to C5 (F-scale, two and a half octaves). Last key pressed wins; releasing it returns to the previously held key. Three performance buttons use a short tap / long hold gesture: a long press is \textbf{0.6 seconds} and does \emph{not} also perform the tap action.
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.5cm} L{4.0cm} X@{}}
+\tabhead \thd{Button} & \thd{Tap} & \thd{Hold for 0.6 s} \\
+\thd{ARP} & Toggle the arpeggiator on/off. LED \textbf{ARP} shows state. & Cycle arp direction: \textbf{UP} $\to$ \textbf{DOWN} $\to$ \textbf{UP/DOWN} $\to$ \textbf{RANDOM}. OLED confirms the mode. \\
+\thd{HOLD} & Toggle the key latch on/off. LED \textbf{HOLD} shows state. & Cycle arpeggiator octave range: \textbf{1} $\to$ \textbf{2} $\to$ \textbf{3} $\to$ \textbf{4}. OLED confirms. \\
+\thd{TRANSPOSE} & Cycle octave transpose: \textbf{L} $(-1)$ $\to$ \textbf{M} $(0)$ $\to$ \textbf{H} $(+1)$ then wrap. LED brightness shows the position (dim L, mid M, bright H). & Advance key transpose by one semitone: 0, 1, 2 \ldots 11, then wrap to 0. OLED shows \textbf{KEY TRANSPOSE +n}. \\
+\end{tabularx}
+
+\subsection*{Arpeggiator note order}
+Hold a chord (or latch one with HOLD). The arpeggiator sorts the held keys low to high and plays one note per clock step. Range stacks copies of that chord in octaves above.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,
+  note/.style={draw=ink,fill=panel!70,minimum width=1.05cm,minimum height=0.44cm,font=\scriptsize\bfseries,inner sep=1pt}]
+  % chord note columns
+  \foreach \i/\n in {0/C3,1/E3,2/G3,3/C4,4/E4,5/G4}{
+    \node[note] (n\i) at ({2.0+\i*2.0},5.0) {\n};
+  }
+  \draw[decorate,decoration={brace,amplitude=3pt,raise=3pt},line width=0.5pt] (1.45,5.35) -- (6.55,5.35);
+  \node[anchor=south,font=\scriptsize,text=muted] at (4.0,5.62) {octave 1 (chord as played)};
+  \draw[decorate,decoration={brace,amplitude=3pt,raise=3pt},line width=0.5pt] (7.45,5.35) -- (12.55,5.35);
+  \node[anchor=south,font=\scriptsize,text=muted] at (10.0,5.62) {octave 2 (+12 semitones)};
+
+  % UP
+  \node[anchor=west,font=\scriptsize\bfseries,text=accent!85!black] at (0.15,4.15) {UP};
+  \foreach \i in {0,...,4}{\draw[arp] ({\i*2.0+2.55},4.15) -- ({\i*2.0+3.45},4.15);}
+  \draw[arpd] (12.0,4.15) .. controls (13.3,4.15) and (13.2,4.60) .. (12.5,4.60) -- (1.5,4.60) .. controls (0.7,4.60) and (0.8,4.25) .. (1.45,4.25);
+  \node[anchor=west,font=\scriptsize,text=muted] at (13.45,4.15) {wrap to low note};
+
+  % DOWN
+  \node[anchor=west,font=\scriptsize\bfseries,text=accent!85!black] at (0.15,3.15) {DOWN};
+  \foreach \i in {1,...,5}{\draw[arp] ({2.0+\i*2.0-0.55},3.15) -- ({2.0+(\i-1)*2.0+0.55},3.15);}
+  \node[anchor=west,font=\scriptsize,text=muted] at (13.45,3.15) {starts at top; wraps};
+
+  % UP/DOWN
+  \node[anchor=west,font=\scriptsize\bfseries,text=accent!85!black] at (0.15,2.15) {UP/DOWN};
+  \foreach \i in {0,...,4}{\draw[arp] ({\i*2.0+2.55},2.30) -- ({\i*2.0+3.45},2.30);}
+  \foreach \i in {1,...,5}{\draw[arp] ({2.0+\i*2.0-0.55},2.00) -- ({2.0+(\i-1)*2.0+0.55},2.00);}
+  \node[anchor=west,font=\scriptsize,text=muted] at (13.45,2.15) {ping-pong; endpoints not repeated};
+
+  % RANDOM
+  \node[anchor=west,font=\scriptsize\bfseries,text=accent!85!black] at (0.15,1.15) {RANDOM};
+  \node[anchor=west,font=\scriptsize,text=ink] at (2.0,1.15) {any note, any octave: e.g.\ C3 $\to$ E4 $\to$ G3 $\to$ C4 $\to$ G4 $\to$ E3 \ldots};
+  \node[anchor=west,font=\scriptsize,text=muted] at (2.0,0.78) {fixed pseudo-random pattern per step (repeats, not live random)};
+\end{tikzpicture}
+\caption{Arpeggiator modes over a C--E--G chord with a two-octave range. UP and DOWN sweep through all octaves before wrapping; UP/DOWN turns around at the extremes; RANDOM picks from all chord/octave combinations.}
+\label{fig:arp}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Arp clock:} the internal BPM clock (same rate as the sequencer: BPM/60 $\times$ 4 steps per beat). At 120\,BPM that is 8 notes per second. Each arp note is gated about 70\% of a step. External sync drives the sequencer only; the arp stays on internal BPM.
+  \item \textbf{Arp + HOLD:} latch a chord with HOLD, enable ARP, and the arpeggio keeps running hands-free. A new key pressed after all keys are released starts a fresh chord (see HOLD below).
+  \item \textbf{First note is immediate:} when you first press a key (or chord), the first arp note sounds right away; subsequent notes follow the clock.
+  \item \textbf{Arp range applies to UP, DOWN, UP/DOWN and RANDOM}—long-press HOLD to set 1--4 octaves.
+\end{itemize}
+
+\subsection*{HOLD (key latch)}
+\begin{enumerate}
+  \item Tap \textbf{HOLD} (LED lights). Press and release keys; they stay sounding/latched.
+  \item Press more keys while holding at least one physical key: they add to the latched chord.
+  \item Release everything, then press a new key (or chord): the old latch is replaced by the new chord.
+  \item Tap \textbf{HOLD} off: only keys physically held now remain; latched-only notes stop.
+\end{enumerate}
+
+\begin{notebox}[How HOLD behaves]
+HOLD latches keyboard notes, not sequencer steps. With ARP off, a latched chord still follows last-note priority: only the last note sounds (the rest are remembered for when you release it, or for the arpeggiator). Turn ARP on to hear the whole chord as a pattern.
+\end{notebox}
+
+\subsection*{Octave and transpose}
+The \textbf{OCTAVE} switch is the three-position physical switch left of the step row: \textbf{top $+1$}, \textbf{middle 0}, \textbf{bottom $-1$} octave. It shifts the keyboard/sequencer/arp before the VCO. \textbf{TRANSPOSE} tap cycles L/M/H ($-1/0/+1$ octave); \textbf{TRANSPOSE} hold cycles key transpose 0--11 semitones. They add together: e.g.\ OCTAVE up + TRANSPOSE H = +2 octaves, plus any key transpose semitones. Transpose and key transpose are saved with the bank.
+
+\begin{trybox}[Exercise: arpeggiator and HOLD]
+Play and release C3--E3--G3 while tapping \textbf{HOLD} so the chord latches. Tap \textbf{ARP}: you hear UP. Long-press \textbf{ARP} to change to DOWN, then UP/DOWN, then RANDOM. Long-press \textbf{HOLD} to set 2 or 3 octaves. Tap \textbf{ARP} again to stop the arp; tap \textbf{HOLD} off and press a new note to clear the latch.
+\end{trybox}
+
+% ======================================================================
+\clearpage
+\section{Sequencer and clock}\label{sec:seq}
+% ======================================================================
+The sequencer is one track of 16 steps, stored with the patch. Each step is either a rest or a note. The 16 step buttons below the LEDs both edit and indicate the pattern.
+
+\subsection*{Writing a pattern}
+\begin{enumerate}
+  \item Press and release a key. That key becomes the \textbf{focused note} (shown on the OLED and remembered after release). Its note name is the note the step buttons will write.
+  \item Press a \textbf{step button} to put the focused note on that step. Press the same step again to make it a rest.
+  \item Focus a different key and press an occupied step to replace its note.
+  \item Press \textbf{PLAY} to start the loop; LED \textbf{PLAY} lights. The playhead step LED is the brightest. Press PLAY again to stop.
+  \item Press \textbf{CLEAR} to erase all step notes. CLEAR and LOAD also release any active sequencer note so it does not hang.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % 16 step cells
+  \foreach \i in {0,...,15}{
+    \pgfmathsetmacro{\sx}{0.75+\i*1.02}
+    \pgfmathtruncatemacro{\nn}{\i+1}
+    \draw[line,fill=white] ({\sx-0.36},2.55) rectangle ({\sx+0.36},3.05);
+    \node[font=\scriptsize\bfseries,text=ink] at (\sx,2.80) {\nn};
+    % LED brightness examples
+    \ifnum\i=4
+      \fill[ink] (\sx,3.34) circle (0.105);
+    \else\ifnum\i=0 \fill[black!55] (\sx,3.34) circle (0.105);
+    \else\ifnum\i=2 \fill[black!25] (\sx,3.34) circle (0.085);
+    \else\ifnum\i=5 \fill[black!55] (\sx,3.34) circle (0.105);
+    \else\ifnum\i=8 \fill[black!55] (\sx,3.34) circle (0.105);
+    \else\ifnum\i=10 \fill[black!25] (\sx,3.34) circle (0.085);
+    \else\ifnum\i=12 \fill[black!55] (\sx,3.34) circle (0.105);
+    \else\ifnum\i=14 \fill[black!25] (\sx,3.34) circle (0.085);
+    \else\fill[white,draw=black!50,line width=0.4pt] (\sx,3.34) circle (0.055);
+    \fi\fi\fi\fi\fi\fi\fi\fi
+  }
+  % playhead arrow over step 5
+  \draw[->,ink,line width=0.8pt] (4.83,3.85) -- (4.83,3.50);
+  \node[anchor=south,font=\scriptsize\bfseries,text=ink] at (4.83,3.85) {playhead = full brightness};
+  % step numbers labels
+  \node[anchor=east,font=\scriptsize\bfseries,text=muted] at (0.25,2.80) {STEP};
+  \node[anchor=west,font=\scriptsize,text=muted] at (16.10,3.34) {LEDs};
+  \node[anchor=west,font=\scriptsize,text=muted] at (16.10,2.80) {buttons};
+
+  % legend
+  \fill[ink] (0.75,2.00) circle (0.10);
+  \node[anchor=west,font=\scriptsize,text=ink] at (0.95,2.00) {\textbf{full}: playhead (when playing)};
+  \fill[black!55] (5.45,2.00) circle (0.10);
+  \node[anchor=west,font=\scriptsize,text=ink] at (5.65,2.00) {\textbf{bright}: step holds the focused key};
+  \fill[black!25] (10.35,2.00) circle (0.085);
+  \node[anchor=west,font=\scriptsize,text=ink] at (10.55,2.00) {\textbf{dim}: step holds another key};
+  \fill[white,draw=black!50,line width=0.4pt] (14.45,2.00) circle (0.055);
+  \node[anchor=west,font=\scriptsize,text=ink] at (14.65,2.00) {\textbf{off}: rest or outside loop};
+
+  % step anatomy
+  \draw[line,fill=white] (0.30,0.25) rectangle (16.95,1.68);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=ink] at (0.42,1.60) {ONE STEP};
+  \draw[line] (0.55,0.72) -- (4.45,0.72);
+  \fill[black!25] (0.55,0.72) rectangle (2.45,0.96);
+  \draw[line] (0.55,0.72) rectangle (2.45,0.96);
+  \node[anchor=south,font=\scriptsize,text=ink] at (1.50,0.98) {gate = 55\% of step};
+  \node[anchor=north,font=\scriptsize,text=muted] at (2.50,0.68) {rest of step};
+  \draw[->,line,line width=0.5pt] (0.55,0.50) -- (4.45,0.50);
+  \node[anchor=north,font=\scriptsize,text=muted] at (2.50,0.47) {1 step = 1 arp/seq clock};
+  \node[anchor=north west,font=\scriptsize,text=ink,align=left,text width=11.3cm] at (5.0,1.42) {\textbf{Ties:} a tie holds the previous note through this step without retriggering. Ties and accents are stored in the bank; the panel has no controls for them. Accent flags are not applied in playback.};
+\end{tikzpicture}
+}
+\caption{The 16-step row and LED meanings. LEDs show pattern state, not note names. Steps beyond the stored loop length are dark and cannot be edited from the panel.}
+\label{fig:seq}
+\end{figure}
+
+\begin{notebox}[Sequence length, gate and ties]
+Loop length is 1--16 steps (default 16) and gate time is 5--100\% (factory sequence 55\%). Both are stored with the sequence; the panel has no controls for them. A tie holds a note across a step boundary; the panel has no control for ties. Accent flags are stored in the bank but not applied by playback.
+\end{notebox}
+
+\subsection*{Clock math}
+The internal clock runs the sequencer and arpeggiator together:
+\[
+\text{step rate (steps/s)} = \frac{\text{BPM}}{60} \times \text{division}
+\qquad\Longrightarrow\qquad
+\text{time per step} = \frac{60}{\text{BPM} \times \text{division}}\ \text{seconds}.
+\]
+The division is fixed at 4 (four steps per beat, i.e.\ 16th notes). At the default 120\,BPM: $120/60 \times 4 = 8$ steps/s, or 125\,ms per step. BPM range is 40--240.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % sync jack face
+  \fill[panel!55,draw=line] (0.25,0.25) rectangle (6.15,3.20);
+  \node[anchor=north west,font=\scriptsize\bfseries,text=ink] at (0.42,3.08) {SYNC IN (top-left 3.5\,mm jack)};
+  \draw[ink,line width=1.0pt] (1.55,1.55) circle (0.85);
+  \draw[ink,line width=0.8pt] (1.55,1.55) circle (0.42);
+  \fill[ink] (1.55,1.55) circle (0.14);
+  \draw[->,line,line width=0.4pt] (1.55,1.70) -- (1.55,2.35);
+  \node[anchor=south,font=\scriptsize\bfseries,text=ink] at (1.55,2.35) {tip = CLOCK};
+  \draw[->,line,line width=0.4pt] (1.72,1.48) -- (2.25,1.10);
+  \node[anchor=west,font=\scriptsize\bfseries,text=ink] at (2.28,1.10) {ring = RESET};
+  \draw[->,line,line width=0.4pt] (1.40,1.35) -- (0.95,0.85);
+  \node[anchor=east,font=\scriptsize\bfseries,text=ink] at (0.92,0.85) {sleeve = GND};
+  \node[anchor=west,font=\scriptsize,text=muted,align=left] at (2.95,2.05) {one rising edge\\ = one step;\\ 5\,V tolerant};
+
+  % timing trace
+  \node[anchor=north west,font=\scriptsize\bfseries,text=ink] at (6.65,3.08) {EXTERNAL CLOCK + RESET};
+  \draw[line] (7.15,1.15) -- (16.7,1.15);
+  \foreach \i in {0,...,5}{
+    \pgfmathsetmacro{\ex}{7.45+\i*1.55}
+    \draw[line,line width=0.4pt] (\ex,1.15) -- (\ex,1.55);
+  }
+  \foreach \i in {0,...,4}{
+    \pgfmathsetmacro{\ex}{7.45+\i*1.55}
+    \draw[teal,line width=0.9pt] (\ex,1.55) -- ++(0.12,0);
+  }
+  \node[anchor=east,font=\scriptsize,text=muted] at (7.05,1.55) {CLK};
+  \foreach \i/\lab in {0/step 1,1/2,2/3,3/4,4/5}{
+    \node[anchor=north,font=\scriptsize,text=muted] at ({7.50+\i*1.55},1.08) {\lab};
+  }
+  \draw[accent,line width=0.9pt] (12.15,1.88) -- (12.30,1.88);
+  \node[anchor=east,font=\scriptsize,text=accent] at (12.10,1.88) {RESET};
+  % timeout bar
+  \fill[panel!55,draw=line] (13.15,1.62) rectangle (16.60,2.00);
+  \node[font=\scriptsize,text=muted] at (14.87,1.81) {1\,s timeout};
+\end{tikzpicture}
+}
+\caption{External sync input and behaviour. External clock has priority for the sequencer while it is present; PLAY still enables the sequencer; a reset edge rewinds to step 1 and releases the gate. Unplugging or stopping the external clock falls back to BPM one second later.}
+\label{fig:clock}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{External clock edges:} one rising edge advances one sequencer step. The sequencer must be enabled with \textbf{PLAY}; there is no run/stop input on the sync jack. The arpeggiator is not clocked by this jack.
+  \item \textbf{Reset edge:} returns the sequence to step 1 (step index 0) and releases the current sequencer note. Clock and reset can arrive together.
+  \item \textbf{Timeout:} after one second with no clock edge, the internal BPM clock resumes. The external clock does not change BPM or arpeggiator mode; the arpeggiator always runs from internal BPM.
+  \item \textbf{Gate timing:} with a known external period, step gates scale to the measured period; the first external edge before a period is known uses the internal step time.
+\end{itemize}
+
+\begin{notebox}[Key priority]
+While a key (or arpeggiator) is sounding, it takes priority over the sequencer notes. Release the keys/arp and the running sequence comes back at the next step. HOLD keeps keys latched, so HOLD also keeps overriding the sequencer until cleared. Press PLAY to start/stop the loop; CLEAR or LOAD releases the sequencer gate.
+\end{notebox}
+
+% ======================================================================
+\clearpage
+\section{Saving, loading and connections}\label{sec:saveload}
+% ======================================================================
+One patch, its 16-step sequence and the global settings make up the saved \textbf{bank}. SAVE writes it to non-volatile memory; LOAD recalls the last successfully written bank.
+
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.4cm} X@{}}
+\tabhead \thd{Button} & \thd{Operation} \\
+\thd{SAVE} & Captures the current patch/sequence/globals, shows \textbf{SAVING}, writes and verifies flash, then shows \textbf{SAVED}. Audio briefly mutes during the write. If it shows \textbf{SAVE FAILED}, the previously saved bank is still intact and LOAD recalls that. \\
+\thd{LOAD} & Restores the last saved bank, releases any sequencer gate, restores transpose/key transpose, and disarms slider takeover. Mode selectors, MASTER VOL and BPM always follow their physical positions. \\
+\thd{CLEAR} & Erases every sequence step. Audio stops on the active sequencer note (no stuck gate). \\
+\end{tabularx}
+
+\begin{rulebox}[Slider takeover after power-on or load]
+On the panel, a continuous patch slider that sits away from the recalled value is ignored so the sound does not jump. Move that slider until it reaches (or crosses) the recalled position; it then takes control and follows you. The three-position selectors, \textbf{MASTER VOL} and \textbf{BPM} follow the panel immediately and are never parked.
+\end{rulebox}
+
+\subsection*{OLED display}
+The 128$\times$64 display refreshes about five times per second and shows the live values you cannot read from a slider position plus the last gesture/save message.
+
+\noindent\fbox{\parbox{3.8cm}{\ttfamily\small
+BPM 120\\
+MASTER 80\%\\
+CUTOFF 654H\\
+RES 25\%\\
+TUNE +0C\\
+PW 50\%\\
+LFO 1.7H\\
+KEY TRANSPOSE +7
+}}
+
+Bottom-line feedback replaces only the last line: \texttt{ARP MODE UP/DOWN}, \texttt{ARP OCTAVES 3}, \texttt{KEY TRANSPOSE +n}, \texttt{SAVING}, \texttt{SAVED}, \texttt{SAVE FAILED}. Normal values persist when the notice expires. CUTOFF below 1\,kHz shows \texttt{H}; above it shows \texttt{K} (e.g.\ \texttt{1.2K}). TUNE is in cents; PW is pulse width as a percentage.
+
+\subsection*{Setup, power and connections}
+\begin{itemize}
+  \item \textbf{Power:} 5\,V, 1\,A recommended, through the Pico 2 micro-USB connector. The front \textbf{POWER} switch is the two-position ON/OFF switch for the panel supply. With USB connected, switching off is not a true zero-volt state (the Pico/ADC network can back-feed); unplug USB for true off or rework.
+  \item \textbf{Audio out:} top-right 3.5\,mm mono output jack (headphone/line level from the onboard amp). Start with \textbf{MASTER VOL} low before plugging in headphones. Use a TS mono plug; a stereo plug is safe and feeds the same mono signal to both sides.
+  \item \textbf{Sync in:} top-left 3.5\,mm stereo jack: \textbf{tip = clock}, \textbf{ring = reset}, \textbf{sleeve = ground}. One rising edge per step; 5\,V tolerant input. There is no run/stop signal.
+  \item \textbf{Panel controls:} 24 continuous patch sliders and 6 three-position selectors make up the 30 patch parameters. MASTER VOL, BPM and both bender axes are also read continuously. The keyboard is monophonic. Transport and step buttons act once per press; ARP, HOLD and TRANSPOSE have a second function on a 0.6\,s hold.
+\end{itemize}
+
+% ======================================================================
+\clearpage
+\section{Example patches}\label{sec:cookbook}
+% ======================================================================
+These are starting points. Unlisted controls stay at init-patch defaults; values are approximate knob positions. Record a result with \textbf{SAVE}.
+
+\subsection*{1. Acid bass (factory patch)}
+\textbf{Settings.} VCO: RANGE 16$'$, PULSE WIDTH 50\%, PWM MODE MAN, PWM DEPTH 0. MIXER: PULSE 55\%, SAW 100\%, SUB 75\%, SUB WAVE 2 OCT, NOISE 0. VCF: CUTOFF 260\,Hz, RESONANCE 45\%, ENV DEPTH 72\%, KEY FOLLOW 35\%, MOD DEPTH 0, HPF 20\,Hz. ENV/VCA: VCA MODE ENV, ATTACK minimum, DECAY 0.22\,s, SUSTAIN 18\%, RELEASE 0.12\,s, ENV TRIG GATE+TRIG. PATCH LEVEL 95\%.
+
+\textbf{Use.} Press PLAY for the factory 16-step bass line. The low cutoff and high envelope depth give the filter bite; low sustain and short decay make each step pluck. RESONANCE adds the vowel and SUB 2 OCT fills the low end.
+
+\subsection*{2. Arp pluck}
+\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 35\%, PWM MODE LFO, PWM DEPTH 12\%, PULSE 60\%, SAW 70\%, SUB 0, NOISE 0. VCF: CUTOFF 1.2\,kHz, RESONANCE 35\%, ENV DEPTH 60\%, MOD DEPTH 8\%, KEY FOLLOW 50\%, HPF 30\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.5\,ms, DECAY 0.18\,s, SUSTAIN 0\%, RELEASE 0.12\,s, ENV TRIG GATE+TRIG. LFO: RATE 4\,Hz, WAVE TRI, PITCH 0. PATCH LEVEL 90\%.
+
+\textbf{Use.} Enable ARP, latch a 3--4 note chord with HOLD, and set ARP mode UP/DOWN with a 2-octave range. SUSTAIN 0 makes every step a separate pluck; ENV DEPTH gives a bright attack that closes quickly, and DECAY sets the note length.
+
+\subsection*{3. PWM pad}
+\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 40\%, PWM MODE LFO, PWM DEPTH 30\%, PULSE 65\%, SAW 45\%, SUB 35\%, SUB WAVE 1 OCT, NOISE 0. VCF: CUTOFF 1.4\,kHz, RESONANCE 20\%, ENV DEPTH 30\%, MOD DEPTH 15\%, KEY FOLLOW 40\%, HPF 60\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.4\,s, DECAY 1.0\,s, SUSTAIN 80\%, RELEASE 2.2\,s, ENV TRIG GATE. LFO: RATE 0.5\,Hz, WAVE TRI, PITCH 0. PORTA: 0.15\,s, MODE AUTO. PATCH LEVEL 85\%.
+
+\textbf{Use.} Play single notes, or latch a chord and use ARP Up/Down. The long attack and release remove the edges; PWM and the filter LFO add slow motion. HPF at 60\,Hz keeps the low end clear.
+
+\subsection*{4. Noise percussion}
+\textbf{Settings.} MIXER: PULSE 0, SAW 0, SUB 0, NOISE 90\%. VCF: CUTOFF 2.2\,kHz, RESONANCE 55\%, ENV DEPTH 70\%, MOD DEPTH 0, KEY FOLLOW 20\%, HPF 120\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.5\,ms, DECAY 0.08\,s, SUSTAIN 0\%, RELEASE 0.06\,s, ENV TRIG GATE+TRIG. PATCH LEVEL 90\%.
+
+\textbf{Use.} Play short notes or program steps. Lower CUTOFF for a darker snare; raise CUTOFF and shorten DECAY for a hi-hat. The envelope makes the filter snap and sets the hit length.
+
+\subsection*{5. Vibrato lead}
+\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 35\%, PWM MODE MAN, PWM DEPTH 0, PULSE 55\%, SAW 65\%, SUB 25\%, SUB WAVE 1 OCT, NOISE 0. VCF: CUTOFF 1.6\,kHz, RESONANCE 30\%, ENV DEPTH 45\%, MOD DEPTH 0, KEY FOLLOW 50\%, HPF 20\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 5\,ms, DECAY 0.35\,s, SUSTAIN 65\%, RELEASE 0.25\,s, ENV TRIG GATE+TRIG. LFO: RATE 5.5\,Hz, WAVE TRI, PITCH 12\%. PORTA: 0.08\,s, MODE AUTO. BEND VCO 50\%, BEND VCF 40\%. PATCH LEVEL 85\%.
+
+\textbf{Use.} Play legato for AUTO glide; separate notes start without glide. LFO PITCH adds vibrato, and the vertical stick opens or closes the filter.
+
+% ======================================================================
+\clearpage
+\section{Quick reference and troubleshooting}\label{sec:quick}
+% ======================================================================
+\subsection*{Transport and step buttons}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{2.2cm} L{4.0cm} X@{}}
+\tabhead \thd{Button} & \thd{Tap} & \thd{Hold 0.6\,s} \\
+PLAY & Start/stop sequencer (resets to step 1 on start) & --- \\
+CLEAR & Erase all sequence note steps; release gate & --- \\
+SAVE & Write patch/sequence/globals to flash & --- \\
+LOAD & Recall last saved bank; release gate; arm pickup & --- \\
+ARP & Toggle arpeggiator & Cycle mode UP $\to$ DOWN $\to$ UP/DOWN $\to$ RANDOM \\
+HOLD & Toggle key latch & Cycle arp range 1 $\to$ 2 $\to$ 3 $\to$ 4 \\
+TRANSPOSE & Cycle octave L $(-1)$ $\to$ M $(0)$ $\to$ H $(+1)$ & Advance key transpose 0--11 semitones \\
+\end{tabularx}
+
+\subsection*{Control reference}
+\footnotesize
+\setlength{\columnsep}{8mm}
+\begin{multicols}{2}
+Init-patch defaults shown.\\
+\textbf{VCO}\\
+\textbf{RANGE} 0--36 st cont.; 16$'$/8$'$/4$'$/2$'$; def 8$'$\\
+\textbf{TUNE} $\pm$50 cents; def 0\\
+\textbf{PULSE WIDTH} 50\%$\to$5\%; def 50\%\\
+\textbf{PWM MODE} MAN/LFO/ENV; def MAN\\
+\textbf{PWM DEPTH} 0--100\%; def 0\\
+\textbf{MIXER}\\
+\textbf{PULSE} level; def 80\%\\
+\textbf{SAW} level; def 80\%\\
+\textbf{SUB} level; def 0\%\\
+\textbf{SUB WAVE} 1 OCT/2 OCT/2 OCT N; def 1 OCT\\
+\textbf{NOISE} level; def 0\%\\
+\textbf{VCF}\\
+\textbf{CUTOFF} 10\,Hz--20\,kHz; def 654\,Hz\\
+\textbf{RESONANCE} 0--100\%; def 25\%; self-osc $>90$\%\\
+\textbf{ENV DEPTH} 0--100\%; def 35\%\\
+\textbf{MOD DEPTH} LFO$\to$cutoff; def 0\%\\
+\textbf{KEY FOLLOW} 0--100\%; def 50\%\\
+\textbf{HPF} 20\,Hz--5\,kHz; def 20\,Hz\\
+\columnbreak
+\textbf{ENV / VCA}\\
+\textbf{VCA MODE} ENV/GATE; def ENV\\
+\textbf{ATTACK} 1.5\,ms--4\,s; def 1.5\,ms\\
+\textbf{DECAY} 2\,ms--10\,s; def 0.22\,s\\
+\textbf{SUSTAIN} 0--100\%; def 80\%\\
+\textbf{RELEASE} 2\,ms--10\,s; def 0.14\,s\\
+\textbf{ENV TRIG} GATE+TRIG/GATE/LFO; def GATE+TRIG\\
+\textbf{LFO}\\
+\textbf{RATE} 0.1--30\,Hz; def 1.7\,Hz\\
+\textbf{WAVE} TRI/SQR/NOISE; def TRI\\
+\textbf{PITCH} 0--100\%; def 0\% ($\pm$6\% at 100\%)\\
+\textbf{CONTROLLER}\\
+\textbf{PATCH LEVEL} 0--100\%; def 80\%\\
+\textbf{PORTAMENTO} 0--5\,s; def 0\\
+\textbf{PORTA MODE} AUTO/OFF/ON; def AUTO\\
+\textbf{BEND VCO} 0--100\%; def 50\% ($\pm$6 st)\\
+\textbf{BEND VCF} 0--100\%; def 0\% ($\pm$4 oct at 100\%)\\
+\textbf{MASTER + CLOCK}\\
+\textbf{MASTER VOL} 0--100\%; def 80\%; always live\\
+\textbf{BPM} 40--240; def 120; always live\\
+\textbf{OCTAVE switch} top $+1$/mid 0/bottom $-1$ oct\\
+\textbf{BENDER} X pitch, Y filter; centre dead band\\
+\textbf{SEQUENCER}\\
+16 steps; loop length 1--16 (stored); gate 5--100\% (stored), factory gate 55\%. Step rate = BPM/60 $\times$ 4. One-second external-clock timeout.
+\end{multicols}
+\normalsize
+
+\subsection*{Troubleshooting}
+\zebra
+\begin{tabularx}{\textwidth}{@{}L{4.6cm} X@{}}
+\tabhead \thd{Symptom} & \thd{Check, in order} \\
+No sound at all & MASTER VOL and PATCH LEVEL above 0; headphones on \textbf{AUDIO OUT}; power on; at least one of PULSE/SAW/SUB/NOISE up; a key held (or HOLD/ARP/PLAY active); if after LOAD, move sliders through their recalled values. \\
+Sound dies while key held & VCA MODE = ENV with SUSTAIN 0 or very fast DECAY; check ATTACK too long so note is still fading in. \\
+Everything sounds muffled & CUTOFF too low; filter ENV DEPTH 0 with low CUTOFF; LFO MOD DEPTH high; try CUTOFF up. (HPF thins lows and does not add brightness.) \\
+Filter squeals / whistles & RESONANCE near 100\% (self-oscillation); turn RESONANCE down, or use it as a sine source with CUTOFF as pitch while some source/noise excites it. \\
+No arp when holding a chord & ARP LED on? HOLD latched? Keys held? ARP changes only when clock runs; BPM > 0; check arp mode/range with tap/hold; live keys override sequence. \\
+Sequencer won't advance & PLAY LED on? External clock still present? Wait 1\,s after unplugging sync; BPM not zero; a step can be rest—press CLEAR and program notes again. \\
+Sliders do nothing after LOAD & Soft takeover: slide each continuous patch control to its recalled position (or across it); selectors, master and BPM are always live. \\
+Saved patch didn't persist & OLED must say \textbf{SAVED}; \textbf{SAVE FAILED} means the old saved bank is still what LOAD recalls. Audio briefly mutes during save. \\
+Only last key of a chord sounds & Monophonic! Enable ARP (with HOLD) to hear all held/latched notes as a sequence. \\
+\end{tabularx}
+
+\medskip
+\noindent If a patch sounds wrong, check the stages in order: source levels, then CUTOFF and RESONANCE, then the VCA and envelope, then the LFO and performance controls.
+
+\end{document}

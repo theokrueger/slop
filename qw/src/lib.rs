@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod ascii;
 pub mod aside;
 pub mod blocks;
 pub mod chat;

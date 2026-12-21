@@ -325,6 +325,11 @@ omit the elapsed time unless a budget is set. The elapsed side counts up while
 the command runs, and the right side is the command's configured timeout. Bash entries
 render as `$ <command>` and use the error
 background when the command exits nonzero.
+The built-in `view_image` tool reads an image file (`path` relative to the
+session working directory or absolute) and returns it as an image content
+block for the model. Its transcript heading is a bold `*` followed by the file
+path, and expanding the entry renders the image in the terminal as colored
+unicode shade art using `artem`. Unsupported or unreadable files are reported as tool errors.
 The bash tool's `parallel` flag (default false) tells qw a call is safe to run
 concurrently with other parallel calls in the same batch. Consecutive
 parallel-safe calls execute together up to the next unsafe call; the unsafe
@@ -462,7 +467,8 @@ following pi's behavior:
 - MCP tool results and image resources are forwarded as image blocks; binary
   non-image resources still save to `~/.local/share/qw/tool-output/`.
 - Tool results with images reach the model as image content (or a tool image
-  placeholder for text-only models).
+  placeholder for text-only models). The built-in `view_image` tool attaches a
+  local image file this way.
 
 Images are detected by magic bytes (`png`, `jpeg`, `gif`, `webp`, `bmp`).
 Unsupported formats are converted to PNG when possible. Large images are
@@ -471,7 +477,8 @@ PNG/JPEG and shrinking until they fit), with a dimension hint appended when
 coordinates need mapping back to the original. Images are encoded once when
 they enter history and stored as base64 content blocks in the session JSONL;
 `/export` includes image markers. The chat transcript renders image markers
-(`[image 1: image/png · 12KB]`) rather than inline terminal graphics.
+(`[image 1: image/png · 12KB]`) for most tools, while an expanded `view_image`
+entry renders the image inline as colored unicode art.
 
 Provider catalogs supply model input modalities: OpenRouter's
 `architecture.input_modalities`, OpenCode Go's `modalities.input`, and
