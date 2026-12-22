@@ -30,12 +30,16 @@ impl ChatBlock for SystemBlock<'_> {
         };
         let mut lines = vec![heading];
         if !self.body.is_empty() && (!collapsible || show_tool_content) {
-            lines.extend(self.body.split('\n').map(|text| {
-                Line::from(Span::styled(
-                    text.to_owned(),
-                    Style::default().fg(theme.fg_light),
-                ))
-            }));
+            if self.name == "aside" {
+                lines.extend(crate::highlight::markdown_lines(self.body, theme));
+            } else {
+                lines.extend(self.body.split('\n').map(|text| {
+                    Line::from(Span::styled(
+                        text.to_owned(),
+                        Style::default().fg(theme.fg_light),
+                    ))
+                }));
+            }
         }
         lines
     }
@@ -47,5 +51,40 @@ impl ChatBlock for SystemBlock<'_> {
     fn single_line(&self, index: usize, show_tool_content: bool) -> bool {
         let collapsible = self.name == "agent" || self.name == "&";
         index == 0 && (!collapsible || !show_tool_content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::Modifier;
+
+    use super::*;
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn aside_bodies_render_markdown() {
+        let theme = Theme::from(&crate::config::Config::default());
+        let block = SystemBlock {
+            name: "aside",
+            params: "test/model".into(),
+            body: "**bold** answer\n\n- one\n- two",
+            timing: Timing::new(0, 0),
+        };
+        let lines = block.lines(&theme, false);
+        let bold = lines
+            .iter()
+            .find(|line| text(line) == "bold answer")
+            .unwrap();
+        assert!(bold.spans.iter().any(|span| {
+            span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(lines.iter().any(|line| text(line) == "- one"));
+        assert!(lines.iter().any(|line| text(line) == "- two"));
     }
 }
