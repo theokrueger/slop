@@ -1301,6 +1301,7 @@ mod tests {
         ToolEnvironment {
             cwd: directory,
             data_dir: directory,
+            config_dir: directory,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -1785,8 +1786,12 @@ mod tests {
     fn ctrl_b_detaches_a_running_bash_tool_into_a_background_process() {
         let directory = tempfile::tempdir().unwrap();
         let hub = ProcessHub::new();
-        let mut tools =
-            crate::tools::RunTools::with_processes(directory.path(), directory.path(), hub.clone());
+        let mut tools = crate::tools::RunTools::with_processes(
+            directory.path(),
+            directory.path(),
+            directory.path(),
+            hub.clone(),
+        );
         let environment = environment(directory.path());
         let calls = vec![ToolCall {
             id: "call_1".into(),
@@ -1843,8 +1848,12 @@ mod tests {
     fn parallel_safe_actions_are_not_required_and_batch_dispatch_works() {
         let directory = tempfile::tempdir().unwrap();
         let hub = ProcessHub::new();
-        let mut tools =
-            crate::tools::RunTools::with_processes(directory.path(), directory.path(), hub.clone());
+        let mut tools = crate::tools::RunTools::with_processes(
+            directory.path(),
+            directory.path(),
+            directory.path(),
+            hub.clone(),
+        );
         let environment = environment(directory.path());
         let calls = vec![
             ToolCall {

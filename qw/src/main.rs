@@ -13,7 +13,7 @@ use qw::theme::Theme;
 #[derive(Debug, Parser)]
 #[command(name = "qw", version, about = "A minimal terminal coding harness")]
 struct Cli {
-    /// Create or reset ~/.config/qw.toml without starting the TUI
+    /// Create or reset ~/.config/qw/config.toml without starting the TUI
     #[arg(long, conflicts_with_all = ["continue_session", "resume", "session", "session_dir", "no_session"])]
     init_config: bool,
 
@@ -81,8 +81,8 @@ fn main() -> Result<()> {
     );
     // Register the default even on resume, so /models can mark it. The
     // session's saved model takes precedence when one is present.
-    if let Some((provider, id)) = config.model.reference() {
-        app.set_configured_model(provider, id);
+    if let Some(model) = qw::providers::default_model(&qw::providers::default_data_dir()) {
+        app.set_configured_model(&model.provider, &model.id);
     }
     app.install_session(session);
     if cli.resume {

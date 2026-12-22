@@ -14,7 +14,6 @@ use crate::aside;
 use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatScroll, ChatSelection, Timing};
 use crate::commands;
 use crate::compaction::{self, CompactionOutcome, CompactionPreparation};
-use crate::config::Config;
 use crate::editor::Editor;
 use crate::goal::{self, Goal};
 use crate::harness::{
@@ -456,7 +455,7 @@ pub(crate) struct McpView {
 }
 
 impl McpView {
-    pub(crate) fn open(data_dir: &Path, cwd: &Path) -> Self {
+    pub(crate) fn open(config_dir: &Path, data_dir: &Path, cwd: &Path) -> Self {
         let mut view = Self {
             snapshot: Snapshot::default(),
             selected: 0,
@@ -467,14 +466,14 @@ impl McpView {
             login: None,
             add: None,
         };
-        view.reload(data_dir, cwd);
+        view.reload(config_dir, data_dir, cwd);
         view
     }
 
-    pub(crate) fn reload(&mut self, data_dir: &Path, cwd: &Path) {
+    pub(crate) fn reload(&mut self, config_dir: &Path, data_dir: &Path, cwd: &Path) {
         let selected_name = self.selected().map(|status| status.name.clone());
         let selected_tool_name = self.selected_tool().map(|tool| tool.name.clone());
-        self.snapshot = mcp::snapshot(data_dir, cwd);
+        self.snapshot = mcp::snapshot(data_dir, config_dir, cwd);
         self.snapshot.servers.sort_by(|left, right| {
             left.state
                 .attention_rank(left.enabled)
@@ -589,8 +588,9 @@ pub struct App {
     pub(crate) session_view: Option<SessionView>,
     pub(crate) branch_view: Option<BranchView>,
     pub(crate) provider_data_dir: PathBuf,
+    /// User configuration directory, `~/.config/qw` by default.
+    pub(crate) config_dir: PathBuf,
     pub(crate) session: SessionManager,
-    pub(crate) config_path: PathBuf,
     default_model: Option<(String, String)>,
     pub(crate) model_choices: Vec<ModelChoice>,
     pub(crate) model_visibility: ModelVisibility,
@@ -663,10 +663,11 @@ impl App {
             session_view: None,
             branch_view: None,
             provider_data_dir: providers::default_data_dir(),
+            config_dir: crate::config::Config::default_dir()
+                .unwrap_or_else(|| PathBuf::from(".config/qw")),
             session: SessionManager::in_memory(
                 &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             ),
-            config_path: Config::default_path().unwrap_or_else(|| PathBuf::from("qw.toml")),
             default_model: None,
             model_choices: Vec::new(),
             model_visibility: ModelVisibility::default(),
@@ -1128,8 +1129,9 @@ impl App {
 
     pub(crate) fn open_mcp_view(&mut self) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
-        let mut view = McpView::open(&data_dir, &cwd);
+        let mut view = McpView::open(&config_dir, &data_dir, &cwd);
         if let Some(error) = view.snapshot.errors.first() {
             view.message = Some(format!("Config error: {error}"));
         }
@@ -1139,10 +1141,11 @@ impl App {
 
     fn start_mcp_connect_all(&mut self) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            crate::mcp::connect_all(&data_dir, &cwd);
+            crate::mcp::connect_all(&data_dir, &config_dir, &cwd);
             let _ = sender.send(Ok(String::new()));
         });
         self.mcp_refresh = Some(receiver);
@@ -1150,10 +1153,11 @@ impl App {
 
     fn start_mcp_refresh_all(&mut self) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = match crate::mcp::reconnect_all(&data_dir, &cwd) {
+            let result = match crate::mcp::reconnect_all(&data_dir, &config_dir, &cwd) {
                 Ok(()) => Ok(String::new()),
                 Err(error) => Err(error),
             };
@@ -1164,10 +1168,11 @@ impl App {
 
     fn start_mcp_reconnect(&mut self, name: String) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = match crate::mcp::reconnect(&data_dir, &cwd, &name) {
+            let result = match crate::mcp::reconnect(&data_dir, &config_dir, &cwd, &name) {
                 Ok(()) => Ok(format!("Reconnected {name}")),
                 Err(error) => Err(error),
             };
@@ -1178,9 +1183,10 @@ impl App {
 
     fn reload_mcp_view(&mut self) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
         if let Some(view) = &mut self.mcp_view {
-            view.reload(&data_dir, &cwd);
+            view.reload(&config_dir, &data_dir, &cwd);
         }
     }
 
@@ -1240,6 +1246,7 @@ impl App {
             self.mcp_signin = None;
             let cwd = self.session.cwd().to_owned();
             let data_dir = self.provider_data_dir.clone();
+            let config_dir = self.config_dir.clone();
             if let Some(view) = &mut self.mcp_view {
                 view.login = None;
                 view.message = Some(match &result {
@@ -1247,7 +1254,7 @@ impl App {
                     Err(error) if error == "Sign-in cancelled" => "Sign-in cancelled".into(),
                     Err(error) => format!("Sign-in failed: {error}"),
                 });
-                view.reload(&data_dir, &cwd);
+                view.reload(&config_dir, &data_dir, &cwd);
             }
             if result.is_ok() {
                 self.start_mcp_reconnect(server);
@@ -1257,8 +1264,9 @@ impl App {
 
     fn start_mcp_sign_in(&mut self, name: String) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
-        let server = match mcp::find_server(&data_dir, &cwd, &name) {
+        let server = match mcp::find_server(&config_dir, &cwd, &name) {
             Ok(server) => server,
             Err(error) => {
                 if let Some(view) = &mut self.mcp_view {
@@ -1428,19 +1436,20 @@ impl App {
 
     fn submit_mcp_add(&mut self) {
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let Some(form) = self.mcp_view.as_ref().and_then(|view| view.add.clone()) else {
             return;
         };
         let result = build_new_server(&form).and_then(|new| {
             let name = new.name.clone();
-            mcp::config::add_server(&data_dir, &cwd, &new).map(|path| (name, path))
+            mcp::config::add_server(&config_dir, &cwd, &new).map(|path| (name, path))
         });
         match result {
             Ok((name, path)) => {
                 if let Some(view) = &mut self.mcp_view {
                     view.add = None;
-                    view.reload(&data_dir, &cwd);
+                    view.reload(&config_dir, &data_dir, &cwd);
                     if let Some(index) = view
                         .snapshot
                         .servers
@@ -1481,16 +1490,17 @@ impl App {
                 let Some((status, tool)) = view.selected().zip(view.selected_tool()) else {
                     return;
                 };
+                let config_dir = &self.config_dir;
                 let data_dir = &self.provider_data_dir;
                 let cwd = self.session.cwd();
                 let message =
-                    match mcp::cycle_tool_exposure(data_dir, cwd, &status.name, &tool.name) {
+                    match mcp::cycle_tool_exposure(config_dir, cwd, &status.name, &tool.name) {
                         Ok(exposure) => {
                             format!("Tool {} exposure: {}", tool.name, exposure.as_str())
                         }
                         Err(error) => format!("Could not change tool exposure: {error:#}"),
                     };
-                view.reload(data_dir, cwd);
+                view.reload(config_dir, data_dir, cwd);
                 view.message = Some(message);
             }
             _ => {}
@@ -1533,6 +1543,7 @@ impl App {
             self.handle_mcp_tools_key(key);
             return;
         }
+        let config_dir = self.config_dir.clone();
         let data_dir = self.provider_data_dir.clone();
         let cwd = self.session.cwd().to_owned();
         let detail = self.mcp_view.as_ref().is_some_and(|view| view.detail);
@@ -1650,7 +1661,7 @@ impl App {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 let enabled = !status.enabled;
                 message = Some(
-                    match mcp::set_enabled(&data_dir, &cwd, &status.name, enabled) {
+                    match mcp::set_enabled(&config_dir, &cwd, &status.name, enabled) {
                         Ok(()) => format!(
                             "{} {}",
                             status.name,
@@ -1664,7 +1675,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
-                message = Some(match mcp::cycle_exposure(&data_dir, &cwd, &status.name) {
+                message = Some(match mcp::cycle_exposure(&config_dir, &cwd, &status.name) {
                     Ok(exposure) => {
                         format!("{} server exposure: {}", status.name, exposure.as_str())
                     }
@@ -1688,16 +1699,18 @@ impl App {
                 if !status.oauth {
                     message = Some(format!("{} does not use OAuth", status.name));
                 } else {
-                    message = Some(match mcp::logout(&data_dir, &cwd, &status.name) {
-                        Ok(true) => {
-                            if status.enabled {
-                                self.start_mcp_reconnect(status.name.clone());
+                    message = Some(
+                        match mcp::logout(&data_dir, &config_dir, &cwd, &status.name) {
+                            Ok(true) => {
+                                if status.enabled {
+                                    self.start_mcp_reconnect(status.name.clone());
+                                }
+                                format!("Signed out of {}", status.name)
                             }
-                            format!("Signed out of {}", status.name)
-                        }
-                        Ok(false) => format!("No stored credentials for {}", status.name),
-                        Err(error) => format!("Could not sign out: {error:#}"),
-                    });
+                            Ok(false) => format!("No stored credentials for {}", status.name),
+                            Err(error) => format!("Could not sign out: {error:#}"),
+                        },
+                    );
                 }
             }
             KeyCode::Char('r') => {
@@ -1715,7 +1728,7 @@ impl App {
             _ => {}
         }
         if let Some(view) = self.mcp_view.as_mut() {
-            view.reload(&data_dir, &cwd);
+            view.reload(&config_dir, &data_dir, &cwd);
             view.message = message.or(view.message.take());
         }
     }
@@ -3063,7 +3076,7 @@ impl App {
             return;
         };
 
-        if let Err(error) = Config::set_default_model_at(&self.config_path, &provider, &id) {
+        if let Err(error) = providers::set_default_model(&self.provider_data_dir, &provider, &id) {
             self.push_chat(ChatItem::Error {
                 source: "models".into(),
                 body: format!("Could not save default model: {error:#}"),
@@ -4426,13 +4439,7 @@ impl App {
                 context_window,
                 max_context_window,
                 ..
-            } => self.apply_model_selection(
-                provider,
-                id,
-                name,
-                context_window,
-                max_context_window,
-            ),
+            } => self.apply_model_selection(provider, id, name, context_window, max_context_window),
         }
     }
 
@@ -4463,13 +4470,7 @@ impl App {
                 context_window,
                 max_context_window,
                 ..
-            } => self.apply_model_selection(
-                provider,
-                id,
-                name,
-                context_window,
-                max_context_window,
-            ),
+            } => self.apply_model_selection(provider, id, name, context_window, max_context_window),
         }
     }
 
@@ -4686,6 +4687,7 @@ impl App {
         let session_file = self.session.file().map(Path::to_owned);
         let cwd = self.session.cwd().to_owned();
         let data_dir = self.provider_data_dir.clone();
+        let config_dir = self.config_dir.clone();
         let thinking_level = self.status.thinking_level.clone();
         let system_prompt = self
             .session
@@ -4704,6 +4706,7 @@ impl App {
             session_file: session_file.as_deref(),
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &config_dir,
             thinking_level: &thinking_level,
             system_prompt: &system_prompt,
             subagents: Some(self.subagents.clone()),
@@ -5780,6 +5783,7 @@ mod tests {
 
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         assert!(app.provider_view.as_ref().unwrap().statuses.len() > 1);
         assert_eq!(app.provider_view.as_ref().unwrap().selected, 0);
@@ -6052,6 +6056,7 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         run_command(&mut app, "models");
         assert!(app.menu().is_some_and(|menu| menu.kind == MenuKind::Models));
 
@@ -6119,6 +6124,7 @@ mod tests {
         let mut app = App::new("qw".into());
         let data = tempfile::tempdir().unwrap();
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         app.editor.set_text("draft");
         run_command(&mut app, "providers");
         app.handle_event(Event::Paste("not a prompt".into()));
@@ -6192,6 +6198,7 @@ mod tests {
             .unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(session);
 
         run_command(&mut app, "tree");
@@ -6268,6 +6275,7 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         app.handle_event(Event::Paste("draft prompt".into()));
         run_command(&mut app, "models");
         assert_eq!(app.editor.text(), "/models ");
@@ -6829,6 +6837,7 @@ mod tests {
             Box::new(crate::harness::LiveHarness::default()),
         );
         app.provider_data_dir = data.to_owned();
+        app.config_dir = data.to_owned();
         let mut session = SessionManager::new(data, Some(data), true);
         session
             .append_model_change("openai-plan", "gpt-test")
@@ -6971,6 +6980,7 @@ mod tests {
 
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.clone();
+        app.config_dir = data.clone();
         app.install_session(populated_session(&cwd, &sessions));
         run_command(&mut app, "branch");
         assert!(app.branch_view.is_some());
@@ -7010,6 +7020,7 @@ mod tests {
         let data = directory.path().join("data");
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.clone();
+        app.config_dir = data.clone();
         app.session = SessionManager::new(&cwd, Some(&sessions), true);
         app.open_session_picker(false);
         assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 2);
@@ -7176,12 +7187,10 @@ mod tests {
             },
         )
         .unwrap();
-        let config_dir = tempfile::tempdir().unwrap();
-        let config_path = config_dir.path().join("qw.toml");
         providers::login(data.path(), "opencode-go", "test-key").unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.config_path = config_path.clone();
+        app.config_dir = data.path().to_owned();
 
         run_command(&mut app, "models");
         assert_eq!(app.editor.text(), "/models ");
@@ -7196,8 +7205,13 @@ mod tests {
 
         run_command(&mut app, "models");
         app.handle_event(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
-        let saved = Config::from_toml(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(saved.model.reference(), Some(("opencode-go", "alpha")));
+        assert_eq!(
+            providers::default_model(data.path()),
+            Some(providers::DefaultModel {
+                provider: "opencode-go".into(),
+                id: "alpha".into(),
+            })
+        );
         assert!(app.editor.is_empty());
         assert!(app.menu().is_none());
     }
@@ -7208,7 +7222,9 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
-        app.config_path = data.path().to_owned(); // a directory cannot be read as TOML
+        app.config_dir = data.path().to_owned();
+        // A directory in place of the settings file cannot be read or replaced.
+        std::fs::create_dir(data.path().join("provider-settings.json")).unwrap();
         run_command(&mut app, "models");
         app.handle_event(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(app.default_model_reference().is_none());
@@ -7223,6 +7239,7 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         app.set_configured_model("opencode-go", "alpha");
         assert_eq!(app.status.context_limit, 128_000);
         let mut model = app.current_model().unwrap().clone();
@@ -7249,6 +7266,7 @@ mod tests {
         );
         app.steer_queue.push_back("queued".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         app.editor.set_text("draft");
         run_command(&mut app, "models");
         app.handle_event(key(KeyCode::Up, KeyModifiers::ALT));
@@ -7268,6 +7286,7 @@ mod tests {
         ] {
             let mut app = App::new("qw".into());
             app.provider_data_dir = data.path().to_owned();
+            app.config_dir = data.path().to_owned();
             app.editor.set_text("draft prompt");
             run_command(&mut app, "models");
             app.handle_event(Event::Paste("no match".into()));
@@ -7300,6 +7319,7 @@ mod tests {
         );
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         run_command(&mut app, "models");
         assert_eq!(app.menu().unwrap().items.len(), 2);
 
@@ -7325,6 +7345,7 @@ mod tests {
         app_provider_catalog(data.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         run_command(&mut app, "models");
         app.sync_menu();
         assert_eq!(app.menu().unwrap().items.len(), 1);
@@ -7356,6 +7377,7 @@ mod tests {
         providers::set_provider_hidden(data.path(), "opencode-go", true).unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         run_command(&mut app, "models");
         assert!(app.show_hidden_models);
         assert_eq!(app.menu().unwrap().items.len(), 2);
@@ -7388,6 +7410,7 @@ mod tests {
         );
         let mut app = App::new("qw".into());
         app.provider_data_dir = data.path().to_owned();
+        app.config_dir = data.path().to_owned();
         run_command(&mut app, "models");
         assert_eq!(app.menu().unwrap().items.len(), 3);
 
@@ -7413,6 +7436,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         assert!(app.provider_view.is_some());
         let selected = app
@@ -7460,6 +7484,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
         assert!(app.mcp_view.as_ref().unwrap().snapshot.servers.is_empty());
@@ -7518,6 +7543,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
         app.handle_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -7596,6 +7622,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
 
@@ -7646,7 +7673,9 @@ mod tests {
     #[test]
     fn mcp_command_manages_servers_and_writes_config() {
         let directory = tempfile::tempdir().unwrap();
-        let config_path = directory.path().join("mcp.json");
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("mcp.json");
         std::fs::write(
             &config_path,
             r#"{
@@ -7660,13 +7689,15 @@ mod tests {
         )
         .unwrap();
         let mut app = App::new("qw".into());
-        app.provider_data_dir = directory.path().to_owned();
+        app.provider_data_dir = directory.path().join("data");
+        app.config_dir = config_dir;
         app.install_session(SessionManager::in_memory(directory.path()));
 
         run_command(&mut app, "mcp");
         let view = app.mcp_view.as_ref().unwrap();
         assert_eq!(view.snapshot.servers.len(), 1);
         assert_eq!(view.snapshot.servers[0].name, "demo");
+        assert!(!directory.path().join("data").join("mcp.json").exists());
         assert_eq!(view.snapshot.servers[0].exposure, mcp::Exposure::Direct);
 
         app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -7731,12 +7762,13 @@ for line in sys.stdin:
             }
         });
         std::fs::write(path.join("mcp.json"), config.to_string()).unwrap();
-        mcp::connect_all(path, path);
+        mcp::connect_all(path, path, path);
         // Disconnect before opening /mcp so the picker uses the discovered tool cache.
         mcp::set_enabled(path, path, "picker-fixture", false).unwrap();
 
         let mut app = App::new("qw".into());
         app.provider_data_dir = path.to_owned();
+        app.config_dir = path.to_owned();
         app.install_session(SessionManager::in_memory(path));
         run_command(&mut app, "mcp");
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -7777,7 +7809,7 @@ for line in sys.stdin:
             assert_eq!(tool.name, "read-doc");
             assert_eq!(tool.exposure, exposure);
 
-            let snapshot = mcp::snapshot(path, path);
+            let snapshot = mcp::snapshot(path, path, path);
             let status = &snapshot.servers[0];
             assert_eq!(status.exposure, mcp::Exposure::Direct);
             assert_eq!(status.tools[0].exposure, mcp::Exposure::Hidden);
@@ -7795,6 +7827,7 @@ for line in sys.stdin:
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         app.provider_view.as_mut().unwrap().selected = 0;
 
@@ -7826,6 +7859,7 @@ for line in sys.stdin:
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         app.provider_view.as_mut().unwrap().selected = 0;
 
@@ -8862,6 +8896,7 @@ for line in sys.stdin:
         app_provider_catalog(directory.path(), "alpha", Some(128_000));
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.set_configured_model("opencode-go", "alpha");
         app.install_session(SessionManager::new(directory.path(), Some(&sessions), true));
         app.status.thinking_level = "high".into();
@@ -8905,6 +8940,7 @@ for line in sys.stdin:
 
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(session);
         assert_eq!(app.status.context_used, 180);
         assert_eq!(app.status.context_limit, 100_000);

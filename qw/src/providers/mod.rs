@@ -187,6 +187,9 @@ struct AuthFile {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ModelVisibility {
+    /// Model remembered as the default for new sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<DefaultModel>,
     #[serde(default)]
     pub hidden_providers: BTreeSet<String>,
     #[serde(default)]
@@ -197,6 +200,13 @@ pub struct ModelVisibility {
     /// Providers that cannot currently authenticate, computed at runtime.
     #[serde(skip)]
     pub unavailable_providers: BTreeSet<String>,
+}
+
+/// Default model selection persisted in `provider-settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultModel {
+    pub provider: String,
+    pub id: String,
 }
 
 impl ModelVisibility {
@@ -2689,6 +2699,21 @@ pub fn model_visibility(data_dir: &Path) -> ModelVisibility {
     visibility
 }
 
+pub fn default_model(data_dir: &Path) -> Option<DefaultModel> {
+    load_settings(data_dir)
+        .ok()
+        .and_then(|settings| settings.default_model)
+}
+
+pub fn set_default_model(data_dir: &Path, provider: &str, id: &str) -> Result<()> {
+    let mut settings = load_settings(data_dir)?;
+    settings.default_model = Some(DefaultModel {
+        provider: provider.to_owned(),
+        id: id.to_owned(),
+    });
+    write_json(&settings_path(data_dir), &settings)
+}
+
 pub fn model_key(provider: &str, id: &str) -> String {
     format!("{provider}:{id}")
 }
@@ -2917,6 +2942,7 @@ mod tests {
         let environment = crate::tools::ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "test",
             session_file: None,
             model: "test",
@@ -4048,6 +4074,48 @@ mod tests {
                 .contains("openrouter")
         );
         assert!(model_visibility(directory.path()).hidden_models.is_empty());
+    }
+
+    #[test]
+    fn default_model_round_trips_in_provider_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(default_model(directory.path()), None);
+
+        set_default_model(directory.path(), "opencode-go", "kimi-k3").unwrap();
+        assert_eq!(
+            default_model(directory.path()),
+            Some(DefaultModel {
+                provider: "opencode-go".into(),
+                id: "kimi-k3".into(),
+            })
+        );
+
+        // The selection shares the settings file with visibility preferences.
+        set_model_hidden(directory.path(), "openrouter", "openai/one", true).unwrap();
+        assert_eq!(default_model(directory.path()).unwrap().id, "kimi-k3");
+        let settings = std::fs::read_to_string(settings_path(directory.path())).unwrap();
+        assert!(settings.contains("\"default_model\""));
+        assert!(settings.contains("openrouter:openai/one"));
+
+        set_default_model(directory.path(), "openrouter", "openai/two").unwrap();
+        let visibility = model_visibility(directory.path());
+        assert!(visibility.hidden_models.contains("openrouter:openai/one"));
+        assert_eq!(
+            default_model(directory.path()).unwrap().provider,
+            "openrouter"
+        );
+    }
+
+    #[test]
+    fn default_model_ignores_malformed_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(settings_path(directory.path()), "{broken").unwrap();
+        assert_eq!(default_model(directory.path()), None);
+        assert!(set_default_model(directory.path(), "provider", "model").is_err());
+        assert_eq!(
+            std::fs::read_to_string(settings_path(directory.path())).unwrap(),
+            "{broken"
+        );
     }
 
     #[test]

@@ -122,6 +122,7 @@ mod tests {
         ToolEnvironment {
             cwd,
             data_dir: cwd,
+            config_dir: cwd,
             session_id: "test",
             session_file: None,
             model: "test",

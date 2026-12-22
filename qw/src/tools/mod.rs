@@ -45,6 +45,8 @@ pub struct ToolResult {
 pub struct ToolEnvironment<'a> {
     pub cwd: &'a Path,
     pub data_dir: &'a Path,
+    /// User configuration directory, currently `~/.config/qw`.
+    pub config_dir: &'a Path,
     pub session_id: &'a str,
     pub session_file: Option<&'a Path>,
     pub model: &'a str,
@@ -71,9 +73,9 @@ pub fn specs() -> Vec<ToolSpec> {
 
 /// Built-in tools plus direct declarations from connected, enabled MCP servers.
 /// Run-scoped discovery is handled separately by `RunTools`.
-pub fn specs_for(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
+pub fn specs_for(data_dir: &Path, config_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
     let mut specifications = specs();
-    specifications.extend(crate::mcp::tool_specs(data_dir, cwd));
+    specifications.extend(crate::mcp::tool_specs(data_dir, config_dir, cwd));
     specifications
 }
 
@@ -96,8 +98,8 @@ pub(crate) struct RunTools {
 }
 
 impl RunTools {
-    pub(crate) fn new(data_dir: &Path, cwd: &Path) -> Self {
-        Self::from_catalog(mcp::tool_catalog(data_dir, cwd))
+    pub(crate) fn new(data_dir: &Path, config_dir: &Path, cwd: &Path) -> Self {
+        Self::from_catalog(mcp::tool_catalog(data_dir, config_dir, cwd))
     }
 
     fn from_catalog(catalog: mcp::ToolCatalog) -> Self {
@@ -113,10 +115,11 @@ impl RunTools {
 
     pub(crate) fn with_subagents(
         data_dir: &Path,
+        config_dir: &Path,
         cwd: &Path,
         surface: crate::subagents::AgentSurface,
     ) -> Self {
-        let mut tools = Self::new(data_dir, cwd);
+        let mut tools = Self::new(data_dir, config_dir, cwd);
         tools.processes = Some(surface.hub.processes());
         tools.subagents = Some(surface);
         tools
@@ -124,10 +127,11 @@ impl RunTools {
 
     pub(crate) fn with_processes(
         data_dir: &Path,
+        config_dir: &Path,
         cwd: &Path,
         processes: crate::processes::ProcessHub,
     ) -> Self {
-        let mut tools = Self::new(data_dir, cwd);
+        let mut tools = Self::new(data_dir, config_dir, cwd);
         tools.processes = Some(processes);
         tools
     }
@@ -149,7 +153,7 @@ impl RunTools {
         if self.catalog.tools.is_empty() {
             return specs;
         }
-        let visibility = mcp::ToolVisibility::load(environment.data_dir, environment.cwd);
+        let visibility = mcp::ToolVisibility::load(environment.config_dir, environment.cwd);
         let mut revealed = Vec::new();
         for (index, tool) in self.catalog.tools.iter().enumerate() {
             let Some(exposure) = visibility.exposure(tool) else {
@@ -185,7 +189,7 @@ impl RunTools {
         if !self.search_declared {
             return error_result("Unknown tool: tool_search".to_owned());
         }
-        let visibility = mcp::ToolVisibility::load(environment.data_dir, environment.cwd);
+        let visibility = mcp::ToolVisibility::load(environment.config_dir, environment.cwd);
         let searchable = self.catalog.tools.iter().filter_map(|tool| {
             (tool.exposure == Exposure::Search
                 && visibility.exposure(tool) == Some(Exposure::Search))
@@ -548,6 +552,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory,
             data_dir: directory,
+            config_dir: directory,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -624,6 +629,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "test",
             session_file: None,
             model: "test",
@@ -676,6 +682,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: Path::new("."),
             data_dir: Path::new("."),
+            config_dir: Path::new("."),
             session_id: "test",
             session_file: None,
             model: "test",

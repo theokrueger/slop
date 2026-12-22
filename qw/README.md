@@ -347,7 +347,7 @@ qw connects to [Model Context Protocol](https://modelcontextprotocol.io)
 servers over stdio and streamable HTTP and exposes their tools to the model.
 Configuration uses the shared `mcpServers` JSON shape:
 
-- `~/.local/share/qw/mcp.json` for user-level servers (the data directory)
+- `~/.config/qw/mcp.json` for user-level servers (the configuration directory)
 - `<cwd>/.qw/mcp.json` for project servers
 
 A project entry with `command` or `url` replaces a user entry with the same
@@ -527,7 +527,8 @@ Startup flags:
 qw supports OpenAI, OpenAI Plan, OpenCode Go, Bifrost, and OpenRouter. Credentials are stored in
 `~/.local/share/qw/auth.json` with `0600` permissions, and model/endpoint
 catalogs are cached under `~/.local/share/qw/cache/`. Stored credentials take
-priority over environment variables. Provider and per-model visibility preferences are stored in
+priority over environment variables. Provider and per-model visibility preferences, along with
+the default model saved from `/models`, are stored in
 `~/.local/share/qw/provider-settings.json`.
 
 Use `/providers` and press `r` to refresh a catalog. Public catalog requests do
@@ -585,7 +586,7 @@ request path.
 
 ## Configuration
 
-qw reads `~/.config/qw.toml`. The first launch creates it from the bundled
+qw reads `~/.config/qw/config.toml`. The first launch creates it from the bundled
 defaults. You can also initialize it explicitly without starting the TUI:
 
 ```sh
@@ -594,15 +595,13 @@ qw --init-config
 
 Automatic first-launch creation never overwrites an existing configuration.
 Running `qw --init-config` explicitly resets the file to the bundled defaults.
-Omitted settings use the built-in defaults.
+Omitted settings use the built-in defaults. The default model is not
+configured here; select it in `/models` and press Ctrl+S, which stores it in
+`provider-settings.json`.
 
 ```toml
 [general]
 editor = "emacs -nw"
-
-[model]
-provider = ""
-id = ""
 
 [theme]
 fg = "#000000"

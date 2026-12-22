@@ -272,6 +272,7 @@ pub struct HarnessContext<'a> {
     pub session_file: Option<&'a Path>,
     pub cwd: &'a Path,
     pub data_dir: &'a Path,
+    pub config_dir: &'a Path,
     pub thinking_level: &'a str,
     pub system_prompt: &'a str,
     /// Shared subagent team for this session. `None` disables delegation.
@@ -421,6 +422,7 @@ impl Harness for LiveHarness {
         let cwd = context.cwd.to_owned();
         self.cwd.clone_from(&cwd);
         let data_dir = context.data_dir.to_owned();
+        let config_dir = context.config_dir.to_owned();
         let thinking_level = context.thinking_level.to_owned();
         let system_prompt = context.system_prompt.to_owned();
         let subagents = context.subagents.clone();
@@ -454,7 +456,12 @@ impl Harness for LiveHarness {
                     prompt.push_str(&crate::subagents::root_prompt());
                     let guard = crate::subagents::RootRunGuard::new(hub);
                     (
-                        crate::tools::RunTools::with_subagents(&data_dir, &cwd, surface),
+                        crate::tools::RunTools::with_subagents(
+                            &data_dir,
+                            &config_dir,
+                            &cwd,
+                            surface,
+                        ),
                         prompt,
                         Some(guard),
                     )
@@ -462,6 +469,7 @@ impl Harness for LiveHarness {
                 None => (
                     crate::tools::RunTools::with_processes(
                         &data_dir,
+                        &config_dir,
                         &cwd,
                         crate::processes::ProcessHub::new(),
                     ),
@@ -488,6 +496,7 @@ impl Harness for LiveHarness {
                     let environment = crate::tools::ToolEnvironment {
                         cwd: &cwd,
                         data_dir: &data_dir,
+                        config_dir: &config_dir,
                         session_id: &session_id,
                         session_file: session_file.as_deref(),
                         model: &model.id,
@@ -691,6 +700,7 @@ impl Harness for LiveHarness {
                             let environment = crate::tools::ToolEnvironment {
                                 cwd: &cwd,
                                 data_dir: &data_dir,
+                                config_dir: &config_dir,
                                 session_id: &session_id,
                                 session_file: session_file.as_deref(),
                                 model: &model.id,
@@ -1286,6 +1296,7 @@ mod tests {
             session_file: None,
             cwd: Path::new("."),
             data_dir: Path::new("."),
+            config_dir: Path::new("."),
             thinking_level: "off",
             system_prompt: "",
             subagents: None,
@@ -1574,12 +1585,7 @@ mod tests {
         let estimated = estimated_prompt_tokens("", &messages, &[]);
         assert!(estimated > 0);
         assert!(!force_compaction_due(None, "", &messages, &[]));
-        assert!(!force_compaction_due(
-            Some(estimated),
-            "",
-            &messages,
-            &[]
-        ));
+        assert!(!force_compaction_due(Some(estimated), "", &messages, &[]));
         assert!(force_compaction_due(
             Some(estimated - 1),
             "",
@@ -1587,5 +1593,4 @@ mod tests {
             &[]
         ));
     }
-
 }

@@ -3788,6 +3788,7 @@ third"
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         let selected = app
             .provider_view
@@ -3819,6 +3820,7 @@ third"
 
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(crate::session::SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
         app.handle_event(Event::Key(KeyEvent::new(
@@ -3843,6 +3845,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
         let view = app.provider_view.as_mut().unwrap();
         view.entering_base_url = true;
@@ -3866,6 +3869,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
 
         let backend = TestBackend::new(60, 11);
@@ -3916,6 +3920,7 @@ third"
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
         app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
         app.install_session(crate::session::SessionManager::in_memory(directory.path()));
         run_command(&mut app, "mcp");
 

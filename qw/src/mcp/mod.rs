@@ -408,8 +408,8 @@ fn forget_key(key: &str) {
 
 /// Connect every enabled server in the background. Errors stay recorded on
 /// their server for `/mcp` to show.
-pub fn connect_all(data_dir: &Path, cwd: &Path) {
-    let loaded = load_config(data_dir, cwd);
+pub fn connect_all(data_dir: &Path, config_dir: &Path, cwd: &Path) {
+    let loaded = load_config(config_dir, cwd);
     std::thread::scope(|scope| {
         for server in loaded.servers.iter().filter(|server| server.enabled) {
             scope.spawn(move || {
@@ -420,8 +420,13 @@ pub fn connect_all(data_dir: &Path, cwd: &Path) {
 }
 
 /// Drop a server's connection and connect it again when enabled.
-pub fn reconnect(data_dir: &Path, cwd: &Path, name: &str) -> std::result::Result<(), String> {
-    let server = find_server(data_dir, cwd, name).map_err(|error| format!("{error:#}"))?;
+pub fn reconnect(
+    data_dir: &Path,
+    config_dir: &Path,
+    cwd: &Path,
+    name: &str,
+) -> std::result::Result<(), String> {
+    let server = find_server(config_dir, cwd, name).map_err(|error| format!("{error:#}"))?;
     forget_server(name);
     if server.enabled {
         connect_slot_refresh(&server, cwd, data_dir)?;
@@ -430,8 +435,12 @@ pub fn reconnect(data_dir: &Path, cwd: &Path, name: &str) -> std::result::Result
 }
 
 /// Drop all connections and reconnect enabled servers with a fresh tool list.
-pub fn reconnect_all(data_dir: &Path, cwd: &Path) -> std::result::Result<(), String> {
-    let loaded = load_config(data_dir, cwd);
+pub fn reconnect_all(
+    data_dir: &Path,
+    config_dir: &Path,
+    cwd: &Path,
+) -> std::result::Result<(), String> {
+    let loaded = load_config(config_dir, cwd);
     let enabled = loaded
         .servers
         .iter()
@@ -465,8 +474,8 @@ pub fn reconnect_all(data_dir: &Path, cwd: &Path) -> std::result::Result<(), Str
     }
 }
 
-pub fn set_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
-    set_server_enabled(data_dir, cwd, name, enabled)?;
+pub fn set_enabled(config_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
+    set_server_enabled(config_dir, cwd, name, enabled)?;
     if !enabled {
         forget_server(name);
     }
@@ -474,37 +483,37 @@ pub fn set_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> an
 }
 
 pub fn set_exposure(
-    data_dir: &Path,
+    config_dir: &Path,
     cwd: &Path,
     name: &str,
     exposure: Exposure,
 ) -> anyhow::Result<()> {
-    set_server_exposure(data_dir, cwd, name, exposure)
+    set_server_exposure(config_dir, cwd, name, exposure)
 }
 
-pub fn cycle_exposure(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<Exposure> {
-    let server = find_server(data_dir, cwd, name)?;
+pub fn cycle_exposure(config_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<Exposure> {
+    let server = find_server(config_dir, cwd, name)?;
     let exposure = server.exposure.next();
-    set_server_exposure(data_dir, cwd, name, exposure)?;
+    set_server_exposure(config_dir, cwd, name, exposure)?;
     Ok(exposure)
 }
 
 /// Persist the next visibility as an exact override for the server's raw tool name.
 pub fn cycle_tool_exposure(
-    data_dir: &Path,
+    config_dir: &Path,
     cwd: &Path,
     server_name: &str,
     tool_name: &str,
 ) -> anyhow::Result<Exposure> {
-    let server = find_server(data_dir, cwd, server_name)?;
+    let server = find_server(config_dir, cwd, server_name)?;
     let exposure = server.effective_exposure(tool_name).next();
-    set_server_tool_exposure(data_dir, cwd, server_name, tool_name, exposure)?;
+    set_server_tool_exposure(config_dir, cwd, server_name, tool_name, exposure)?;
     Ok(exposure)
 }
 
 /// Remove stored OAuth credentials for a server.
-pub fn logout(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<bool> {
-    let server = find_server(data_dir, cwd, name)?;
+pub fn logout(data_dir: &Path, config_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<bool> {
+    let server = find_server(config_dir, cwd, name)?;
     let TransportConfig::Http { url, .. } = &server.transport else {
         return Ok(false);
     };
@@ -517,8 +526,8 @@ pub fn logout(data_dir: &Path, cwd: &Path, name: &str) -> anyhow::Result<bool> {
 }
 
 /// Snapshot of configured servers and their connections for the `/mcp` screen.
-pub fn snapshot(data_dir: &Path, cwd: &Path) -> Snapshot {
-    let loaded = load_config(data_dir, cwd);
+pub fn snapshot(data_dir: &Path, config_dir: &Path, cwd: &Path) -> Snapshot {
+    let loaded = load_config(config_dir, cwd);
     let mut servers = Vec::with_capacity(loaded.servers.len());
     for server in &loaded.servers {
         let key = server_key(server, cwd);
@@ -629,8 +638,8 @@ fn capability_names(capabilities: &Value) -> Vec<String> {
 }
 
 /// Direct declarations from enabled MCP servers.
-pub fn tool_specs(data_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
-    tool_catalog(data_dir, cwd)
+pub fn tool_specs(data_dir: &Path, config_dir: &Path, cwd: &Path) -> Vec<ToolSpec> {
+    tool_catalog(data_dir, config_dir, cwd)
         .tools
         .into_iter()
         .filter(|tool| tool.exposure == Exposure::Direct)
@@ -656,9 +665,9 @@ pub(crate) struct CatalogTool {
 pub(crate) struct ToolVisibility(HashMap<String, (String, ServerConfig)>);
 
 impl ToolVisibility {
-    pub(crate) fn load(data_dir: &Path, cwd: &Path) -> Self {
+    pub(crate) fn load(config_dir: &Path, cwd: &Path) -> Self {
         Self(
-            load_config(data_dir, cwd)
+            load_config(config_dir, cwd)
                 .servers
                 .into_iter()
                 .filter(|server| server.enabled)
@@ -674,8 +683,8 @@ impl ToolVisibility {
     }
 }
 
-pub(crate) fn tool_catalog(data_dir: &Path, cwd: &Path) -> ToolCatalog {
-    let loaded = load_config(data_dir, cwd);
+pub(crate) fn tool_catalog(data_dir: &Path, config_dir: &Path, cwd: &Path) -> ToolCatalog {
+    let loaded = load_config(config_dir, cwd);
     let enabled = loaded
         .servers
         .iter()
@@ -757,7 +766,11 @@ pub fn execute_tool(
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
 ) -> ToolResult {
-    let catalog = tool_catalog(environment.data_dir, environment.cwd);
+    let catalog = tool_catalog(
+        environment.data_dir,
+        environment.config_dir,
+        environment.cwd,
+    );
     let Some(tool) = catalog
         .tools
         .iter()
@@ -790,7 +803,7 @@ pub(crate) fn execute_declared_tool(
             }
         }
     };
-    let Ok(server) = find_server(environment.data_dir, environment.cwd, &tool.server) else {
+    let Ok(server) = find_server(environment.config_dir, environment.cwd, &tool.server) else {
         return unavailable_tool(exposed_name);
     };
     if !server.enabled
@@ -1228,12 +1241,12 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        let before = snapshot(&data_dir, &cwd);
+        let before = snapshot(&data_dir, &data_dir, &cwd);
         assert!(before.errors.is_empty(), "{:?}", before.errors);
         assert_eq!(before.servers.len(), 1);
         assert_eq!(before.servers[0].state, StatusState::Disconnected);
 
-        let specs = tool_specs(&data_dir, &cwd);
+        let specs = tool_specs(&data_dir, &data_dir, &cwd);
         let names = specs
             .iter()
             .map(|spec| spec.name.as_str())
@@ -1246,7 +1259,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(echo.parameters["type"], "object");
 
-        let after = snapshot(&data_dir, &cwd);
+        let after = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(after.servers[0].state, StatusState::Connected);
         assert_eq!(
             after.servers[0].instructions.as_deref(),
@@ -1256,6 +1269,7 @@ for line in sys.stdin:
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -1276,13 +1290,16 @@ for line in sys.stdin:
 
         // Hidden tools are excluded from declarations but still listed in /mcp.
         set_exposure(&data_dir, &cwd, "fake", Exposure::Hidden).unwrap();
-        assert!(tool_specs(&data_dir, &cwd).is_empty());
-        assert_eq!(snapshot(&data_dir, &cwd).servers[0].tools.len(), 2);
+        assert!(tool_specs(&data_dir, &data_dir, &cwd).is_empty());
+        assert_eq!(
+            snapshot(&data_dir, &data_dir, &cwd).servers[0].tools.len(),
+            2
+        );
 
         // Disabling removes the connection and hides the server in declarations.
         set_enabled(&data_dir, &cwd, "fake", false).unwrap();
         assert_eq!(
-            snapshot(&data_dir, &cwd).servers[0].state,
+            snapshot(&data_dir, &data_dir, &cwd).servers[0].state,
             StatusState::Disabled
         );
     }
@@ -1311,13 +1328,14 @@ for line in sys.stdin:
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
             thinking_level: "off",
             conversation: &[],
         };
-        let mut tools = RunTools::new(&data_dir, &cwd);
+        let mut tools = RunTools::new(&data_dir, &data_dir, &cwd);
         let names = |tools: &mut RunTools| {
             tools
                 .specifications(&environment)
@@ -1369,7 +1387,7 @@ for line in sys.stdin:
             "repeated searches do not duplicate declarations"
         );
         assert_eq!(
-            names(&mut RunTools::new(&data_dir, &cwd)),
+            names(&mut RunTools::new(&data_dir, &data_dir, &cwd)),
             ["bash", "view_image", "tool_search"]
         );
 
@@ -1385,7 +1403,7 @@ for line in sys.stdin:
         assert!(results[1].0.is_error);
         assert_eq!(names(&mut tools), ["bash", "view_image"]);
         assert_eq!(
-            names(&mut RunTools::new(&data_dir, &cwd)),
+            names(&mut RunTools::new(&data_dir, &data_dir, &cwd)),
             ["bash", "view_image"]
         );
     }
@@ -1415,6 +1433,7 @@ for line in sys.stdin:
         let environment = ToolEnvironment {
             cwd,
             data_dir,
+            config_dir: data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -1422,7 +1441,7 @@ for line in sys.stdin:
             conversation: &[],
         };
         let name = "mcp__a__b__read";
-        let mut overlapping = RunTools::new(data_dir, cwd);
+        let mut overlapping = RunTools::new(data_dir, data_dir, cwd);
         let specs = overlapping.specifications(&environment);
         assert_eq!(
             specs.len(),
@@ -1432,7 +1451,7 @@ for line in sys.stdin:
         assert_eq!(specs[0].name, "bash");
 
         set_enabled(data_dir, cwd, "a", false).unwrap();
-        let mut tools = RunTools::new(data_dir, cwd);
+        let mut tools = RunTools::new(data_dir, data_dir, cwd);
         assert!(
             tools
                 .specifications(&environment)
@@ -1440,7 +1459,7 @@ for line in sys.stdin:
                 .any(|spec| spec.name == name)
         );
         set_enabled(data_dir, cwd, "a", true).unwrap();
-        connect_all(data_dir, cwd);
+        connect_all(data_dir, data_dir, cwd);
         let call = ToolCall {
             id: "read".into(),
             name: name.into(),
@@ -1476,9 +1495,9 @@ for line in sys.stdin:
         std::fs::write(config::user_config_path(&data_dir), config.to_string()).unwrap();
 
         // The script isn't present when the first warm connection starts.
-        connect_all(&data_dir, cwd);
+        connect_all(&data_dir, &data_dir, cwd);
         assert!(matches!(
-            snapshot(&data_dir, cwd).servers[0].state,
+            snapshot(&data_dir, &data_dir, cwd).servers[0].state,
             StatusState::Failed(_)
         ));
         let server = find_server(&data_dir, cwd, "late-start").unwrap();
@@ -1494,19 +1513,19 @@ for line in sys.stdin:
         write_server_script(cwd);
         // Control the deadline so the early and eligible attempts don't depend on sleeps.
         set_retry_at(Instant::now() + CONNECT_RETRY_MAX_DELAY);
-        connect_all(&data_dir, cwd);
+        connect_all(&data_dir, &data_dir, cwd);
         assert!(matches!(
-            snapshot(&data_dir, cwd).servers[0].state,
+            snapshot(&data_dir, &data_dir, cwd).servers[0].state,
             StatusState::Failed(_)
         ));
         set_retry_at(Instant::now());
-        connect_all(&data_dir, cwd);
+        connect_all(&data_dir, &data_dir, cwd);
         assert_eq!(
-            snapshot(&data_dir, cwd).servers[0].state,
+            snapshot(&data_dir, &data_dir, cwd).servers[0].state,
             StatusState::Connected
         );
         assert!(
-            tool_specs(&data_dir, cwd)
+            tool_specs(&data_dir, &data_dir, cwd)
                 .iter()
                 .any(|spec| spec.name == "mcp__late_start__echo_text")
         );
@@ -1644,11 +1663,12 @@ server.serve_forever()
         )
         .unwrap();
 
-        let specs = tool_specs(&data_dir, &cwd);
+        let specs = tool_specs(&data_dir, &data_dir, &cwd);
         assert!(specs.iter().any(|spec| spec.name == "mcp__web__echo"));
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -1819,13 +1839,13 @@ server.serve_forever()
         )
         .unwrap();
 
-        let specs = tool_specs(&data_dir, &cwd);
+        let specs = tool_specs(&data_dir, &data_dir, &cwd);
         let names = specs
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["mcp__stateless__lookup"]);
-        let first_snapshot = snapshot(&data_dir, &cwd);
+        let first_snapshot = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(first_snapshot.servers[0].state, StatusState::Connected);
         assert_eq!(
             first_snapshot.servers[0].instructions.as_deref(),
@@ -1839,6 +1859,7 @@ server.serve_forever()
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -1857,13 +1878,13 @@ server.serve_forever()
         // Dropping the live connection and reconnecting uses the cached tool
         // list when the negotiated capabilities and protocol match.
         assert!(
-            snapshot(&data_dir, &cwd).servers[0]
+            snapshot(&data_dir, &data_dir, &cwd).servers[0]
                 .capabilities
                 .contains(&"tools".to_owned())
         );
         let server = find_server(&data_dir, &cwd, "stateless").unwrap();
         forget_key(&server_key(&server, &cwd));
-        let cached_specs = tool_specs(&data_dir, &cwd);
+        let cached_specs = tool_specs(&data_dir, &data_dir, &cwd);
         assert!(
             cached_specs
                 .iter()
@@ -1891,7 +1912,7 @@ server.serve_forever()
         );
 
         // An explicit reconnect refreshes the cached tools.
-        reconnect(&data_dir, &cwd, "stateless").unwrap();
+        reconnect(&data_dir, &data_dir, &cwd, "stateless").unwrap();
         assert_eq!(std::fs::read_to_string(&count_file).unwrap().len(), 2);
 
         let _ = child.kill();
@@ -2081,8 +2102,8 @@ server.serve_forever()
         .unwrap();
 
         // Discovery hits 401 after initialize is rejected and records that sign-in is needed.
-        assert!(tool_specs(&data_dir, &cwd).is_empty());
-        let before = snapshot(&data_dir, &cwd);
+        assert!(tool_specs(&data_dir, &data_dir, &cwd).is_empty());
+        let before = snapshot(&data_dir, &data_dir, &cwd);
         assert!(before.servers[0].oauth);
         let StatusState::NeedsAuth(challenge) = &before.servers[0].state else {
             panic!("expected needs-auth, got {:?}", before.servers[0].state);
@@ -2145,16 +2166,17 @@ server.serve_forever()
             other => panic!("unexpected event: {other:?}"),
         }
         handle.join().unwrap();
-        reconnect(&data_dir, &cwd, "remote").unwrap();
+        reconnect(&data_dir, &data_dir, &cwd, "remote").unwrap();
 
         // Connecting uses the stored access token, gets a 401 and refreshes it to access-2.
-        let specs = tool_specs(&data_dir, &cwd);
+        let specs = tool_specs(&data_dir, &data_dir, &cwd);
         assert!(specs.iter().any(|spec| spec.name == "mcp__remote__ping"));
-        let connected = snapshot(&data_dir, &cwd);
+        let connected = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(connected.servers[0].state, StatusState::Connected);
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -2184,10 +2206,10 @@ server.serve_forever()
                 .is_some()
         );
 
-        assert!(logout(&data_dir, &cwd, "remote").unwrap());
-        assert!(!logout(&data_dir, &cwd, "remote").unwrap());
-        assert!(tool_specs(&data_dir, &cwd).is_empty());
-        let after_logout = snapshot(&data_dir, &cwd);
+        assert!(logout(&data_dir, &data_dir, &cwd, "remote").unwrap());
+        assert!(!logout(&data_dir, &data_dir, &cwd, "remote").unwrap());
+        assert!(tool_specs(&data_dir, &data_dir, &cwd).is_empty());
+        let after_logout = snapshot(&data_dir, &data_dir, &cwd);
         assert!(matches!(
             after_logout.servers[0].state,
             StatusState::NeedsAuth(_)

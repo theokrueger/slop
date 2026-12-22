@@ -1,10 +1,6 @@
 [general]
 editor = "emacs -nw"
 
-[model]
-provider = ""
-id = ""
-
 [theme]
 fg = "#000000"
 bg = "#add8e6"

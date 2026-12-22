@@ -121,6 +121,7 @@ struct AgentRecord {
     thinking_level: String,
     cwd: PathBuf,
     data_dir: PathBuf,
+    config_dir: PathBuf,
     session_id: String,
     conversation: Vec<ChatMessage>,
     turns: u64,
@@ -282,6 +283,8 @@ struct StoredAgent {
     cwd: String,
     #[serde(default)]
     data_dir: String,
+    #[serde(default)]
+    config_dir: String,
     session_id: String,
     #[serde(default)]
     turns: u64,
@@ -668,6 +671,7 @@ impl SubagentHub {
             thinking_level,
             cwd: environment.cwd.to_owned(),
             data_dir: environment.data_dir.to_owned(),
+            config_dir: environment.config_dir.to_owned(),
             session_id: environment.session_id.to_owned(),
             conversation: initial_conversation,
             turns: 0,
@@ -1073,6 +1077,7 @@ impl SubagentHub {
         let thinking_level = record.thinking_level.clone();
         let cwd = record.cwd.clone();
         let data_dir = record.data_dir.clone();
+        let config_dir = record.config_dir.clone();
         let session_id = record.session_id.clone();
         let parent = record.parent.clone();
         let mut system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model_label));
@@ -1085,6 +1090,7 @@ impl SubagentHub {
             system_prompt,
             cwd,
             data_dir,
+            config_dir,
             session_id,
             messages,
         };
@@ -1351,6 +1357,7 @@ impl AgentRecord {
             thinking_level: self.thinking_level.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             data_dir: self.data_dir.to_string_lossy().into_owned(),
+            config_dir: self.config_dir.to_string_lossy().into_owned(),
             session_id: self.session_id.clone(),
             turns: self.turns,
             elapsed_ms: self.elapsed.as_millis().min(u64::MAX as u128) as u64,
@@ -1442,6 +1449,11 @@ fn load_state(store: &TeamStore, manifest: TeamManifest) -> anyhow::Result<HubSt
                 store.dir.clone()
             } else {
                 PathBuf::from(stored.data_dir)
+            },
+            config_dir: if stored.config_dir.is_empty() {
+                crate::config::Config::default_dir().unwrap_or_default()
+            } else {
+                PathBuf::from(stored.config_dir)
             },
             session_id: stored.session_id,
             conversation,
@@ -1690,6 +1702,7 @@ pub(crate) struct TurnTask {
     pub(crate) system_prompt: String,
     pub(crate) cwd: PathBuf,
     pub(crate) data_dir: PathBuf,
+    pub(crate) config_dir: PathBuf,
     pub(crate) session_id: String,
     pub(crate) messages: Vec<ChatMessage>,
 }
@@ -1749,7 +1762,8 @@ impl TurnExecutor for ModelExecutor {
             model: task.model.clone(),
             thinking_level: task.thinking_level.clone(),
         };
-        let mut tools = RunTools::with_subagents(&task.data_dir, &task.cwd, surface);
+        let mut tools =
+            RunTools::with_subagents(&task.data_dir, &task.config_dir, &task.cwd, surface);
         let mut messages = task.messages;
         let mut usage = Usage::default();
         let provider_session = format!("{}:{}", task.session_id, task.path);
@@ -1762,6 +1776,7 @@ impl TurnExecutor for ModelExecutor {
                 let environment = ToolEnvironment {
                     cwd: &task.cwd,
                     data_dir: &task.data_dir,
+                    config_dir: &task.config_dir,
                     session_id: &task.session_id,
                     session_file: None,
                     model: &task.model.id,
@@ -1846,6 +1861,7 @@ impl TurnExecutor for ModelExecutor {
                 let environment = ToolEnvironment {
                     cwd: &task.cwd,
                     data_dir: &task.data_dir,
+                    config_dir: &task.config_dir,
                     session_id: &task.session_id,
                     session_file: None,
                     model: &task.model.id,
@@ -2490,6 +2506,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory,
             data_dir: directory,
+            config_dir: directory,
             session_id: "session",
             session_file: None,
             model: &surface.model.id,
@@ -2877,6 +2894,7 @@ mod tests {
                 &ToolEnvironment {
                     cwd: directory.path(),
                     data_dir: directory.path(),
+                    config_dir: directory.path(),
                     session_id: "session",
                     session_file: None,
                     model: &surface.model.id,
@@ -2909,6 +2927,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "session",
             session_file: None,
             model: &surface.model.id,
@@ -3111,6 +3130,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "session",
             session_file: None,
             model: &surface.model.id,
@@ -3155,6 +3175,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "session",
             session_file: None,
             model: "model",
@@ -3305,10 +3326,16 @@ mod tests {
         let hub = SubagentHub::with_executor(executor.clone());
         let directory = tempfile::tempdir().unwrap();
         let surface = root_surface(&hub);
-        let mut tools = RunTools::with_subagents(directory.path(), directory.path(), surface);
+        let mut tools = RunTools::with_subagents(
+            directory.path(),
+            directory.path(),
+            directory.path(),
+            surface,
+        );
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "session",
             session_file: None,
             model: "model",
@@ -3337,7 +3364,8 @@ mod tests {
             json!(AGENT_ACTIONS)
         );
 
-        let mut plain = crate::tools::RunTools::new(directory.path(), directory.path());
+        let mut plain =
+            crate::tools::RunTools::new(directory.path(), directory.path(), directory.path());
         assert!(!names(&mut plain).iter().any(|name| is_tool(name)));
 
         let calls = vec![providers::ToolCall {
@@ -3512,6 +3540,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data_dir,
+            config_dir: &data_dir,
             session_id: "session",
             session_file: None,
             model: "local/model",
@@ -3655,6 +3684,7 @@ mod tests {
                 let environment = ToolEnvironment {
                     cwd: &task.cwd,
                     data_dir: &task.data_dir,
+                    config_dir: &task.data_dir,
                     session_id: &task.session_id,
                     session_file: None,
                     model: &task.model.id,
@@ -3956,6 +3986,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data,
+            config_dir: &data,
             session_id: &session_id,
             session_file: session.file(),
             model: &surface.model.id,
@@ -4069,6 +4100,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data,
+            config_dir: &data,
             session_id: &owner,
             session_file: session.file(),
             model: &surface.model.id,
@@ -4135,6 +4167,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: &cwd,
             data_dir: &data,
+            config_dir: &data,
             session_id: &session_id,
             session_file: Some(&path),
             model: &surface.model.id,
@@ -4158,6 +4191,7 @@ mod tests {
 
         let mut app = App::new("project".into());
         app.provider_data_dir = data.clone();
+        app.config_dir = data.clone();
         app.install_session(SessionManager::open(&path, Some(&sessions)).unwrap());
         assert_eq!(app.subagents.tree_id().as_deref(), Some(tree_id.as_str()));
         assert!(app.subagents.status_text().contains("worker  idle"));

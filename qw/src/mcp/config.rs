@@ -216,17 +216,17 @@ pub struct LoadedConfig {
     pub errors: Vec<String>,
 }
 
-pub fn user_config_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("mcp.json")
+pub fn user_config_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("mcp.json")
 }
 
 pub fn project_config_path(cwd: &Path) -> PathBuf {
     cwd.join(PROJECT_DIR).join("mcp.json")
 }
 
-pub fn load_config(data_dir: &Path, cwd: &Path) -> LoadedConfig {
+pub fn load_config(config_dir: &Path, cwd: &Path) -> LoadedConfig {
     let mut loaded = LoadedConfig::default();
-    read_file(&user_config_path(data_dir), false, &mut loaded);
+    read_file(&user_config_path(config_dir), false, &mut loaded);
     read_file(&project_config_path(cwd), true, &mut loaded);
     loaded
 }
@@ -742,8 +742,8 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// Change a server's enabled state in the `mcp.json` that defines or overrides
 /// it, keeping unrelated content.
-pub fn set_server_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> Result<()> {
-    let config = find_server(data_dir, cwd, name)?;
+pub fn set_server_enabled(config_dir: &Path, cwd: &Path, name: &str, enabled: bool) -> Result<()> {
+    let config = find_server(config_dir, cwd, name)?;
     edit_server(
         &config.source_path,
         name,
@@ -761,12 +761,12 @@ pub fn set_server_enabled(data_dir: &Path, cwd: &Path, name: &str, enabled: bool
 
 /// Change a server's exposure in the `mcp.json` that defines or overrides it.
 pub fn set_server_exposure(
-    data_dir: &Path,
+    config_dir: &Path,
     cwd: &Path,
     name: &str,
     exposure: Exposure,
 ) -> Result<()> {
-    let config = find_server(data_dir, cwd, name)?;
+    let config = find_server(config_dir, cwd, name)?;
     edit_server(
         &config.source_path,
         name,
@@ -784,7 +784,7 @@ pub fn set_server_exposure(
 
 /// Set a per-tool exposure in the `mcp.json` that defines or overrides its server.
 pub fn set_server_tool_exposure(
-    data_dir: &Path,
+    config_dir: &Path,
     cwd: &Path,
     server: &str,
     tool: &str,
@@ -794,7 +794,7 @@ pub fn set_server_tool_exposure(
         !tool.contains('*'),
         "cannot set an exact override for tool {tool:?}: '*' is reserved for patterns"
     );
-    let config = find_server(data_dir, cwd, server)?;
+    let config = find_server(config_dir, cwd, server)?;
     edit_server(
         &config.source_path,
         server,
@@ -852,7 +852,7 @@ pub struct NewServer {
 
 /// Add a new server to the user or project `mcp.json`, preserving the rest
 /// of the file. Refuses names that already exist or share a namespace.
-pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<PathBuf> {
+pub fn add_server(config_dir: &Path, cwd: &Path, server: &NewServer) -> Result<PathBuf> {
     if !is_valid_server_name(&server.name) {
         bail!(
             "invalid server name \"{}\" (use letters, digits, \"_\" and \"-\")",
@@ -860,7 +860,7 @@ pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<Pat
         );
     }
     let namespace = mcp_namespace(&server.name);
-    if let Some(other) = load_config(data_dir, cwd)
+    if let Some(other) = load_config(config_dir, cwd)
         .servers
         .iter()
         .find(|other| other.name == server.name || mcp_namespace(&other.name) == namespace)
@@ -875,7 +875,7 @@ pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<Pat
         );
     }
     let path = match server.scope {
-        AddScope::User => user_config_path(data_dir),
+        AddScope::User => user_config_path(config_dir),
         AddScope::Project => project_config_path(cwd),
     };
     let text = crate::storage::read_optional(&path)?.unwrap_or_default();
@@ -980,8 +980,8 @@ pub fn add_server(data_dir: &Path, cwd: &Path, server: &NewServer) -> Result<Pat
     Ok(path)
 }
 
-pub fn find_server(data_dir: &Path, cwd: &Path, name: &str) -> Result<ServerConfig> {
-    load_config(data_dir, cwd)
+pub fn find_server(config_dir: &Path, cwd: &Path, name: &str) -> Result<ServerConfig> {
+    load_config(config_dir, cwd)
         .servers
         .into_iter()
         .find(|server| server.name == name)

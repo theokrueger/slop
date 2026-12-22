@@ -567,6 +567,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory,
             data_dir: directory,
+            config_dir: directory,
             session_id: "test",
             session_file: None,
             model: "test",
@@ -607,6 +608,7 @@ mod tests {
         let environment = ToolEnvironment {
             cwd: directory.path(),
             data_dir: directory.path(),
+            config_dir: directory.path(),
             session_id: "test",
             session_file: None,
             model: "test",
@@ -710,6 +712,7 @@ mod tests {
             let environment = ToolEnvironment {
                 cwd: directory.path(),
                 data_dir: directory.path(),
+                config_dir: directory.path(),
                 session_id: "test",
                 session_file: None,
                 model: "test",
