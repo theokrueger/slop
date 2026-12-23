@@ -19,7 +19,6 @@ pub const SUPPORTED_MIME_TYPES: [&str; 5] = [
     "image/webp",
     "image/bmp",
 ];
-const INLINE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const DEFAULT_RESIZE: ResizeOptions = ResizeOptions {
     max_width: 2000,
     max_height: 2000,
@@ -253,24 +252,14 @@ pub fn process_image(
     if options.max_width == 0 || options.max_height == 0 {
         return Err(ProcessImageError::TooLarge);
     }
-    let mut target_width = original_width;
-    let mut target_height = original_height;
-    if target_width > options.max_width {
-        target_height = ((target_height as f64 * options.max_width as f64) / target_width as f64)
-            .round() as u32;
-        target_width = options.max_width;
-    }
-    if target_height > options.max_height {
-        target_width = ((target_width as f64 * options.max_height as f64) / target_height as f64)
-            .round() as u32;
-        target_height = options.max_height;
-    }
-    target_width = target_width.max(1);
-    target_height = target_height.max(1);
-
+    // Scale both axes from the original, rounding only once. Rounding an
+    // intermediate width-constrained size can distort a height-limited image.
+    let scale = (options.max_width as f64 / original_width as f64)
+        .min(options.max_height as f64 / original_height as f64)
+        .min(1.0);
+    let mut current_width = ((original_width as f64 * scale).round() as u32).max(1);
+    let mut current_height = ((original_height as f64 * scale).round() as u32).max(1);
     let mut jpeg_allowed = None;
-    let mut current_width = target_width;
-    let mut current_height = target_height;
     loop {
         let resized;
         let candidate = if (current_width, current_height) == (original_width, original_height) {
@@ -509,7 +498,7 @@ pub fn extract_prompt_images(text: &str, cwd: &Path) -> PromptImages {
     });
     for token in tokens {
         let path_token = token.strip_prefix('@').unwrap_or(&token);
-        if path_token.is_empty() || path_token.starts_with('-') {
+        if path_token.is_empty() || token.starts_with('-') {
             continue;
         }
         let path = if let Some(rest) = path_token.strip_prefix("~/") {
@@ -604,7 +593,7 @@ fn parse_mime_list_output(text: &str) -> Option<String> {
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    for preferred in INLINE_MIME_TYPES {
+    for preferred in SUPPORTED_MIME_TYPES {
         if let Some(found) = types.iter().find(|value| {
             value
                 .split(';')
@@ -759,6 +748,25 @@ mod tests {
         assert_eq!(processed.mime_type, "image/png");
         assert!(!processed.was_resized);
         assert_eq!(BASE64.decode(&processed.data).unwrap(), bytes);
+    }
+
+    #[test]
+    fn fitting_both_limits_does_not_round_twice() {
+        let options = ResizeOptions {
+            max_width: 5,
+            max_height: 4,
+            ..ResizeOptions::default()
+        };
+        let processed = process_image(&png_fixture(6, 10), "image/png", true, options).unwrap();
+        assert_eq!((processed.width, processed.height), (2, 4));
+    }
+
+    #[test]
+    fn clipboard_prefers_convertible_bmp_over_unsupported_images() {
+        assert_eq!(
+            parse_mime_list_output("image/svg+xml\nimage/bmp").as_deref(),
+            Some("image/bmp")
+        );
     }
 
     #[test]
@@ -928,6 +936,23 @@ mod tests {
             assert_eq!(detect_mime(&png), Some("image/png"));
             assert_eq!(decode(&png).unwrap().to_rgba8(), image.to_rgba8());
         }
+    }
+
+    #[test]
+    fn explicit_image_mentions_can_start_with_a_dash() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("-shot.png"), png_fixture(2, 2)).unwrap();
+        assert!(
+            extract_prompt_images("-shot.png", directory.path())
+                .images
+                .is_empty()
+        );
+        assert_eq!(
+            extract_prompt_images("@-shot.png", directory.path())
+                .images
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -168,7 +168,7 @@ fn bash_with_detach(
 pub(crate) fn shell_command(command_text: &str, environment: &ToolEnvironment<'_>) -> Command {
     let mut command_builder = Command::new(resolve_shell());
     command_builder
-        .arg("-lc")
+        .args(["-lc", "--"])
         .arg(command_text)
         .current_dir(environment.cwd)
         .env_remove("QW_SESSION_ID")
@@ -207,6 +207,9 @@ fn run(
     mut on_output: Option<&mut dyn FnMut(&str)>,
     detach: Option<BashDetach<'_>>,
 ) -> ToolResult {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return super::error_result("Command aborted".into());
+    }
     if !environment.cwd.exists() {
         return ToolResult {
             images: Vec::new(),
@@ -229,7 +232,13 @@ fn run(
         }
     };
 
-    let (receiver, stream_count) = capture_streams(&mut child);
+    let (receiver, stream_count) = match capture_streams(&mut child) {
+        Ok(streams) => streams,
+        Err(error) => {
+            terminate_and_wait(&mut child);
+            return super::error_result(format!("bash: could not start output reader: {error}"));
+        }
+    };
     let started = Instant::now();
     let deadline = timeout.map(|timeout| started + timeout.duration);
     let mut output = OutputAccumulator::new(environment.data_dir);
@@ -238,7 +247,7 @@ fn run(
     let mut last_activity = started;
     let mut timed_out = false;
     let mut was_cancelled = false;
-    let mut killed = false;
+    let mut killed_at = None;
 
     loop {
         for _ in 0..STREAM_BATCH_SIZE {
@@ -273,8 +282,7 @@ fn run(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    terminate(&mut child);
-                    let _ = child.wait();
+                    terminate_and_wait(&mut child);
                     return ToolResult {
                         images: Vec::new(),
                         output: format!("bash: failed while waiting for command: {error}"),
@@ -286,22 +294,21 @@ fn run(
 
         let now = Instant::now();
         if exit.is_some()
-            && (streams_ended >= stream_count
-                || now.duration_since(last_activity) >= OUTPUT_IDLE_GRACE)
+            && (streams_ended >= stream_count || drain_expired(now, last_activity, killed_at))
         {
             break;
         }
 
-        if !killed {
+        if killed_at.is_none() {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 was_cancelled = true;
-                killed = true;
+                killed_at = Some(now);
                 terminate(&mut child);
             } else if let Some(deadline) = deadline
                 && now >= deadline
             {
                 timed_out = true;
-                killed = true;
+                killed_at = Some(now);
                 terminate(&mut child);
             } else if let Some(detach) = detach
                 && detach.token.requested()
@@ -367,8 +374,7 @@ fn run(
     }
 
     if exit.is_none() {
-        terminate(&mut child);
-        let _ = child.wait();
+        terminate_and_wait(&mut child);
     }
     let exit = exit.unwrap_or(ExitInfo {
         code: 1,
@@ -430,6 +436,17 @@ fn run(
     }
 }
 
+/// A descendant outside the shell's process group may still be writing after
+/// termination. Don't allow that traffic to extend a timeout or cancellation.
+pub(crate) fn drain_expired(
+    now: Instant,
+    last_activity: Instant,
+    killed_at: Option<Instant>,
+) -> bool {
+    now.duration_since(last_activity) >= OUTPUT_IDLE_GRACE
+        || killed_at.is_some_and(|at| now.duration_since(at) >= OUTPUT_IDLE_GRACE)
+}
+
 pub(crate) enum StreamMessage {
     Data(Vec<u8>),
     End,
@@ -439,22 +456,27 @@ pub(crate) enum StreamMessage {
 // command produces data faster than the supervisor can drain it.
 pub(crate) const STREAM_BATCH_SIZE: usize = 32;
 
-pub(crate) fn capture_streams(child: &mut Child) -> (Receiver<StreamMessage>, usize) {
+pub(crate) fn capture_streams(
+    child: &mut Child,
+) -> std::io::Result<(Receiver<StreamMessage>, usize)> {
     let (sender, receiver) = mpsc::sync_channel(STREAM_BATCH_SIZE);
     let mut stream_count = 0;
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, sender.clone());
+        spawn_reader(stdout, sender.clone())?;
         stream_count += 1;
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, sender.clone());
+        spawn_reader(stderr, sender.clone())?;
         stream_count += 1;
     }
-    (receiver, stream_count)
+    Ok((receiver, stream_count))
 }
 
-fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<StreamMessage>) {
-    std::thread::spawn(move || {
+fn spawn_reader(
+    mut stream: impl Read + Send + 'static,
+    sender: SyncSender<StreamMessage>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(move || {
         let mut buffer = vec![0u8; READ_BUFFER_BYTES];
         loop {
             match stream.read(&mut buffer) {
@@ -472,7 +494,13 @@ fn spawn_reader(mut stream: impl Read + Send + 'static, sender: SyncSender<Strea
             }
         }
         let _ = sender.send(StreamMessage::End);
-    });
+    })?;
+    Ok(())
+}
+
+pub(crate) fn terminate_and_wait(child: &mut Child) {
+    terminate(child);
+    let _ = child.wait();
 }
 
 fn terminate(child: &mut Child) {
@@ -592,6 +620,26 @@ mod tests {
             .unwrap()
             .strip_suffix(']')
             .unwrap()
+    }
+
+    #[test]
+    fn fresh_output_cannot_extend_a_killed_commands_drain_deadline() {
+        let killed = Instant::now();
+        let now = killed + OUTPUT_IDLE_GRACE;
+        assert!(!drain_expired(now, now, None));
+        assert!(drain_expired(now, now, Some(killed)));
+        assert!(drain_expired(now, killed, None));
+    }
+
+    #[test]
+    fn bash_treats_leading_hyphens_as_command_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = run_bash(
+            directory.path(),
+            r#"{"command":"-missing 2>/dev/null; printf ok"}"#,
+        );
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.output, "ok");
     }
 
     #[test]

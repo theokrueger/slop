@@ -206,9 +206,10 @@ impl ChatItem {
             || matches!(self, Self::System { name, .. } if name == "&")
     }
 
-    /// A textless assistant turn separates tool batches on history replay.
-    pub(crate) fn is_tool_round_boundary(&self) -> bool {
+    /// Tool round boundaries and opaque provider metadata have no display text.
+    pub(crate) fn is_replay_only(&self) -> bool {
         matches!(self, Self::Assistant(text) if text.is_empty())
+            || matches!(self, Self::Thinking(block) if block.text.trim().is_empty() && block.signature.is_some())
     }
 
     pub fn images(&self) -> &[ImageBlock] {

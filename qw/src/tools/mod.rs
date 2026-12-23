@@ -392,20 +392,31 @@ pub(crate) fn execute_batch(
                 let group = std::thread::scope(|scope| {
                     let (sender, receiver) = std::sync::mpsc::channel();
                     let handles = (start..end)
-                        .map(|index| {
-                            let sender = sender.clone();
+                        .filter_map(|index| {
+                            let worker_sender = sender.clone();
                             let context = bash_context_ref;
-                            scope.spawn(move || {
-                                let (result, elapsed) = run_one(
-                                    calls,
-                                    index,
-                                    environment,
-                                    cancelled,
-                                    on_output,
-                                    context,
-                                );
-                                let _ = sender.send((index, result, elapsed));
-                            })
+                            let worker =
+                                std::thread::Builder::new().spawn_scoped(scope, move || {
+                                    let (result, elapsed) = run_one(
+                                        calls,
+                                        index,
+                                        environment,
+                                        cancelled,
+                                        on_output,
+                                        context,
+                                    );
+                                    let _ = worker_sender.send((index, result, elapsed));
+                                });
+                            match worker {
+                                Ok(handle) => Some(handle),
+                                Err(error) => {
+                                    let result = error_result(format!(
+                                        "Could not start tool worker: {error}"
+                                    ));
+                                    let _ = sender.send((index, result, Duration::ZERO));
+                                    None
+                                }
+                            }
                         })
                         .collect::<Vec<_>>();
                     drop(sender);

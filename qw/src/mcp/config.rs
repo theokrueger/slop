@@ -1136,7 +1136,9 @@ fn set_server_tool_override_fields(
                     overrides.remove(tool);
                 }
             }
-            if overrides.is_empty() {
+            // An empty project map suppresses inherited overrides. Removing it
+            // would silently restore the global settings on the next load.
+            if overrides.is_empty() && !override_only {
                 entry.remove("toolOverrides");
             }
             Ok(())
@@ -2265,6 +2267,29 @@ mod tests {
             value["mcpServers"]["docs"]["toolOverrides"]
                 .get("get_page")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn clearing_last_inherited_tool_override_stays_cleared() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        write(
+            &user_config_path(&data),
+            r#"{"mcpServers":{"docs":{"command":"server","toolNames":{"search":"find_docs"}}}}"#,
+        );
+        write(
+            &project_config_path(&cwd),
+            r#"{"mcpServers":{"docs":{"enabled":true}}}"#,
+        );
+        set_server_tool_name(&data, &cwd, "docs", "search", None).unwrap();
+        let project = find_server(&data, &cwd, "docs").unwrap();
+        assert!(project.tool_override("search").is_none());
+        let global = find_server(&data, directory.path(), "docs").unwrap();
+        assert_eq!(
+            global.tool_override("search").unwrap().name.as_deref(),
+            Some("find_docs")
         );
     }
 

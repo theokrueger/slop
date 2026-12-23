@@ -77,7 +77,7 @@ impl CompactionBudget {
     /// Codex treats 95% of the model window as available input capacity.
     pub fn force_trigger_tokens(&self) -> u64 {
         let ceiling = self.max_window.unwrap_or(self.active_window);
-        ceiling.saturating_mul(95) / 100
+        ceiling - ceiling.div_ceil(20)
     }
 
     pub fn should_force_compact(&self, used_tokens: u64) -> bool {
@@ -344,13 +344,19 @@ pub fn serialize_conversation(items: &[ChatItem]) -> String {
                 name,
                 arguments,
                 result,
+                is_error,
                 ..
             } => {
                 let args = format_tool_arguments(arguments);
                 parts.push(format!("[Assistant tool calls]: {name}({args})"));
-                if !result.is_empty() {
+                if *is_error || !result.is_empty() {
+                    let label = if *is_error {
+                        "Tool error"
+                    } else {
+                        "Tool result"
+                    };
                     parts.push(format!(
-                        "[Tool result]: {}",
+                        "[{label}]: {}",
                         truncate_for_summary(result, MAX_SUMMARY_TOOL_RESULT_CHARS)
                     ));
                 }
@@ -402,7 +408,10 @@ pub fn file_operations(
     }
     for item in messages.iter().chain(turn_prefix) {
         let ChatItem::ToolCall {
-            name, arguments, ..
+            name,
+            arguments,
+            is_error: false,
+            ..
         } = item
         else {
             continue;
@@ -543,6 +552,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_tools_are_reported_as_errors_not_file_changes() {
+        let items = [ChatItem::ToolCall {
+            images: Vec::new(),
+            id: "call".into(),
+            name: "edit".into(),
+            arguments: r#"{"path":"missing"}"#.into(),
+            result: "not found".into(),
+            is_error: true,
+            timing: crate::chat::Timing::new(0, 0),
+        }];
+        assert!(serialize_conversation(&items).contains("[Tool error]: not found"));
+        assert!(file_operations(None, &[], &items).modified_files.is_empty());
+    }
+
+    #[test]
     fn previous_file_lists_are_preserved_and_modified_wins() {
         let previous = CompactionDetails {
             read_files: vec!["old-read".into(), "same".into()],
@@ -625,6 +649,15 @@ mod budget_tests {
         assert_eq!(clamped.active_window, 400_000);
         assert_eq!(clamped.max_window, Some(400_000));
         assert_eq!(clamped.trigger_tokens, 400_000 - RESERVE_TOKENS);
+    }
+
+    #[test]
+    fn force_threshold_scales_even_at_the_largest_window() {
+        let budget = CompactionBudget::from_window(u64::MAX).unwrap();
+        assert_eq!(
+            budget.force_trigger_tokens(),
+            (u128::from(u64::MAX) * 95 / 100) as u64
+        );
     }
 
     #[test]

@@ -62,6 +62,13 @@ fn view_image(call: &ToolCall, environment: &ToolEnvironment<'_>) -> ToolResult 
         return failure("view_image: path must not be empty");
     }
     let path = resolve_path(raw_path, environment.cwd);
+    // Opening a FIFO for MIME detection can block indefinitely without a writer.
+    if !path.is_file() {
+        return failure(format!(
+            "view_image: not a regular file: {}",
+            path.display()
+        ));
+    }
     let processed = match images::process_file(&path, true, ResizeOptions::default()) {
         Ok(processed) => processed,
         Err(error) => return failure(format!("view_image: {error}")),
@@ -154,6 +161,19 @@ mod tests {
         assert_eq!(result.images.len(), 1);
         assert_eq!(result.images[0].mime_type, "image/png");
         assert!(result.output.contains("12x8"), "{}", result.output);
+    }
+
+    #[test]
+    fn rejects_non_regular_files_before_image_detection() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = ViewImage.execute(
+            &call(json!({"path": "."})),
+            &environment(directory.path()),
+            None,
+            None,
+        );
+        assert!(result.is_error);
+        assert!(result.output.contains("not a regular file"));
     }
 
     #[test]

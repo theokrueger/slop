@@ -306,6 +306,15 @@ impl Config {
 
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text).context("invalid TOML")?;
+        // Palette lookup ignores ASCII case. Do not let map ordering
+        // silently shadow one of two conflicting language sections.
+        let mut languages = std::collections::HashSet::new();
+        for name in config.syntax.languages.keys() {
+            anyhow::ensure!(
+                languages.insert(name.to_ascii_lowercase()),
+                "duplicate syntax language (case-insensitive): {name}"
+            );
+        }
         match shell_words::split(&config.general.editor) {
             Ok(parts) if parts.first().is_some_and(|name| !name.trim().is_empty()) => {}
             Ok(_) => anyhow::bail!("editor must not be empty"),
@@ -467,6 +476,13 @@ mod tests {
         let python = config.syntax.colors_for(["python"]);
         assert_eq!(python.string, defaults.string);
         assert_eq!(python.storage, defaults.storage);
+    }
+
+    #[test]
+    fn case_insensitive_language_collisions_are_rejected() {
+        let error =
+            Config::from_toml("[syntax.languages.rust]\n[syntax.languages.Rust]\n").unwrap_err();
+        assert!(error.to_string().contains("duplicate syntax language"));
     }
 
     #[test]

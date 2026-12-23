@@ -339,7 +339,7 @@ pub fn file_context(text: &str, cursor: usize) -> Option<FileContext> {
         if quote > 0 && before.as_bytes()[quote - 1] == b'@' && is_token_start(before, quote - 1) {
             return Some(FileContext {
                 start: line_start + quote - 1,
-                query: before[quote + 1..].to_owned(),
+                query: before[quote + 1..].replace("\\\"", "\""),
                 quoted: true,
             });
         }
@@ -360,8 +360,13 @@ pub fn file_context(text: &str, cursor: usize) -> Option<FileContext> {
 
 fn find_unclosed_quote(text: &str) -> Option<usize> {
     let mut start = None;
+    let mut escaped = false;
     for (index, character) in text.char_indices() {
-        if character == '"' {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
             start = if start.is_some() { None } else { Some(index) };
         }
     }
@@ -537,9 +542,10 @@ fn file_item(scope: &SearchScope, entry: &FileEntry, context: &FileContext) -> M
     let needs_quotes = context.quoted
         || completion
             .chars()
-            .any(|character| character.is_whitespace() || is_cjk_punctuation(character));
+            .any(|character| is_path_delimiter(character) || is_separator(character));
     let value = if needs_quotes {
-        format!("@\"{completion}\"")
+        let escaped = completion.replace('"', "\\\"");
+        format!("@\"{escaped}\"")
     } else {
         format!("@{completion}")
     };
@@ -644,6 +650,7 @@ fn fd_command(program: &str, base: &Path, query: &str) -> Command {
     command
         .arg("--base-directory")
         .arg(base)
+        .arg("--ignore-case")
         .arg("--max-results")
         .arg(MAX_RESULTS.to_string())
         .arg("--type")
@@ -834,6 +841,29 @@ mod tests {
             &main.action,
             MenuAction::InsertFile { value, append_space: true, .. } if value == "@src/main.rs"
         ));
+    }
+
+    #[test]
+    fn quoted_directory_completion_round_trips_delimiters() {
+        let context = file_context("@", 1).unwrap();
+        let scope = resolve_scope(Path::new("."), "");
+        for name in ["it's", "a=b", "say \"hi\""] {
+            let entry = FileEntry {
+                path: name.into(),
+                is_dir: true,
+            };
+            let item = file_item(&scope, &entry, &context);
+            let MenuAction::InsertFile {
+                value, cursor_back, ..
+            } = item.action
+            else {
+                panic!()
+            };
+            assert_eq!(cursor_back, 1);
+            let next = file_context(&value, value.len() - cursor_back).unwrap();
+            assert_eq!(next.query, format!("{name}/"));
+            assert_eq!(shell_words::split(&value).unwrap(), [format!("@{name}/")]);
+        }
     }
 
     #[test]

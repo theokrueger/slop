@@ -250,10 +250,6 @@ impl Client {
         } else {
             params
         };
-        let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
-        if let Some(params) = params.clone() {
-            message["params"] = params;
-        }
         let mut headers = Vec::<(String, String)>::new();
         if self.stateless {
             for (name, value) in extra_headers {
@@ -337,7 +333,7 @@ impl Client {
         let mut raw_tools = Vec::new();
         let mut cursor: Option<String> = None;
         let mut cursors = HashSet::new();
-        for _ in 0..MAX_LIST_PAGES {
+        for page in 1..=MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|cursor| json!({ "cursor": cursor }));
             let result = self.request("tools/list", params, self.timeout, cancelled, true)?;
             let object = result
@@ -370,12 +366,7 @@ impl Client {
                     .to_owned();
                 raw_tools.push((name.to_owned(), description, input_schema));
             }
-            let next = object
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|cursor| !cursor.is_empty())
-                .map(str::to_owned);
-            let Some(next) = next else {
+            let Some(next) = next_tool_cursor(object, page)? else {
                 break;
             };
             if !cursors.insert(next.clone()) {
@@ -461,6 +452,20 @@ impl Client {
         }
         bail!("MCP tool {name} failed after re-listing tools")
     }
+}
+
+// Never publish or cache an incomplete catalog as a successful discovery.
+fn next_tool_cursor(object: &Map<String, Value>, page: usize) -> Result<Option<String>> {
+    let next = match object.get("nextCursor") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(next)) if next.is_empty() => return Ok(None),
+        Some(Value::String(next)) => next,
+        Some(_) => bail!("Invalid MCP tools/list result: nextCursor must be a string"),
+    };
+    if page >= MAX_LIST_PAGES {
+        bail!("MCP tools/list exceeded {MAX_LIST_PAGES} pages");
+    }
+    Ok(Some(next.clone()))
 }
 
 fn connect_once(
@@ -1043,7 +1048,10 @@ fn parse_response(message: &Value) -> Result<Value> {
             message: text.to_owned(),
         }));
     }
-    Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    message
+        .get("result")
+        .cloned()
+        .context("Invalid MCP response: missing result or error")
 }
 
 fn parse_json_rpc_error_in(body: &str) -> Option<McpRpcError> {
@@ -1255,6 +1263,11 @@ impl StdioTransport {
         let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
         if let Some(params) = params {
             message["params"] = params;
+        }
+        // A tool may have been cancelled while queued behind another call.
+        // Once written, even a request whose response we ignore can have side effects.
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("MCP request cancelled");
         }
         self.write_message(&message)
             .map_err(|error| anyhow!("{error}{}", self.stderr_suffix()))?;
@@ -1789,4 +1802,45 @@ fn truncate_error_body(body: &str) -> String {
         text.to_owned()
     };
     format!(": {snippet}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_pagination_rejects_incomplete_catalogs() {
+        let mut page = Map::new();
+        assert_eq!(next_tool_cursor(&page, MAX_LIST_PAGES).unwrap(), None);
+        page.insert("nextCursor".into(), json!("more"));
+        assert_eq!(next_tool_cursor(&page, 1).unwrap().as_deref(), Some("more"));
+        assert!(next_tool_cursor(&page, MAX_LIST_PAGES).is_err());
+        page.insert("nextCursor".into(), json!(123));
+        assert!(next_tool_cursor(&page, 1).is_err());
+    }
+
+    #[test]
+    fn response_requires_a_result_or_error() {
+        assert!(parse_response(&json!({"jsonrpc": "2.0", "id": 1})).is_err());
+        assert_eq!(
+            parse_response(&json!({"id": 1, "result": null})).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn cancelled_stdio_request_does_not_attempt_a_write() {
+        let mut transport = StdioTransport {
+            child: None,
+            stdin: None,
+            receiver: mpsc::channel().1,
+            stderr: Arc::default(),
+        };
+        let cancelled = AtomicBool::new(true);
+        let error = transport
+            .request(1, "tools/call", None, Duration::ZERO, Some(&cancelled))
+            .unwrap_err();
+        // A write attempt would have failed with "MCP connection closed" instead.
+        assert_eq!(error.to_string(), "MCP request cancelled");
+    }
 }

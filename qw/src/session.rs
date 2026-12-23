@@ -478,7 +478,7 @@ impl SessionManager {
             path.display()
         );
         let mut entries = Vec::new();
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashMap::new();
         for (index, line) in lines {
             let line_number = index + 1;
             let entry: SessionEntry = serde_json::from_str(line).with_context(|| {
@@ -493,12 +493,36 @@ impl SessionManager {
                 path.display()
             );
             anyhow::ensure!(
-                ids.insert(entry.id.clone()),
+                ids.insert(entry.id.clone(), entries.len()).is_none(),
                 "duplicate entry id in {} at line {line_number}: {}",
                 path.display(),
                 entry.id
             );
             entries.push(entry);
+        }
+        // A cycle has no root, so the tree would silently omit that entire
+        // component. Check parent chains iteratively, allowing forward refs
+        // and treating an absent parent as a root just like tree_children.
+        let mut visited_by = vec![None; entries.len()];
+        for start in 0..entries.len() {
+            let mut current = Some(start);
+            while let Some(index) = current {
+                if let Some(previous) = visited_by[index] {
+                    anyhow::ensure!(
+                        previous != start,
+                        "cyclic parent chain in {} at entry {}",
+                        path.display(),
+                        entries[index].id
+                    );
+                    break;
+                }
+                visited_by[index] = Some(start);
+                current = entries[index]
+                    .parent_id
+                    .as_ref()
+                    .and_then(|id| ids.get(id))
+                    .copied();
+            }
         }
         let cwd = if header.cwd.is_empty() || header.cwd == cwd.to_string_lossy() {
             cwd.to_owned()
@@ -540,7 +564,12 @@ impl SessionManager {
         let mut matches = sessions
             .iter()
             .filter(|session| session.id.starts_with(target));
-        let session = if let Some(exact) = sessions.iter().find(|session| session.id == target) {
+        let mut exact_matches = sessions.iter().filter(|session| session.id == target);
+        let session = if let Some(exact) = exact_matches.next() {
+            anyhow::ensure!(
+                exact_matches.next().is_none(),
+                "ambiguous session ID: {target}; use a file path"
+            );
             exact
         } else {
             let first = matches
@@ -615,9 +644,7 @@ impl SessionManager {
             if !display && !is_compaction_message(&item) {
                 continue;
             }
-            if !include_context
-                && (item.is_tool_round_boundary() || matches!(item, ChatItem::Context(_)))
-            {
+            if !include_context && (item.is_replay_only() || matches!(item, ChatItem::Context(_))) {
                 continue;
             }
             // UI system notices are never replayed. Pair the displayed
@@ -1216,12 +1243,16 @@ impl SessionManager {
             missed_cost: 0.0,
         };
         for usage in self.branch().into_iter().filter_map(|entry| entry.usage) {
-            totals.input_tokens += usage.input_tokens;
-            totals.output_tokens += usage.output_tokens;
-            totals.cache_read_tokens += usage.cache_read_tokens;
-            totals.cache_write_tokens += usage.cache_write_tokens;
+            totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
+            totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
+            totals.cache_read_tokens = totals
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            totals.cache_write_tokens = totals
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens);
             totals.cost_usd += usage.cost_usd;
-            totals.missed_tokens += usage.missed_tokens;
+            totals.missed_tokens = totals.missed_tokens.saturating_add(usage.missed_tokens);
             totals.missed_cost += usage.missed_cost;
         }
         totals
@@ -1246,7 +1277,7 @@ impl SessionManager {
         let prompt = usage.prompt_tokens();
         (prompt > 0).then_some((
             prompt,
-            usage.cache_read_tokens_last() + usage.cache_write_tokens_last() > 0,
+            usage.cache_read_tokens_last() > 0 || usage.cache_write_tokens_last() > 0,
         ))
     }
 
@@ -1320,6 +1351,15 @@ impl SessionManager {
         details: crate::compaction::CompactionDetails,
         system_prompt: Option<&str>,
     ) -> Result<()> {
+        // A background summary may finish after navigation. An absent cut
+        // would silently suppress every prior message on the new branch.
+        anyhow::ensure!(!summary.trim().is_empty(), "empty compaction summary");
+        anyhow::ensure!(
+            self.branch()
+                .iter()
+                .any(|entry| entry.id == first_kept_entry_id),
+            "compaction boundary is not on the active branch"
+        );
         let mut entry = SessionEntry::compaction(
             self.next_id(),
             self.leaf_id.clone(),
@@ -1337,6 +1377,12 @@ impl SessionManager {
     }
 
     pub fn append_usage(&mut self, usage: SessionUsage) -> Result<()> {
+        // serde_json would encode non-finite floats as null, which cannot
+        // be deserialized back into SessionUsage on the next launch.
+        anyhow::ensure!(
+            usage.cost_usd.is_finite() && usage.missed_cost.is_finite(),
+            "non-finite session cost"
+        );
         let entry = SessionEntry::usage(self.next_id(), self.leaf_id.clone(), usage);
         self.append(entry)
     }
@@ -2096,11 +2142,7 @@ fn read_info(path: &Path) -> Option<SessionInfo> {
         .entries
         .iter()
         .filter(|entry| {
-            entry.kind == "message"
-                && !entry
-                    .message
-                    .as_ref()
-                    .is_some_and(ChatItem::is_tool_round_boundary)
+            entry.kind == "message" && !entry.message.as_ref().is_some_and(ChatItem::is_replay_only)
         })
         .count();
     let first_message = manager
@@ -2219,6 +2261,45 @@ mod tests {
                 .contains("ambiguous")
         );
         assert_eq!(resolve("qw-test-abc").unwrap().id(), "qw-test-abc");
+        fs::copy(cwd.join("qw-test-abc.jsonl"), cwd.join("copy.jsonl")).unwrap();
+        assert!(
+            resolve("qw-test-abc")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+    }
+
+    #[test]
+    fn usage_is_reloadable_and_token_totals_saturate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::new(dir.path(), Some(dir.path()), true);
+        manager.append_message(message("hello")).unwrap();
+        for usage in [
+            SessionUsage {
+                cost_usd: f64::INFINITY,
+                ..Default::default()
+            },
+            SessionUsage {
+                missed_cost: f64::NAN,
+                ..Default::default()
+            },
+        ] {
+            assert!(manager.append_usage(usage).is_err());
+        }
+        for _ in 0..2 {
+            manager
+                .append_usage(SessionUsage {
+                    cache_read_tokens: u64::MAX,
+                    cache_write_tokens: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let loaded = SessionManager::open(manager.file().unwrap(), None).unwrap();
+        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(loaded.usage_totals().cache_read_tokens, u64::MAX);
+        assert_eq!(loaded.cache_baseline(), Some((u64::MAX, true)));
     }
 
     #[test]
@@ -2346,6 +2427,29 @@ mod tests {
                 .to_string()
                 .contains("duplicate entry id")
         );
+    }
+
+    #[test]
+    fn open_rejects_parent_cycles_but_allows_forward_references() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tree.jsonl");
+        let text = r#"{"type":"session","version":1,"id":"session-id","timestamp":1,"cwd":"/tmp"}
+{"type":"message","id":"a","parentId":"b","timestamp":2}
+{"type":"message","id":"b","parentId":"a","timestamp":3}"#;
+        fs::write(&path, text).unwrap();
+        assert!(
+            SessionManager::open(&path, None)
+                .unwrap_err()
+                .to_string()
+                .contains("cyclic parent")
+        );
+        fs::write(
+            &path,
+            text.replace(r#""parentId":"a""#, r#""parentId":null"#),
+        )
+        .unwrap();
+        let session = SessionManager::open(&path, None).unwrap();
+        assert_eq!(session.tree()[0].children[0].entry.id, "a");
     }
 
     #[test]
@@ -2993,6 +3097,21 @@ mod tests {
     }
 
     #[test]
+    fn stale_compaction_cannot_hide_a_different_branch() {
+        let mut manager = SessionManager::in_memory(Path::new("."));
+        manager.append_message(message("old branch")).unwrap();
+        let old = manager.leaf_id.clone().unwrap();
+        manager.reset_leaf();
+        manager.append_message(message("new branch")).unwrap();
+        assert!(
+            manager
+                .append_compaction("old summary", &old, 1, Default::default(), None)
+                .is_err()
+        );
+        assert_eq!(manager.context_items(), [message("new branch")]);
+    }
+
+    #[test]
     fn compaction_prompt_snapshot_is_model_scoped() {
         let directory = tempfile::tempdir().unwrap();
         let mut manager = SessionManager::in_memory(directory.path());
@@ -3005,10 +3124,11 @@ mod tests {
         manager
             .append_message(ChatItem::Assistant("reply".into()))
             .unwrap();
+        let boundary = manager.leaf_id.clone().unwrap();
         manager
             .append_compaction(
                 "summary",
-                "missing",
+                &boundary,
                 10,
                 crate::compaction::CompactionDetails::default(),
                 Some("snapshot"),

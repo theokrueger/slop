@@ -400,12 +400,16 @@ fn forget_server(name: &str) {
     drop(removed);
 }
 
-fn forget_key(key: &str) {
-    let removed = {
-        let mut manager = lock(manager());
-        manager.slots.remove(key)
-    };
-    drop(removed);
+fn forget_slot(key: &str, slot: &Arc<ServerSlot>) {
+    let mut manager = lock(manager());
+    // A reconnect may have replaced this slot while the failed call was in flight.
+    if manager
+        .slots
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, slot))
+    {
+        manager.slots.remove(key);
+    }
 }
 
 /// Connect every enabled server in the background. Errors stay recorded on
@@ -975,9 +979,8 @@ pub(crate) fn execute_declared_tool(
                     is_error: true,
                 }
             } else {
-                let key = server_key(&server, environment.cwd);
                 // A dropped or timed-out connection is reconnected on a later turn.
-                forget_key(&key);
+                forget_slot(&tool.server_key, &slot);
                 ToolResult {
                     images: Vec::new(),
                     output: format!("MCP tool {exposed_name} failed: {error:#}"),
@@ -1657,7 +1660,12 @@ for line in sys.stdin:
                 .iter()
                 .any(|spec| spec.name == "mcp__late_start__echo_text")
         );
-        forget_key(&key);
+        // A late error on the original slot must not evict the replacement.
+        let replacement = lookup_slot(&key).unwrap();
+        forget_slot(&key, &slot);
+        assert!(Arc::ptr_eq(&lookup_slot(&key).unwrap(), &replacement));
+        forget_slot(&key, &replacement);
+        assert!(lookup_slot(&key).is_none());
     }
 
     #[test]
@@ -2013,7 +2021,8 @@ server.serve_forever()
                 .contains(&"tools".to_owned())
         );
         let server = find_server(&data_dir, &cwd, "stateless").unwrap();
-        forget_key(&server_key(&server, &cwd));
+        let key = server_key(&server, &cwd);
+        forget_slot(&key, &lookup_slot(&key).unwrap());
         let cached_specs = tool_specs(&data_dir, &data_dir, &cwd);
         assert!(
             cached_specs

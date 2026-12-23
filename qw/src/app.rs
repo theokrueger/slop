@@ -884,7 +884,7 @@ impl App {
             self.follow_bottom();
             if paused_for_compaction {
                 if !self.start_compaction_with_resume(false, true) {
-                    self.dispatch_prompt("");
+                    self.run_prompt("");
                 }
             } else {
                 self.maybe_compact();
@@ -2128,7 +2128,7 @@ impl App {
         self.status.state = SessionState::Done;
         self.chat_scroll.scroll_to_bottom();
         if std::mem::take(&mut self.resume_after_compaction) {
-            self.dispatch_prompt("");
+            self.run_prompt("");
         }
     }
 
@@ -4961,6 +4961,15 @@ impl App {
     }
 
     fn dispatch_prompt(&mut self, prompt: &str) {
+        self.goal_pending_eval = false;
+        self.goal_pending_continuation = None;
+        self.goal_last_turn_used_tools = false;
+        self.run_prompt(prompt);
+    }
+
+    // Resuming after forced compaction replaces the worker, not the turn.
+    // Keep both tool-use evidence and goals queued during the interrupted turn.
+    fn run_prompt(&mut self, prompt: &str) {
         // Configured defaults and models inherited by /new or /clear did not
         // pass through the picker. Bind them to this branch before first use.
         if self.current_model.is_some() && self.session.model().is_none() {
@@ -4973,9 +4982,6 @@ impl App {
         self.subagent_wake_suppressed = false;
         self.chat_scroll.scroll_to_bottom();
         self.tps.start_message();
-        self.goal_pending_eval = false;
-        self.goal_pending_continuation = None;
-        self.goal_last_turn_used_tools = false;
         self.status.state = SessionState::Working;
         let model = self.current_model.clone();
         let session_id = self.session.id().to_owned();
@@ -5390,6 +5396,7 @@ fn unquote(value: &str) -> String {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.harness.cancel();
         self.subagents.shutdown();
     }
 }
@@ -6829,6 +6836,24 @@ mod tests {
         push(StreamUpdate::Text("answer".into()));
         app.poll_harness();
         assert_eq!(app.status.state, SessionState::Working);
+    }
+
+    #[test]
+    fn resuming_a_compacted_turn_preserves_goal_state() {
+        let mut app = goal_test_app();
+        app.dispatch_prompt("unrelated turn");
+        app.goal_last_turn_used_tools = true;
+        app.set_goal("queued objective");
+        app.harness.cancel();
+        app.run_prompt("");
+        assert!(app.goal_last_turn_used_tools);
+        app.harness.cancel();
+        app.poll_goal();
+        assert!(app.harness.is_running());
+        assert!(!app.goal_last_turn_used_tools);
+        assert!(
+            matches!(app.chat.last(), Some(ChatItem::Context(text)) if text.contains("queued objective"))
+        );
     }
 
     #[test]

@@ -278,10 +278,7 @@ fn is_hidden(entry: &SessionEntry, show_tools: bool) -> bool {
     ) || matches!(
         entry.message,
         Some(ChatItem::Thinking(_) | ChatItem::Context(_))
-    ) || entry
-        .message
-        .as_ref()
-        .is_some_and(ChatItem::is_tool_round_boundary)
+    ) || entry.message.as_ref().is_some_and(ChatItem::is_replay_only)
         || (!show_tools && matches!(entry.message, Some(ChatItem::ToolCall { .. })))
 }
 

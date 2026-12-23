@@ -94,6 +94,7 @@ fn main() -> Result<()> {
     }
     app.warm_mcp_connections();
     let result = qw::runtime::run(&mut app, &theme, &config.general.editor);
+    drop(app); // Cancel workers before tearing down their MCP connections.
     qw::mcp::shutdown();
     result
 }

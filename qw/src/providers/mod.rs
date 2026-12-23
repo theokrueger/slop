@@ -596,10 +596,41 @@ pub fn complete_with_options(
         .context("failed to read provider response")?;
     let value: serde_json::Value =
         serde_json::from_str(&text).context("provider returned invalid JSON")?;
-    let mut text = parse_response_value(&api, &value)?;
-    let thinking = parse_thinking(&api, &value);
-    let thinking_signature = parse_thinking_signature(&api, &value, &thinking);
-    let tool_calls = parse_tool_calls(&api, &value);
+    parse_completion(&api, &value)
+}
+
+fn parse_completion(api: &str, value: &serde_json::Value) -> Result<Completion> {
+    check_stream_error(value)?;
+    let tool_calls = parse_tool_calls(api, value);
+    let incomplete = match api {
+        "chat-completions" => {
+            chat_finish_reason(&value["choices"][0])?.filter(|reason| *reason == "length")
+        }
+        "messages" => message_stop_reason(value)?,
+        "generate-content" => gemini_finish_reason(value)?,
+        "responses" => {
+            if let Some(status) = value["status"]
+                .as_str()
+                .filter(|status| *status != "completed")
+            {
+                let reason = value["incomplete_details"]["reason"]
+                    .as_str()
+                    .unwrap_or(status);
+                anyhow::bail!("provider response {status}: {reason}");
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(reason) = incomplete {
+        anyhow::ensure!(
+            tool_calls.is_empty(),
+            "provider stopped with {reason} during tool calls"
+        );
+    }
+    let mut text = parse_response_value(api, value)?;
+    let thinking = parse_thinking(api, value);
+    let thinking_signature = parse_thinking_signature(api, value);
     if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
         text = thinking.clone();
     }
@@ -607,7 +638,7 @@ pub fn complete_with_options(
         !text.trim().is_empty() || !tool_calls.is_empty(),
         "provider returned an empty response"
     );
-    let usage = parse_usage(&api, &value);
+    let usage = parse_usage(api, value);
     Ok(Completion {
         text,
         thinking,
@@ -734,6 +765,35 @@ pub fn complete_streaming_with_options(
     }
 }
 
+// A malformed delta can change the meaning of a tool call even if the remaining
+// arguments are valid JSON. Never skip it and return a successful completion.
+// SSE allows JSON to span multiple data lines separated by newlines.
+fn stream_json(reader: &mut impl BufRead, data: &str) -> Result<serde_json::Value> {
+    let mut payload = std::borrow::Cow::Borrowed(data);
+    let mut line = String::new();
+    loop {
+        match serde_json::from_str(&payload) {
+            Ok(value) => return Ok(value),
+            Err(error) if error.is_eof() => loop {
+                line.clear();
+                reader
+                    .read_line(&mut line)
+                    .context("failed to read stream")?;
+                let line = line.trim_end();
+                if line.is_empty() {
+                    return Err(error).context("incomplete JSON in provider stream");
+                }
+                if let Some(next) = line.strip_prefix("data:") {
+                    payload.to_mut().push('\n');
+                    payload.to_mut().push_str(next);
+                    break;
+                }
+            },
+            Err(error) => return Err(error).context("invalid JSON in provider stream"),
+        }
+    }
+}
+
 fn stream_chat_completions(
     reader: impl std::io::Read,
     mut on_event: impl FnMut(StreamEvent),
@@ -771,9 +831,10 @@ fn stream_chat_completions(
             saw_terminal = true;
             break;
         }
-        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+        if data.is_empty() {
             continue;
-        };
+        }
+        let chunk = stream_json(&mut reader, data)?;
         check_stream_error(&chunk)?;
         if chunk["usage"].is_object() {
             usage = parse_usage("chat-completions", &chunk);
@@ -839,32 +900,11 @@ fn stream_chat_completions(
         }
     }
     if !saw_data && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-        check_stream_error(&value)?;
-        let mut text = parse_response_value("chat-completions", &value)?;
-        let thinking = parse_thinking("chat-completions", &value);
-        let thinking_signature = parse_thinking_signature("chat-completions", &value, &thinking);
-        let tool_calls = parse_tool_calls("chat-completions", &value);
-        anyhow::ensure!(
-            chat_finish_reason(&value["choices"][0])? != Some("length") || tool_calls.is_empty(),
-            "provider stream stopped with finish_reason: length during tool calls"
-        );
-        if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
-            text = thinking.clone();
+        let completion = parse_completion("chat-completions", &value)?;
+        if !completion.text.is_empty() {
+            on_event(StreamEvent::Text(completion.text.clone()));
         }
-        if !text.is_empty() {
-            on_event(StreamEvent::Text(text.clone()));
-        }
-        anyhow::ensure!(
-            !text.trim().is_empty() || !tool_calls.is_empty(),
-            "provider returned an empty response"
-        );
-        return Ok(Completion {
-            text,
-            thinking,
-            thinking_signature,
-            usage: parse_usage("chat-completions", &value),
-            tool_calls,
-        });
+        return Ok(completion);
     }
     anyhow::ensure!(
         saw_terminal,
@@ -875,6 +915,28 @@ fn stream_chat_completions(
         "provider stream stopped with finish_reason: length during tool calls"
     );
     finish_stream_completion(text, thinking, thinking_signature, usage, tools)
+}
+
+// Incomplete text can still be displayed, but never dispatch a partial tool turn.
+fn message_stop_reason(delta: &serde_json::Value) -> Result<Option<&str>> {
+    match delta["stop_reason"].as_str() {
+        None | Some("" | "end_turn" | "stop_sequence" | "tool_use") => Ok(None),
+        reason @ Some("max_tokens" | "model_context_window_exceeded" | "pause_turn") => Ok(reason),
+        Some(reason) => anyhow::bail!("provider stopped with stop_reason: {reason}"),
+    }
+}
+
+fn gemini_finish_reason(event: &serde_json::Value) -> Result<Option<&str>> {
+    if let Some(reason) = event["promptFeedback"]["blockReason"].as_str()
+        && !matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED")
+    {
+        anyhow::bail!("provider blocked the prompt: {reason}");
+    }
+    match event["candidates"][0]["finishReason"].as_str() {
+        None | Some("" | "STOP") => Ok(None),
+        reason @ Some("MAX_TOKENS" | "CONTINUATION") => Ok(reason),
+        Some(reason) => anyhow::bail!("provider stopped with finishReason: {reason}"),
+    }
 }
 
 fn chat_finish_reason(choice: &serde_json::Value) -> Result<Option<&str>> {
@@ -1070,6 +1132,47 @@ fn request_body(
     Ok(body)
 }
 
+// Gemini signs individual parts, including calls with no visible thought text.
+// Keep the legacy plain thought signature format for existing conversations.
+#[derive(Default, Serialize, Deserialize)]
+struct GeminiSignatures {
+    thought: Option<String>,
+    text: Option<String>,
+    calls: BTreeMap<usize, String>,
+}
+
+impl GeminiSignatures {
+    fn capture(&mut self, part: &serde_json::Value, call_index: usize) {
+        let Some(signature) = part["thoughtSignature"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if part["functionCall"].is_object() {
+            self.calls.insert(call_index, signature.to_owned());
+        } else if part["thought"] == true {
+            self.thought = Some(signature.to_owned());
+        } else {
+            self.text = Some(signature.to_owned());
+        }
+    }
+
+    fn encode(self) -> Option<String> {
+        if self.calls.is_empty() && self.text.is_none() {
+            return self.thought;
+        }
+        Some(format!("gemini:{}", serde_json::to_string(&self).ok()?))
+    }
+
+    fn decode(signature: Option<&str>) -> Self {
+        if let Some(json) = signature.and_then(|s| s.strip_prefix("gemini:")) {
+            return serde_json::from_str(json).unwrap_or_default();
+        }
+        Self {
+            thought: signature.filter(|s| !s.is_empty()).map(str::to_owned),
+            ..Self::default()
+        }
+    }
+}
+
 fn generate_content_messages_json(
     messages: &[ChatMessage],
     model: &ModelChoice,
@@ -1129,16 +1232,13 @@ fn generate_content_messages_json(
         }
 
         let mut parts = Vec::new();
+        let signatures = GeminiSignatures::decode(message.thinking_signature.as_deref());
         if message.role == "assistant" && !message.thinking.trim().is_empty() {
             let mut part = serde_json::json!({
                 "thought": true,
                 "text": message.thinking,
             });
-            if let Some(signature) = message
-                .thinking_signature
-                .as_deref()
-                .filter(|signature| !signature.is_empty())
-            {
+            if let Some(signature) = signatures.thought {
                 part["thoughtSignature"] = serde_json::json!(signature);
             }
             parts.push(part);
@@ -1152,9 +1252,13 @@ fn generate_content_messages_json(
                 parts.push(inline_data_part(image));
             }
         } else if !message.content.is_empty() || message.tool_calls.is_empty() {
-            parts.push(serde_json::json!({ "text": message.content }));
+            let mut part = serde_json::json!({ "text": message.content });
+            if let Some(signature) = signatures.text {
+                part["thoughtSignature"] = serde_json::json!(signature);
+            }
+            parts.push(part);
         }
-        for call in &message.tool_calls {
+        for (call_index, call) in message.tool_calls.iter().enumerate() {
             tool_names
                 .entry(call.id.clone())
                 .or_default()
@@ -1168,7 +1272,11 @@ fn generate_content_messages_json(
             if !call.id.is_empty() {
                 function_call["id"] = serde_json::json!(call.id);
             }
-            parts.push(serde_json::json!({ "functionCall": function_call }));
+            let mut part = serde_json::json!({ "functionCall": function_call });
+            if let Some(signature) = signatures.calls.get(&call_index) {
+                part["thoughtSignature"] = serde_json::json!(signature);
+            }
+            parts.push(part);
         }
         output.push(serde_json::json!({
             "role": if message.role == "assistant" { "model" } else { "user" },
@@ -1714,9 +1822,13 @@ fn stream_messages(
         let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim_start) else {
             continue;
         };
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+        if data == "[DONE]" {
+            break;
+        }
+        if data.is_empty() {
             continue;
-        };
+        }
+        let event = stream_json(&mut reader, data)?;
         check_stream_error(&event)?;
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
@@ -1803,16 +1915,8 @@ fn stream_messages(
             }
             "message_delta" => {
                 usage.output_tokens = event["usage"]["output_tokens"].as_u64().unwrap_or(0);
-                match event["delta"]["stop_reason"].as_str() {
-                    None | Some("" | "end_turn" | "stop_sequence" | "tool_use") => {}
-                    Some(
-                        reason @ ("max_tokens" | "model_context_window_exceeded" | "pause_turn"),
-                    ) => {
-                        incomplete_reason = Some(reason.to_owned());
-                    }
-                    Some(reason) => {
-                        anyhow::bail!("provider stream stopped with stop_reason: {reason}");
-                    }
+                if let Some(reason) = message_stop_reason(&event["delta"])? {
+                    incomplete_reason = Some(reason.to_owned());
                 }
             }
             "message_stop" => saw_message_stop = true,
@@ -1874,9 +1978,10 @@ fn stream_responses(
         if data == "[DONE]" {
             break;
         }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+        if data.is_empty() {
             continue;
-        };
+        }
+        let event = stream_json(&mut reader, data)?;
         check_stream_error(&event)?;
         // Some Responses gateways put usage on the event instead of the
         // nested response, or follow response.completed with a bare done.
@@ -1969,12 +2074,13 @@ fn stream_responses(
                         tools = final_tools;
                     }
                 }
-                if text.is_empty() {
-                    let final_text = parse_response_value("responses", response)?;
-                    if !final_text.is_empty() {
-                        text.push_str(&final_text);
-                        on_event(StreamEvent::Text(final_text));
-                    }
+                let final_text = parse_response_value("responses", response)?;
+                if let Some(suffix) = final_text
+                    .strip_prefix(text.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    text.push_str(suffix);
+                    on_event(StreamEvent::Text(suffix.to_owned()));
                 }
                 if thinking.is_empty() {
                     let final_thinking = parse_thinking("responses", response);
@@ -1983,8 +2089,14 @@ fn stream_responses(
                         on_event(StreamEvent::Thinking(final_thinking));
                     }
                 }
-                if thinking_signature.is_none() {
-                    thinking_signature = parse_thinking_signature("responses", response, &thinking);
+                // The added event often has only an ID. Prefer the final encrypted item.
+                if let Some(item) = response_reasoning_item(response)
+                    && (thinking_signature.is_none()
+                        || item["encrypted_content"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty()))
+                {
+                    thinking_signature = Some(item.to_string());
                 }
             }
             _ => {}
@@ -2006,7 +2118,7 @@ fn stream_generate_content(
     let mut incomplete_reason = None;
     let mut text = String::new();
     let mut thinking = String::new();
-    let mut thinking_signature: Option<String> = None;
+    let mut signatures = GeminiSignatures::default();
     let mut usage = Usage::default();
     let mut tools = BTreeMap::<usize, ToolCallBuilder>::new();
     loop {
@@ -2024,28 +2136,21 @@ fn stream_generate_content(
         if data == "[DONE]" {
             break;
         }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+        if data.is_empty() {
             continue;
-        };
+        }
+        let event = stream_json(&mut reader, data)?;
         check_stream_error(&event)?;
-        if let Some(reason) = event["promptFeedback"]["blockReason"].as_str()
-            && !matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED")
-        {
-            anyhow::bail!("provider blocked the prompt: {reason}");
+        if let Some(reason) = gemini_finish_reason(&event)? {
+            incomplete_reason = Some(reason.to_owned());
         }
         if event["usageMetadata"].is_object() {
             usage = parse_usage("generate-content", &event);
         }
         let candidate = &event["candidates"][0];
-        match candidate["finishReason"].as_str() {
-            None | Some("" | "STOP") => {}
-            Some(reason @ ("MAX_TOKENS" | "CONTINUATION")) => {
-                incomplete_reason = Some(reason.to_owned());
-            }
-            Some(reason) => anyhow::bail!("provider stream stopped with finishReason: {reason}"),
-        }
         if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
+                signatures.capture(part, tools.len());
                 if part["functionCall"].is_object() {
                     for call in parse_tool_calls(
                         "generate-content",
@@ -2068,11 +2173,6 @@ fn stream_generate_content(
                     continue;
                 }
                 if part["thought"].as_bool().unwrap_or(false) {
-                    if let Some(signature) = part["thoughtSignature"].as_str()
-                        && !signature.is_empty()
-                    {
-                        thinking_signature = Some(signature.to_owned());
-                    }
                     thinking.push_str(piece);
                     on_event(StreamEvent::Thinking(piece.to_owned()));
                 } else {
@@ -2089,7 +2189,7 @@ fn stream_generate_content(
             "provider stream stopped with finishReason: {reason} during tool calls"
         );
     }
-    finish_stream_completion(text, thinking, thinking_signature, usage, tools)
+    finish_stream_completion(text, thinking, signatures.encode(), usage, tools)
 }
 
 fn finish_stream_completion(
@@ -2220,14 +2320,14 @@ fn parse_thinking(api: &str, value: &serde_json::Value) -> String {
     }
 }
 
-fn parse_thinking_signature(
-    api: &str,
-    value: &serde_json::Value,
-    thinking: &str,
-) -> Option<String> {
-    if thinking.trim().is_empty() {
-        return None;
-    }
+fn response_reasoning_item(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    value["output"]
+        .as_array()?
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+}
+
+fn parse_thinking_signature(api: &str, value: &serde_json::Value) -> Option<String> {
     match api {
         "messages" => value["content"].as_array().and_then(|blocks| {
             blocks
@@ -2254,20 +2354,19 @@ fn parse_thinking_signature(
             }
             None
         }
-        "responses" => value["output"].as_array().and_then(|items| {
-            items
-                .iter()
-                .find(|item| item["type"] == "reasoning")
-                .map(serde_json::Value::to_string)
-        }),
+        "responses" => response_reasoning_item(value).map(serde_json::Value::to_string),
         "generate-content" => value["candidates"][0]["content"]["parts"]
             .as_array()
             .and_then(|parts| {
-                parts
-                    .iter()
-                    .find_map(|part| part["thoughtSignature"].as_str())
-                    .filter(|signature| !signature.is_empty())
-                    .map(str::to_owned)
+                let mut signatures = GeminiSignatures::default();
+                let mut call_index = 0;
+                for part in parts {
+                    signatures.capture(part, call_index);
+                    if part["functionCall"].is_object() {
+                        call_index += 1;
+                    }
+                }
+                signatures.encode()
             }),
         _ => None,
     }
@@ -3523,7 +3622,7 @@ mod tests {
             "choices": [{ "message": { "reasoning_content": "plan" } }],
         });
         assert_eq!(
-            parse_thinking_signature("chat-completions", &value, "plan").as_deref(),
+            parse_thinking_signature("chat-completions", &value).as_deref(),
             Some("reasoning_content")
         );
     }
@@ -3549,7 +3648,7 @@ mod tests {
             } }],
         });
         assert_eq!(parse_thinking("chat-completions", &value), "plan");
-        let signature = parse_thinking_signature("chat-completions", &value, "plan").unwrap();
+        let signature = parse_thinking_signature("chat-completions", &value).unwrap();
         let message = ChatMessage::assistant_with_thinking("answer", "plan", Some(signature));
         let body = request_body(
             "chat-completions",
@@ -3597,6 +3696,107 @@ mod tests {
             .iter()
             .map(|payload| format!("data: {payload}\n\n"))
             .collect()
+    }
+
+    #[test]
+    fn malformed_stream_events_do_not_silently_change_tool_calls() {
+        let stream = sse_data(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"read"}}]}}]}"#,
+            r#"{"choices": "#,
+            "[DONE]",
+        ]);
+        let error = stream_chat_completions(stream.as_bytes(), |_| {}).unwrap_err();
+        assert!(error.to_string().contains("incomplete JSON"));
+        let multiline = "data: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        assert_eq!(
+            stream_chat_completions(multiline.as_bytes(), |_| {})
+                .unwrap()
+                .text,
+            "ok"
+        );
+    }
+
+    #[test]
+    fn nonstream_rejects_failed_or_truncated_tool_turns() {
+        for (api, payload, expected) in [
+            (
+                "chat-completions",
+                r#"{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"function":{"name":"read"}}]}}]}"#,
+                "length",
+            ),
+            (
+                "messages",
+                r#"{"content":[{"type":"tool_use","name":"read"}],"stop_reason":"max_tokens"}"#,
+                "max_tokens",
+            ),
+            (
+                "responses",
+                r#"{"output":[{"type":"function_call","name":"read"}],"status":"incomplete"}"#,
+                "incomplete",
+            ),
+            (
+                "generate-content",
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"}}]},"finishReason":"MAX_TOKENS"}]}"#,
+                "MAX_TOKENS",
+            ),
+            (
+                "messages",
+                r#"{"error":{"message":"overloaded"}}"#,
+                "overloaded",
+            ),
+        ] {
+            let error = parse_completion(api, &serde_json::from_str(payload).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn gemini_replays_signatures_on_the_correct_parallel_calls_without_thought_text() {
+        let payload = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"},"thoughtSignature":"one"},{"functionCall":{"name":"list"}},{"functionCall":{"name":"read"},"thoughtSignature":"three"}]}}]}"#;
+        let stream = sse_data(&[payload]);
+        for completion in [
+            stream_generate_content(stream.as_bytes(), |_| {}).unwrap(),
+            parse_completion("generate-content", &serde_json::from_str(payload).unwrap()).unwrap(),
+        ] {
+            let message = ChatMessage::assistant_tools_with_thinking(
+                completion.text,
+                completion.thinking,
+                completion.thinking_signature,
+                completion.tool_calls,
+            );
+            let output =
+                generate_content_messages_json(&[message], &test_model("generate-content"));
+            let parts = &output[0]["parts"];
+            assert_eq!(parts[0]["thoughtSignature"], "one");
+            assert!(parts[1].get("thoughtSignature").is_none());
+            assert_eq!(parts[2]["thoughtSignature"], "three");
+        }
+    }
+
+    #[test]
+    fn responses_snapshot_completes_text_and_preserves_encrypted_reasoning_without_summary() {
+        let snapshot = serde_json::json!({"output_text":"hello", "output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]}]});
+        let stream = sse_data(&[
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hel"}"#,
+            &serde_json::json!({"type":"response.completed","response":snapshot}).to_string(),
+        ]);
+        let mut events = Vec::new();
+        let streamed = stream_responses(stream.as_bytes(), |event| events.push(event)).unwrap();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::Text("hel".into()),
+                StreamEvent::Text("lo".into())
+            ]
+        );
+        for completion in [streamed, parse_completion("responses", &snapshot).unwrap()] {
+            assert_eq!(completion.text, "hello");
+            assert_eq!(
+                completion.thinking_signature,
+                Some(snapshot["output"][0].to_string())
+            );
+        }
     }
 
     #[test]

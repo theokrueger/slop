@@ -20,7 +20,7 @@ fn markdown_lines_with_breaks(
 ) -> Vec<Line<'static>> {
     let mut renderer = Renderer::new(theme, preserve_softbreaks);
     let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH);
     for event in Parser::new_ext(text, options) {
         renderer.event(event);
     }
@@ -184,8 +184,10 @@ impl<'a> Renderer<'a> {
                     }
                     _ => "- ".to_owned(),
                 };
-                self.prefix = format!("{}{marker}", "  ".repeat(depth));
-                self.continuation_prefix = " ".repeat(self.prefix.width());
+                let quote = self.quote_prefix();
+                let indent = "  ".repeat(depth);
+                self.prefix = format!("{quote}{indent}{marker}");
+                self.continuation_prefix = format!("{quote}{indent}{}", " ".repeat(marker.width()));
                 self.prefix_style = Style::default().fg(self.theme.accent);
             }
             Tag::BlockQuote(_) => {
@@ -247,8 +249,9 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Item => {
                 self.finish_line();
-                self.prefix.clear();
-                self.continuation_prefix.clear();
+                self.prefix = self.quote_prefix();
+                self.continuation_prefix = self.prefix.clone();
+                self.prefix_style = self.style;
             }
             TagEnd::BlockQuote(_) => {
                 self.finish_line();
@@ -441,6 +444,39 @@ mod tests {
     }
 
     #[test]
+    fn quoted_lists_keep_the_quote_on_continuation_lines() {
+        let (_, lines) = render("> - first  \n>   second\n> - third");
+        assert_eq!(
+            lines.iter().map(text).collect::<Vec<_>>(),
+            ["| - first", "|   second", "| - third", ""]
+        );
+    }
+
+    #[test]
+    fn strikethrough_is_limited_to_marked_text() {
+        let (_, lines) = render("~~old~~ new");
+        assert_eq!(text(&lines[0]), "old new");
+        assert!(
+            lines[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::CROSSED_OUT)
+        );
+        assert!(
+            !lines[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::CROSSED_OUT)
+        );
+    }
+
+    #[test]
+    fn header_only_table_keeps_its_separator() {
+        let (_, lines) = render("| Name |\n|:-----|");
+        assert_eq!(text(&lines[1]), "| :--- |");
+    }
+
+    #[test]
     fn short_table_columns_fit_their_alignment_markers() {
         let (_, lines) = render("| A | B | C |\n|:---|:---:|---:|\n| 1 | 2 | 3 |");
         assert_eq!(text(&lines[1]), "| :- | :-: | -: |");
@@ -608,14 +644,14 @@ impl Table {
         }
 
         let mut output = Vec::new();
-        for (row_index, row) in self.rows.iter().enumerate() {
+        for row in &self.rows {
             output.push(render_table_row(
                 &row.cells,
                 &widths,
                 &self.alignments,
                 row.header,
             ));
-            if row.header && row_index + 1 < self.rows.len() {
+            if row.header {
                 output.push(render_table_separator(&widths, &self.alignments));
             }
         }

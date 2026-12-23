@@ -86,18 +86,24 @@ impl TpsMeter {
 
     /// Current rate in tokens per second, pruned to the rolling window.
     pub fn rate(&mut self, now: Instant) -> f64 {
-        self.prune(now);
-        let total: f64 = self.events.iter().map(|event| event.tokens).sum();
+        // Worker events can arrive after newer parent events. Neither expiry
+        // nor the measuring interval can rely on insertion order.
+        let mut oldest = now;
+        let mut total = 0.0;
+        self.events.retain(|event| {
+            if now.saturating_duration_since(event.at) >= WINDOW {
+                return false;
+            }
+            oldest = oldest.min(event.at);
+            total += event.tokens;
+            true
+        });
         if total <= 0.0 {
             return 0.0;
         }
         // Divide by the span the window actually covers so a fresh response
         // shows its real rate instead of being diluted by idle time before it.
-        let span = self
-            .events
-            .first()
-            .map_or(WINDOW, |event| now.saturating_duration_since(event.at))
-            .max(MIN_SPAN);
+        let span = now.saturating_duration_since(oldest).max(MIN_SPAN);
         (total / span.as_secs_f64()).max(0.0)
     }
 
@@ -119,17 +125,6 @@ impl TpsMeter {
                 tokens: current - self.recorded,
             });
             self.recorded = current;
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        let cut = self
-            .events
-            .iter()
-            .position(|event| now.saturating_duration_since(event.at) < WINDOW)
-            .unwrap_or(self.events.len());
-        if cut > 0 {
-            self.events.drain(..cut);
         }
     }
 }
@@ -204,6 +199,16 @@ mod tests {
         // Once the entry reaches the five-second window it is pruned.
         assert_eq!(meter.rate(start + WINDOW), 0.0);
         assert!(!meter.has_events());
+    }
+
+    #[test]
+    fn delayed_worker_events_use_their_actual_timestamps() {
+        let start = Instant::now();
+        let mut meter = TpsMeter::default();
+        meter.push_chars("abcd", start + Duration::from_secs(4));
+        meter.record_tokens(9.0, start);
+        assert_eq!(meter.rate(start + Duration::from_secs(4)), 2.5);
+        assert_eq!(meter.rate(start + WINDOW), 1.0);
     }
 
     #[test]

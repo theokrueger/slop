@@ -667,7 +667,7 @@ impl SubagentHub {
             request.thinking_level.as_deref(),
             &surface.thinking_level,
         )?;
-        let history = if request.fork_history {
+        let mut history = if request.fork_history {
             let same_model =
                 model.provider == surface.model.provider && model.id == surface.model.id;
             fork_conversation(environment.conversation, same_model)
@@ -691,9 +691,13 @@ impl SubagentHub {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let agent_id = format!("agent-{}", state.next_agent_id);
-        state.next_agent_id = state.next_agent_id.saturating_add(1);
-        let mut initial_conversation = history.clone();
-        initial_conversation.push(ChatMessage::user(message.to_owned()));
+        state.next_agent_id = state
+            .next_agent_id
+            .checked_add(1)
+            .ok_or("Agent ID space exhausted")?;
+        // A message may arrive before the worker takes the lock. It must
+        // follow the original assignment, just as in the saved transcript.
+        history.push(ChatMessage::user(message.to_owned()));
         let record = AgentRecord {
             id: agent_id,
             path: path.clone(),
@@ -708,7 +712,7 @@ impl SubagentHub {
             data_dir: environment.data_dir.to_owned(),
             config_dir: environment.config_dir.to_owned(),
             session_id: environment.session_id.to_owned(),
-            conversation: initial_conversation,
+            conversation: history.clone(),
             turns: 0,
             elapsed: Duration::ZERO,
             active_since: Some(Instant::now()),
@@ -720,22 +724,20 @@ impl SubagentHub {
         };
         state.agents.push(record);
         state.mailboxes.insert(path.clone(), Mailbox::default());
-        if let Some(record) = state.agents.last() {
-            self.write_transcript_for(record);
-        }
-        self.persist_manifest_locked(&state);
         let hub = self.clone();
         let thread_path = path.clone();
-        let initial_task = message.to_owned();
         let result = std::thread::Builder::new()
             .name(format!("qw-{}", thread_path.replace('/', "-")))
             .spawn(move || {
-                hub.run_worker_thread(thread_path, history, InitialInput::Plain(initial_task));
+                hub.run_worker_thread(thread_path, history);
             });
         if let Err(error) = result {
             state.agents.retain(|record| record.path != path);
             state.mailboxes.remove(&path);
             return Err(format!("could not start subagent: {error}"));
+        }
+        if let Some(record) = state.agents.last() {
+            self.write_transcript_for(record);
         }
         self.persist_manifest_locked(&state);
         drop(state);
@@ -1066,17 +1068,8 @@ impl SubagentHub {
         }
     }
 
-    fn run_worker_thread(&self, path: String, history: Vec<ChatMessage>, initial: InitialInput) {
-        let mut history = history;
-        let mut initial = Some(initial);
-        loop {
-            let Some((task, cancel)) = self.prepare_task(
-                &path,
-                history,
-                initial.take().unwrap_or(InitialInput::Continue),
-            ) else {
-                return;
-            };
+    fn run_worker_thread(&self, path: String, mut history: Vec<ChatMessage>) {
+        while let Some((task, cancel)) = self.prepare_task(&path, history) {
             let outcome = self.inner.executor.run(task, self.clone(), cancel);
             let Some(next_history) = self.finish_turn(&path, outcome) else {
                 return;
@@ -1089,7 +1082,6 @@ impl SubagentHub {
         &self,
         path: &str,
         history: Vec<ChatMessage>,
-        initial: InitialInput,
     ) -> Option<(TurnTask, Arc<AtomicBool>)> {
         let mut state = self.lock();
         if state.closed {
@@ -1106,10 +1098,6 @@ impl SubagentHub {
         let mut messages = history;
         for incoming in pending {
             messages.push(ChatMessage::user(format_context(path, &incoming)));
-        }
-        match initial {
-            InitialInput::Plain(text) => messages.push(ChatMessage::user(text)),
-            InitialInput::Continue => {}
         }
         let model_label = record.model.clone();
         let thinking_level = record.thinking_level.clone();
@@ -1177,7 +1165,7 @@ impl SubagentHub {
         let result = std::thread::Builder::new()
             .name(format!("qw-{}", path_for_thread.replace('/', "-")))
             .spawn(move || {
-                hub.run_worker_thread(target, history_for_thread, InitialInput::Continue);
+                hub.run_worker_thread(target, history_for_thread);
             });
         if let Err(error) = result {
             if let Some(record) = state.agents.get_mut(index) {
@@ -1696,12 +1684,6 @@ impl Drop for RootRunGuard {
     fn drop(&mut self) {
         self.hub.set_root_running(false);
     }
-}
-
-#[derive(Debug)]
-enum InitialInput {
-    Plain(String),
-    Continue,
 }
 
 #[derive(Debug)]
@@ -3877,6 +3859,17 @@ mod tests {
         hub.record_tps_chars(400, Instant::now());
         app.poll_subagents();
         assert!(app.status.tokens_per_second > 0.0);
+    }
+
+    #[test]
+    fn exhausted_agent_ids_do_not_reuse_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = SubagentHub::new();
+        hub.lock().next_agent_id = u64::MAX;
+        let error =
+            spawn_agent(&hub, dir.path(), &root_surface(&hub), "worker", "task").unwrap_err();
+        assert!(error.contains("exhausted"));
+        assert_eq!(hub.running_count(), 0);
     }
 
     #[test]

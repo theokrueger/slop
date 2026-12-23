@@ -229,8 +229,19 @@ fn verdict_from_calls(calls: &[ToolCall], text: &str) -> Result<(bool, String)> 
 }
 
 fn parse_reason(arguments: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let reason = value["reason"].as_str()?.trim();
+    // Typed decoding rejects ambiguous duplicate reasons rather than
+    // silently accepting the last one as evidence of success.
+    #[derive(serde::Deserialize)]
+    struct Verdict {
+        reason: String,
+    }
+    // Serde also accepts positional arrays for structs, but tool arguments
+    // must be an object.
+    if !arguments.trim_start().starts_with('{') {
+        return None;
+    }
+    let value: Verdict = serde_json::from_str(arguments).ok()?;
+    let reason = value.reason.trim();
     (!reason.is_empty()).then(|| reason.to_owned())
 }
 
@@ -323,7 +334,14 @@ mod tests {
 
     #[test]
     fn malformed_success_cannot_mark_a_goal_reached() {
-        for arguments in ["{", "{}", r#"{"reason":"  "}"#, r#"{"reason":false}"#] {
+        for arguments in [
+            "{",
+            "{}",
+            r#"{"reason":"  "}"#,
+            r#"{"reason":false}"#,
+            r#"{"reason":false,"reason":"done"}"#,
+            r#"["done"]"#,
+        ] {
             let call = ToolCall {
                 id: "call_1".into(),
                 name: GOAL_PASS_TOOL.into(),

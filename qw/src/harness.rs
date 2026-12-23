@@ -567,7 +567,9 @@ impl Harness for LiveHarness {
                             // take exactly one follow-up and let it run.
                             let queued = queue_state.lock().unwrap().take_stop_messages_or_seal();
                             if queued.is_empty() {
-                                if !completion.thinking.trim().is_empty() {
+                                if !completion.thinking.trim().is_empty()
+                                    || completion.thinking_signature.is_some()
+                                {
                                     items.push(ChatItem::Thinking(Thinking::with_replay(
                                         completion.thinking.clone(),
                                         completion.thinking_signature.clone(),
@@ -998,7 +1000,7 @@ fn emit_completion_items(
     model: &ModelChoice,
     sender: &mpsc::Sender<LiveEvent>,
 ) {
-    if !completion.thinking.trim().is_empty() {
+    if !completion.thinking.trim().is_empty() || completion.thinking_signature.is_some() {
         let _ = sender.send(LiveEvent::Item(ChatItem::Thinking(Thinking::with_replay(
             completion.thinking.clone(),
             completion.thinking_signature.clone(),
@@ -1054,9 +1056,10 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                             pending_thinking.push_str("\n\n");
                         }
                         pending_thinking.push_str(&thinking.text);
-                        if thinking.signature.is_some() {
-                            pending_signature = thinking.signature.clone();
-                        }
+                    }
+                    // Some APIs sign tool calls without emitting thought text.
+                    if thinking.signature.is_some() {
+                        pending_signature = thinking.signature.clone();
                     }
                 } else {
                     pending_thinking.clear();
@@ -1369,6 +1372,30 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");
         assert_eq!(messages[0].content, "synthetic goal");
+    }
+
+    #[test]
+    fn replay_retains_signature_without_displaying_empty_thoughts() {
+        let model = test_model();
+        let (sender, receiver) = mpsc::channel();
+        emit_completion_items(
+            &providers::Completion {
+                text: "answer".into(),
+                thinking: String::new(),
+                thinking_signature: Some("opaque".into()),
+                usage: providers::Usage::default(),
+                tool_calls: vec![],
+            },
+            &model,
+            &sender,
+        );
+        let mut session = crate::session::SessionManager::in_memory(Path::new("."));
+        while let Ok(LiveEvent::Item(item)) = receiver.try_recv() {
+            session.append_message(item).unwrap();
+        }
+        assert_eq!(session.chat_items(), [ChatItem::Assistant("answer".into())]);
+        let messages = history_messages(&session.chat_items_with_context(), &model);
+        assert_eq!(messages[0].thinking_signature.as_deref(), Some("opaque"));
     }
 
     #[test]

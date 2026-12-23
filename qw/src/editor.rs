@@ -41,8 +41,9 @@ impl Editor {
     }
 
     pub(crate) fn replace_range(&mut self, range: std::ops::Range<usize>, replacement: &str) {
+        let replacement = normalize_input(replacement);
         let end = range.start + replacement.len();
-        self.text.replace_range(range, replacement);
+        self.text.replace_range(range, &replacement);
         self.cursor = self.snap_cursor(end, true);
     }
 
@@ -57,32 +58,11 @@ impl Editor {
     }
 
     pub fn insert(&mut self, character: char) {
-        self.text.insert(self.cursor, character);
-        self.cursor = self.snap_cursor(self.cursor + character.len_utf8(), true);
+        self.insert_str(character.encode_utf8(&mut [0; 4]));
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        if !text.chars().any(|ch| ch.is_control() && ch != '\n') {
-            self.text.insert_str(self.cursor, text);
-            self.cursor = self.snap_cursor(self.cursor + text.len(), true);
-            return;
-        }
-
-        let mut normalized = String::with_capacity(text.len());
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\r' => {
-                    chars.next_if_eq(&'\n');
-                    normalized.push('\n');
-                }
-                '\t' => normalized.push_str("    "),
-                ch if !ch.is_control() || ch == '\n' => normalized.push(ch),
-                _ => {}
-            }
-        }
-        self.text.insert_str(self.cursor, &normalized);
-        self.cursor = self.snap_cursor(self.cursor + normalized.len(), true);
+        self.replace_range(self.cursor..self.cursor, text);
     }
 
     pub fn newline(&mut self) {
@@ -355,6 +335,26 @@ impl Editor {
     }
 }
 
+fn normalize_input(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return text.into();
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                normalized.push('\n');
+            }
+            '\t' => normalized.push_str("    "),
+            ch if !ch.is_control() || ch == '\n' => normalized.push(ch),
+            _ => {}
+        }
+    }
+    normalized.into()
+}
+
 fn byte_at_display_column(line: &str, line_start: usize, column: usize) -> usize {
     let mut current_column = 0;
     for (index, grapheme) in line.grapheme_indices(true) {
@@ -550,6 +550,18 @@ mod tests {
         assert_eq!(input.cursor, 0);
         input.move_down();
         assert_eq!(input.cursor, 4);
+    }
+
+    #[test]
+    fn typed_and_replaced_controls_follow_paste_rules() {
+        let mut input = Editor::default();
+        input.insert('\r');
+        input.insert('\t');
+        input.insert('\x1b');
+        assert_eq!(input.text(), "\n    ");
+        input.replace_before_cursor(0, "a\r\nb\t");
+        assert_eq!(input.text(), "a\nb    ");
+        assert_eq!(input.cursor(), input.text().len());
     }
 
     #[test]

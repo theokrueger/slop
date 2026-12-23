@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::providers::ToolSpec;
 use crate::tools::bash::{
-    STREAM_BATCH_SIZE, StreamMessage, Timeout, capture_streams, exit_status_code,
-    kill_process_tree, resolve_timeout, shell_command,
+    STREAM_BATCH_SIZE, StreamMessage, Timeout, capture_streams, drain_expired, exit_status_code,
+    kill_process_tree, resolve_timeout, shell_command, terminate_and_wait,
 };
 use crate::tools::output::{OutputAccumulator, format_output};
 use crate::tools::{ToolEnvironment, ToolResult, parse_action, parse_args};
@@ -31,7 +31,6 @@ const MAX_AWAIT_TIMEOUT_MS: i64 = 3_600_000;
 const MAX_PENDING_BYTES: usize = 50 * 1024;
 const MAX_PENDING_ROLLING_BYTES: usize = MAX_PENDING_BYTES * 2;
 const MAX_NOTICE_CHARS: usize = 12_000;
-const OUTPUT_IDLE_GRACE: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +349,24 @@ pub(crate) struct AdoptedProcess {
     pub(crate) timeout: Option<Timeout>,
 }
 
+// If spawning the supervisor fails, Rust drops its closure without calling it.
+// Dropping a bare Child neither terminates nor reaps it.
+struct PendingChild(Option<Child>);
+
+impl PendingChild {
+    fn into_child(mut self) -> Child {
+        self.0.take().expect("pending child")
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            terminate_and_wait(child);
+        }
+    }
+}
+
 struct AdoptedChannel {
     receiver: Receiver<StreamMessage>,
     stream_count: usize,
@@ -618,14 +635,19 @@ impl ProcessHub {
         };
         let hub = self.clone();
         let thread_handle = handle.to_owned();
-        let spawn_result = std::thread::Builder::new()
+        let pending = PendingChild(Some(child));
+        std::thread::Builder::new()
             .name(format!("qw-bg-{thread_handle}"))
-            .spawn(move || hub.supervise(thread_handle, child, stop_requested, timeout, None));
-        if let Err(error) = spawn_result {
-            drop(state);
-            kill_process_tree(pid);
-            return Err(format!("could not start background supervisor: {error}"));
-        }
+            .spawn(move || {
+                hub.supervise(
+                    thread_handle,
+                    pending.into_child(),
+                    stop_requested,
+                    timeout,
+                    None,
+                )
+            })
+            .map_err(|error| format!("could not start background supervisor: {error}"))?;
         // Keep the old result on launch failure, and don't lose a completion
         // notice if the UI hasn't polled since the previous run finished.
         if let Some(index) = existing {
@@ -657,17 +679,13 @@ impl ProcessHub {
         let mut state = self.lock();
         if state.closed {
             drop(state);
-            let _ = child.kill();
-            kill_process_tree(pid);
-            let _ = child.wait();
+            terminate_and_wait(&mut child);
             return Err("Background processes were shut down.".into());
         }
         let max_processes = self.max_processes();
         if let Err(error) = Self::ensure_capacity(&state, max_processes) {
             drop(state);
-            let _ = child.kill();
-            kill_process_tree(pid);
-            let _ = child.wait();
+            terminate_and_wait(&mut child);
             return Err(error);
         }
         let handle = loop {
@@ -701,12 +719,13 @@ impl ProcessHub {
         };
         let hub = self.clone();
         let thread_handle = handle.clone();
-        let spawn_result = std::thread::Builder::new()
+        let pending = PendingChild(Some(child));
+        std::thread::Builder::new()
             .name(format!("qw-bg-{thread_handle}"))
             .spawn(move || {
                 hub.supervise(
                     thread_handle,
-                    child,
+                    pending.into_child(),
                     stop_requested,
                     timeout,
                     Some(AdoptedChannel {
@@ -717,12 +736,8 @@ impl ProcessHub {
                         deadline,
                     }),
                 )
-            });
-        if let Err(error) = spawn_result {
-            drop(state);
-            kill_process_tree(pid);
-            return Err(format!("could not start background supervisor: {error}"));
-        }
+            })
+            .map_err(|error| format!("could not start background supervisor: {error}"))?;
         state.records.push(record);
         Self::prune_finished(&mut state, max_processes);
         Ok(handle)
@@ -745,7 +760,19 @@ impl ProcessHub {
                 adopted.deadline,
             ),
             None => {
-                let (receiver, stream_count) = capture_streams(&mut child);
+                let (receiver, stream_count) = match capture_streams(&mut child) {
+                    Ok(streams) => streams,
+                    Err(error) => {
+                        terminate_and_wait(&mut child);
+                        self.finish_process(
+                            &handle,
+                            ProcessStatus::Failed,
+                            None,
+                            Some(format!("could not start output reader: {error}")),
+                        );
+                        return;
+                    }
+                };
                 let started = Instant::now();
                 let deadline = timeout.map(|timeout| started + timeout.duration);
                 (receiver, stream_count, 0, started, deadline)
@@ -756,7 +783,7 @@ impl ProcessHub {
         let mut exit: Option<ExitInfo> = None;
         let mut last_activity = started;
         let mut timed_out = false;
-        let mut kill_sent = false;
+        let mut killed_at = None;
 
         loop {
             for _ in 0..STREAM_BATCH_SIZE {
@@ -790,25 +817,23 @@ impl ProcessHub {
                             None,
                             Some(format!("failed while waiting for command: {error}")),
                         );
-                        kill_process_tree(pid);
-                        let _ = child.wait();
+                        terminate_and_wait(&mut child);
                         return;
                     }
                 }
             }
             let now = Instant::now();
             if exit.is_some()
-                && (streams_ended >= stream_count
-                    || now.duration_since(last_activity) >= OUTPUT_IDLE_GRACE)
+                && (streams_ended >= stream_count || drain_expired(now, last_activity, killed_at))
             {
                 break;
             }
             // Descendants can keep writing after the shell exits. The timeout
             // and stop request still apply to the entire process group.
-            if !kill_sent {
+            if killed_at.is_none() {
                 timed_out = deadline.is_some_and(|deadline| now >= deadline);
                 if timed_out || stop_requested.load(Ordering::Relaxed) {
-                    kill_sent = true;
+                    killed_at = Some(now);
                     kill_process_tree(pid);
                     let _ = child.kill();
                 }
@@ -837,12 +862,13 @@ impl ProcessHub {
             },
             |exit| exit.code,
         );
-        if streams_ended < stream_count {
+        if streams_ended < stream_count && killed_at.is_none() {
             // The shell exited but descendants kept inherited pipes open.
             // Close the process group so the reader threads finish.
             kill_process_tree(pid);
         }
-        loop {
+        // Bound the final drain too: an escaped writer can keep refilling it.
+        for _ in 0..STREAM_BATCH_SIZE {
             match receiver.try_recv() {
                 Ok(StreamMessage::Data(data)) => self.append_output(&handle, &data),
                 Ok(StreamMessage::End) => {}
@@ -1041,7 +1067,7 @@ impl ProcessHub {
                 return Err(format!("Process {handle} was replaced while stopping it."));
             }
             if record.status != ProcessStatus::Running || Instant::now() >= deadline {
-                record.notified = true;
+                record.notified = record.status != ProcessStatus::Running;
                 return Ok(StopOutcome {
                     previous_status,
                     snapshot: record.snapshot(),
@@ -1119,6 +1145,11 @@ pub(crate) fn execute_with_owner(
         Ok(parsed) => parsed,
         Err(error) => return failure(format!("{name}: {error}")),
     };
+    if matches!(action.as_str(), "run" | "rerun")
+        && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return failure(format!("{name} {action}: Command aborted"));
+    }
     let result = match action.as_str() {
         "run" => run_tool(hub, owner, args, environment),
         "rerun" => rerun_tool(hub, args, environment),
@@ -1361,6 +1392,21 @@ mod tests {
             assert!(Instant::now() < deadline, "condition timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn cancelled_launch_does_not_register_a_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let hub = ProcessHub::new();
+        let result = execute(
+            &hub,
+            BACKGROUND_TOOL,
+            r#"{"action":"run","handle":"cancelled","command":"true"}"#,
+            &environment(directory.path()),
+            Some(&AtomicBool::new(true)),
+        );
+        assert!(result.is_error);
+        assert!(hub.status_view().processes.is_empty());
     }
 
     #[test]

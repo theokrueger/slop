@@ -23,6 +23,12 @@ const STATUS_HEIGHT: u16 = 1;
 const MAX_QUEUE_LINES: u16 = 3;
 const MAX_MENU_VISIBLE_ITEMS: usize = 10;
 
+// Leave room for a wide grapheme even on extremely narrow terminals.
+fn prompt_inset(width: u16) -> u16 {
+    let inset = PROMPT_PREFIX.width() as u16;
+    if width >= inset + 2 { inset } else { 0 }
+}
+
 pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
     app.sync_menu();
     let area = frame.area();
@@ -52,10 +58,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, theme: &Theme) {
         return;
     }
 
-    let prompt_width = area
-        .width
-        .saturating_sub(PROMPT_PREFIX.width() as u16)
-        .max(1) as usize;
+    let prompt_width = area.width.saturating_sub(prompt_inset(area.width)).max(1) as usize;
     let wrapped = app.editor.wrapped(prompt_width);
     // Drop the counters row when the terminal is too short to keep the menu
     // header, the metrics row and the prompt visible at once.
@@ -1680,7 +1683,7 @@ fn extend_chat_layout(
             previous_was_model,
         });
         let show_tool_content = tool_content_expanded(item_index);
-        if matches!(item, ChatItem::Context(_)) || item.is_tool_round_boundary() {
+        if matches!(item, ChatItem::Context(_)) || item.is_replay_only() {
             continue;
         }
         if !show_thinking && matches!(item, ChatItem::Thinking(_)) {
@@ -1890,7 +1893,7 @@ fn sticky_user_line(ranges: &[ItemRange], visible_start: usize) -> Option<&str> 
 /// The numeric field is always five characters wide, with the decimal places
 /// selected from the integer magnitude (for example `0.000`, `12.34`, ` 1234`).
 fn format_tps(value: f64) -> String {
-    if !value.is_finite() {
+    if !value.is_finite() || value <= 0.0 {
         return "0.000TPS".to_owned();
     }
     let value = value.clamp(0.0, 99_999.0);
@@ -2224,6 +2227,11 @@ fn draw_prompt(
                     Style::default().fg(theme.fg).add_modifier(Modifier::DIM),
                 )
             };
+            let prefix = if prompt_inset(area.width) == 0 {
+                ""
+            } else {
+                prefix
+            };
             let highlighted = logical_multiline
                 && wrapped.row_logical.get(index).copied() == Some(cursor_logical);
             let text_background = if highlighted {
@@ -2233,7 +2241,7 @@ fn draw_prompt(
             };
             let text_span = if highlighted && text.is_empty() {
                 Span::styled(
-                    " ".repeat(area.width.saturating_sub(PROMPT_PREFIX.width() as u16) as usize),
+                    " ".repeat(area.width.saturating_sub(prompt_inset(area.width)) as usize),
                     Style::default().fg(theme.fg).bg(text_background),
                 )
             } else {
@@ -2256,7 +2264,7 @@ fn draw_prompt(
         paint_block_cursor(
             frame,
             area,
-            PROMPT_PREFIX.width() as u16 + wrapped.cursor_column as u16,
+            prompt_inset(area.width) + wrapped.cursor_column as u16,
             cursor_y,
             theme,
         );
@@ -2293,6 +2301,22 @@ mod tests {
         (0..buffer.area.width)
             .map(|x| buffer.cell((x, y)).unwrap().symbol())
             .collect()
+    }
+
+    #[test]
+    fn tiny_prompt_uses_the_prefix_cells_for_text_and_cursor() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.editor.set_text("界");
+        let mut terminal = Terminal::new(TestBackend::new(3, 5)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 4).starts_with('界'));
+        assert_eq!(
+            terminal.backend().buffer().cell((2, 4)).unwrap().bg,
+            theme.cursor
+        );
     }
 
     #[test]
@@ -2951,6 +2975,7 @@ mod tests {
 
     #[test]
     fn tps_numeric_field_is_always_five_characters() {
+        assert_eq!(format_tps(-0.0), "0.000TPS");
         assert_eq!(format_tps(0.0), "0.000TPS");
         assert_eq!(format_tps(123.0), "123.0TPS");
         assert_eq!(format_tps(1_234.0), " 1234TPS");
