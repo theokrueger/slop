@@ -884,26 +884,30 @@ fn normalize_input_schema(schema: &Value) -> Value {
     Value::Object(object)
 }
 
-/// Execute a direct MCP call outside a model run.
+/// Execute a direct MCP call outside a model run. Returns `None` when no MCP
+/// tool is exposed under that name. Renames and prefix toggles mean an exposed
+/// name does not have to start with `mcp__`, so callers resolve names here
+/// instead of by prefix.
 pub fn execute_tool(
     exposed_name: &str,
     arguments: &str,
     environment: &ToolEnvironment<'_>,
     cancelled: Option<&AtomicBool>,
-) -> ToolResult {
+) -> Option<ToolResult> {
     let catalog = tool_catalog(
         environment.data_dir,
         environment.config_dir,
         environment.cwd,
     );
-    let Some(tool) = catalog
+    let tool = catalog
         .tools
         .iter()
-        .find(|tool| tool.exposure == Exposure::Direct && tool.spec.name == exposed_name)
-    else {
-        return unavailable_tool(exposed_name);
-    };
-    execute_declared_tool(tool, Exposure::Direct, arguments, environment, cancelled)
+        .find(|tool| tool.spec.name == exposed_name)?;
+    Some(if tool.exposure == Exposure::Direct {
+        execute_declared_tool(tool, Exposure::Direct, arguments, environment, cancelled)
+    } else {
+        unavailable_tool(exposed_name)
+    })
 }
 
 pub(crate) fn execute_declared_tool(
@@ -1399,7 +1403,8 @@ for line in sys.stdin:
             thinking_level: "off",
             conversation: &[],
         };
-        let result = execute_tool("mcp__fake__sum", r#"{"a": 2, "b": 3}"#, &environment, None);
+        let result =
+            execute_tool("mcp__fake__sum", r#"{"a": 2, "b": 3}"#, &environment, None).unwrap();
         assert_eq!(result.output, "5");
         assert!(!result.is_error);
 
@@ -1408,7 +1413,8 @@ for line in sys.stdin:
             r#"{"text": "hello"}"#,
             &environment,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(result.output, "hello");
 
         // Hidden tools are excluded from declarations but still listed in /mcp.
@@ -1803,7 +1809,8 @@ server.serve_forever()
             r#"{"text": "over http"}"#,
             &environment,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(result.output, "over http");
         assert!(!result.is_error);
 
@@ -1994,7 +2001,8 @@ server.serve_forever()
             r#"{"q": "needle"}"#,
             &environment,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(result.output, "found needle");
         assert!(!result.is_error);
 
@@ -2019,7 +2027,8 @@ server.serve_forever()
             r#"{"q": "needle"}"#,
             &environment,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(result.output, "found needle");
         assert!(!result.is_error);
         assert_eq!(
@@ -2306,7 +2315,7 @@ server.serve_forever()
             thinking_level: "off",
             conversation: &[],
         };
-        let result = execute_tool("mcp__remote__ping", "{}", &environment, None);
+        let result = execute_tool("mcp__remote__ping", "{}", &environment, None).unwrap();
         assert_eq!(result.output, "pong");
         assert!(!result.is_error);
 
@@ -2447,7 +2456,8 @@ server.serve_forever()
             thinking_level: "off",
             conversation: &[],
         };
-        let result = execute_tool("mcp__fake__add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        let result =
+            execute_tool("mcp__fake__add", r#"{"a": 2, "b": 3}"#, &environment, None).unwrap();
         assert_eq!(result.output, "5");
         assert!(!result.is_error);
 
@@ -2470,14 +2480,14 @@ server.serve_forever()
         .unwrap();
         let after = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(after.servers[0].tools[1].exposed_name, "fake__add");
-        let result = execute_tool("fake__add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        let result = execute_tool("fake__add", r#"{"a": 2, "b": 3}"#, &environment, None).unwrap();
         assert_eq!(result.output, "5");
         assert!(!result.is_error);
 
         set_tool_prefixes(&data_dir, &cwd, "fake", "sum", false, false).unwrap();
         let after = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(after.servers[0].tools[1].exposed_name, "add");
-        let result = execute_tool("add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        let result = execute_tool("add", r#"{"a": 2, "b": 3}"#, &environment, None).unwrap();
         assert_eq!(result.output, "5");
         assert!(!result.is_error);
 
@@ -2485,5 +2495,93 @@ server.serve_forever()
         set_tool_prefixes(&data_dir, &cwd, "fake", "sum", false, true).unwrap();
         let after = snapshot(&data_dir, &data_dir, &cwd);
         assert_eq!(after.servers[0].tools[1].exposed_name, "fake__sum");
+    }
+
+    #[test]
+    fn renamed_tools_are_callable_through_the_run_path() {
+        use crate::{
+            providers::ToolCall,
+            tools::{RunTools, execute_batch},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let script = write_server_script(directory.path());
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            json!({"mcpServers": {"fake": {
+                "command": "python3",
+                "args": [script.to_string_lossy()],
+                "toolOverrides": {
+                    "sum": {"name": "add"},
+                    "echo-text": {"name": "shout", "mcpPrefix": false, "providerPrefix": false}
+                }
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            config_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+            conversation: &[],
+        };
+        let mut tools = RunTools::new(&data_dir, &data_dir, &cwd);
+        let names = tools
+            .specifications(&environment)
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"mcp__fake__add".to_owned()), "{names:?}");
+        assert!(names.contains(&"shout".to_owned()), "{names:?}");
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: String::new(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+        let results = execute_batch(
+            &mut tools,
+            &[
+                call("mcp__fake__add", json!({"a": 2, "b": 3})),
+                call("shout", json!({"text": "hi"})),
+            ],
+            &environment,
+            &AtomicBool::new(false),
+            &|_| {},
+            &|_, _| {},
+            &mut |_, _, _| {},
+        );
+        assert_eq!(
+            results[0].0.output, "5",
+            "{} / {}",
+            results[0].0.output, results[0].0.is_error
+        );
+        assert_eq!(
+            results[1].0.output, "hi",
+            "{} / {}",
+            results[1].0.output, results[1].0.is_error
+        );
+        assert!(!results[1].0.is_error);
+
+        // One-off execution outside a run resolves the same exposed names.
+        let mut one_off = crate::providers::ToolCall {
+            id: String::new(),
+            name: "shout".into(),
+            arguments: json!({"text": "hi"}).to_string(),
+        };
+        let result = crate::tools::execute(&one_off, &environment);
+        assert_eq!(result.output, "hi", "{}", result.output);
+        one_off.name = "mcp__fake__add".into();
+        one_off.arguments = json!({"a": 2, "b": 3}).to_string();
+        let result = crate::tools::execute(&one_off, &environment);
+        assert_eq!(result.output, "5", "{}", result.output);
     }
 }

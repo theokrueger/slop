@@ -205,6 +205,14 @@ impl RunTools {
         }
     }
 
+    /// Whether a call name resolves to the MCP catalog. Renames and prefix
+    /// toggles mean an exposed name does not have to start with `mcp__`.
+    fn handles_mcp(&self, name: &str) -> bool {
+        self.declared.contains_key(name)
+            || name.starts_with("mcp__")
+            || self.catalog.tools.iter().any(|tool| tool.spec.name == name)
+    }
+
     fn execute_mcp(
         &self,
         call: &ToolCall,
@@ -348,7 +356,7 @@ pub(crate) fn execute_batch(
                     None => error_result(format!("Unknown tool: {}", call.name)),
                 };
                 (result, started.elapsed())
-            } else if call.name.starts_with("mcp__") {
+            } else if tools.handles_mcp(&call.name) {
                 let result = tools.execute_mcp(call, environment, cancelled);
                 (result, started.elapsed())
             } else {
@@ -513,10 +521,8 @@ fn execute_inner(
                 tool.execute(call, environment, cancelled, on_output)
             }
         }
-        None if call.name.starts_with("mcp__") => {
-            crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
-        }
-        None => error_result(format!("Unknown tool: {}", call.name)),
+        None => crate::mcp::execute_tool(&call.name, &call.arguments, environment, cancelled)
+            .unwrap_or_else(|| error_result(format!("Unknown tool: {}", call.name))),
     }
 }
 
