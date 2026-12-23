@@ -190,7 +190,7 @@ pub fn evaluate(
     )
     .context("goal evaluation request failed")?;
     let (reached, reason) = verdict_from_calls(&completion.tool_calls, &completion.text)
-        .context("goal evaluator did not call goal_pass or goal_fail")?;
+        .context("invalid goal evaluator verdict")?;
     Ok(Evaluation {
         reached,
         reason,
@@ -210,7 +210,16 @@ fn verdict_from_calls(calls: &[ToolCall], text: &str) -> Result<(bool, String)> 
         GOAL_FAIL_TOOL => false,
         other => anyhow::bail!("unexpected evaluator tool {other}"),
     };
-    let reason = parse_reason(&call.arguments)
+    let reason = parse_reason(&call.arguments);
+    // A malformed success must not permanently end the loop. Keep the
+    // free-text fallback for failures, which cannot mark a goal reached.
+    if reached {
+        return Ok((
+            true,
+            reason.context("goal_pass requires a nonempty reason")?,
+        ));
+    }
+    let reason = reason
         .or_else(|| {
             let text = text.trim();
             (!text.is_empty()).then(|| text.to_owned())
@@ -310,6 +319,18 @@ mod tests {
             arguments: "{}".into(),
         };
         assert!(verdict_from_calls(&[unknown], "").is_err());
+    }
+
+    #[test]
+    fn malformed_success_cannot_mark_a_goal_reached() {
+        for arguments in ["{", "{}", r#"{"reason":"  "}"#, r#"{"reason":false}"#] {
+            let call = ToolCall {
+                id: "call_1".into(),
+                name: GOAL_PASS_TOOL.into(),
+                arguments: arguments.into(),
+            };
+            assert!(verdict_from_calls(&[call], "done").is_err());
+        }
     }
 
     #[test]

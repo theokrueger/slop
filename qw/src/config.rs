@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -259,11 +258,14 @@ impl Config {
         } else {
             InitConfigStatus::Created
         };
-        Self::replace_config(path, DEFAULT_CONFIG_TOML)?;
+        Self::stage_defaults(path)?
+            .persist(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to replace config {}", path.display()))?;
         Ok(status)
     }
 
-    fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
+    fn stage_defaults(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
         let parent = path
             .parent()
             .context("configuration path must have a parent directory")?;
@@ -273,14 +275,10 @@ impl Config {
             format!("failed to create temporary config in {}", parent.display())
         })?;
         temporary
-            .write_all(text.as_bytes())
+            .write_all(DEFAULT_CONFIG_TOML.as_bytes())
             .and_then(|()| temporary.as_file().sync_all())
             .with_context(|| format!("failed to write temporary config for {}", path.display()))?;
-        temporary
-            .persist(path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("failed to replace config {}", path.display()))?;
-        Ok(())
+        Ok(temporary)
     }
 
     fn load_from(path: &Path) -> anyhow::Result<Self> {
@@ -294,32 +292,14 @@ impl Config {
         if path.exists() {
             return Ok(InitConfigStatus::AlreadyExists);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
-
-        // create_new closes the race between concurrent first launches and
-        // guarantees initialization cannot replace a user's configuration.
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(mut file) => {
-                if let Err(error) = file
-                    .write_all(DEFAULT_CONFIG_TOML.as_bytes())
-                    .and_then(|()| file.sync_all())
-                {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                    return Err(error).with_context(|| {
-                        format!("failed to write default config {}", path.display())
-                    });
-                }
-                Ok(InitConfigStatus::Created)
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+        // Publish only complete files. A concurrent first launch must see
+        // either the entire default config or the winning user's file.
+        match Self::stage_defaults(path)?.persist_noclobber(path) {
+            Ok(_) => Ok(InitConfigStatus::Created),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                 Ok(InitConfigStatus::AlreadyExists)
             }
-            Err(error) => Err(error)
+            Err(error) => Err(error.error)
                 .with_context(|| format!("failed to create default config {}", path.display())),
         }
     }
@@ -425,6 +405,33 @@ mod tests {
             Config::load_from(&path).unwrap().theme.accent,
             Rgb::new(1, 2, 3)
         );
+    }
+
+    #[test]
+    fn concurrent_initialization_publishes_one_complete_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let status = Config::ensure_default_file(&path).unwrap();
+                        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
+                        status
+                    })
+                })
+                .collect();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .filter(|status| *status == InitConfigStatus::Created)
+                    .count(),
+                1
+            );
+        });
     }
 
     #[test]

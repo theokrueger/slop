@@ -58,12 +58,10 @@ impl Thinking {
     /// Reasoning is only replayed to the model that produced it. Entries from
     /// older sessions have no attribution and are treated as compatible.
     pub fn is_from(&self, provider: &str, model: &str) -> bool {
-        match (&self.provider, &self.model) {
-            (Some(entry_provider), Some(entry_model)) => {
-                entry_provider == provider && entry_model == model
-            }
-            _ => true,
-        }
+        self.provider
+            .as_deref()
+            .is_none_or(|value| value == provider)
+            && self.model.as_deref().is_none_or(|value| value == model)
     }
 }
 
@@ -379,6 +377,19 @@ impl ChatScroll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_replay_respects_each_known_origin_field() {
+        for (field, value) in [("provider", "original"), ("model", "model-a")] {
+            let block: Thinking = serde_json::from_value(serde_json::json!({
+                "text": "plan", (field): value
+            }))
+            .unwrap();
+            assert!(block.is_from("original", "model-a"));
+            assert!(!block.is_from("other", "model-b"));
+        }
+        assert!(Thinking::new("legacy").is_from("other", "model-b"));
+    }
 
     #[test]
     fn append_keeps_epoch_but_replacement_changes_it() {

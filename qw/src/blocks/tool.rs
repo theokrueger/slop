@@ -136,6 +136,7 @@ impl ChatBlock for ToolBlock<'_> {
             && self.timing.total.is_zero()
             && !self.is_error
             && self.result.is_empty()
+            && self.images.is_empty()
         {
             return Some("pending".to_owned());
         }
@@ -308,6 +309,20 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn image_only_result_is_not_pending_even_with_zero_elapsed_time() {
+        let block = ToolBlock {
+            name: "view_image",
+            arguments: r#"{"path":"shot.png"}"#,
+            result: "",
+            images: &[crate::images::ImageBlock::new("image/png", "AA==")],
+            width: 80,
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        assert_eq!(block.counter(), None);
     }
 
     #[test]

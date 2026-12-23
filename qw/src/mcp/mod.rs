@@ -9,7 +9,7 @@ pub mod oauth;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,6 @@ use crate::tools::{ToolEnvironment, ToolResult};
 const MCP_OUTPUT_MAX_BYTES: usize = 20 * 1024;
 const CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
-static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusState {
@@ -345,7 +344,7 @@ fn establish(
     };
     let _ = cache::save(
         data_dir,
-        &cache::CachedServer {
+        cache::CachedServer {
             version: 1,
             key,
             server_name: server.name.clone(),
@@ -1119,7 +1118,9 @@ fn format_content_block(
                             if mime.is_some_and(is_text_mime) {
                                 pieces.push(String::from_utf8_lossy(&bytes).into_owned());
                             } else {
-                                let path = save_binary(data_dir, &bytes, extension_of(uri));
+                                let path = save_output(data_dir, &bytes, extension_of(uri))
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| "<could not save>".into());
                                 pieces.push(format!(
                                     "[Binary resource {uri} ({}, {}) saved to {path}]",
                                     mime.unwrap_or("unknown type"),
@@ -1177,36 +1178,18 @@ fn extension_of(uri: &str) -> &str {
     ".bin"
 }
 
-fn output_path(data_dir: &Path, extension: &str) -> std::path::PathBuf {
-    let counter = OUTPUT_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    data_dir.join("tool-output").join(format!(
-        "mcp-{}-{nanos}-{counter}{extension}",
-        std::process::id()
-    ))
-}
-
-fn save_output(data_dir: &Path, text: &str, extension: &str) -> Option<std::path::PathBuf> {
-    let path = output_path(data_dir, extension);
-    let parent = path.parent()?;
-    std::fs::create_dir_all(parent).ok()?;
-    let mut file = std::fs::File::create(&path).ok()?;
-    file.write_all(text.as_bytes()).ok()?;
-    Some(path)
-}
-
-fn save_binary(data_dir: &Path, bytes: &[u8], extension: &str) -> String {
-    let path = output_path(data_dir, extension);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
-        && let Ok(mut file) = std::fs::File::create(&path)
-        && file.write_all(bytes).is_ok()
-    {
-        return path.display().to_string();
-    }
-    "<could not save>".into()
+fn save_output(data_dir: &Path, bytes: &[u8], extension: &str) -> Option<std::path::PathBuf> {
+    let directory = data_dir.join("tool-output");
+    std::fs::create_dir_all(&directory).ok()?;
+    // Use private files for potentially sensitive tool results. On a failed
+    // write the temporary file is automatically removed.
+    let mut file = tempfile::Builder::new()
+        .prefix("mcp-")
+        .suffix(extension)
+        .tempfile_in(directory)
+        .ok()?;
+    file.write_all(bytes).ok()?;
+    file.keep().ok().map(|(_, path)| path)
 }
 
 fn limit_output(mut output: String, data_dir: &Path) -> String {
@@ -1225,7 +1208,7 @@ fn limit_output(mut output: String, data_dir: &Path) -> String {
     }
     let removed_chars = output[head_end..tail_start].chars().count();
     let lines = output.split('\n').count() - usize::from(output.ends_with('\n'));
-    let path = save_output(data_dir, &output, ".txt");
+    let path = save_output(data_dir, output.as_bytes(), ".txt");
     let tail = output.split_off(tail_start);
     output.truncate(head_end);
     let where_text = path
@@ -1266,6 +1249,22 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[test]
+    fn saved_tool_results_are_unique_and_private() {
+        let dir = tempdir().unwrap();
+        let first = save_output(dir.path(), b"one", ".bin").unwrap();
+        let second = save_output(dir.path(), b"two", ".bin").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(first.extension().unwrap(), "bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+    }
 
     fn write_server_script(dir: &Path) -> PathBuf {
         let path = dir.join("fake_mcp.py");

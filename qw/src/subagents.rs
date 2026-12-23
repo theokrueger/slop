@@ -2212,14 +2212,12 @@ fn resolve_target(state: &HubState, caller: &str, target: &str) -> Result<String
         return Ok(agent.path.clone());
     }
     let normalized = normalize_path_reference(target);
-    if target.starts_with('/') || normalized == ROOT {
+    // Explicit root paths must never fall back to a similarly named child.
+    if target.starts_with('/') || target.starts_with("root/") || normalized == ROOT {
         if normalized == ROOT || state.agent_index(&normalized).is_some() {
             return Ok(normalized);
         }
         return Err(format!("Agent {target} was not found."));
-    }
-    if normalized != target && state.agent_index(&normalized).is_some() {
-        return Ok(normalized);
     }
     let mut candidates = vec![join_relative(caller, &normalized)];
     if caller != ROOT {
@@ -2631,6 +2629,28 @@ mod tests {
         assert!(status.contains("1 turn"), "{status}");
         assert!(status.contains("test/model"), "{status}");
         assert!(status.contains("result: answer"), "{status}");
+    }
+
+    #[test]
+    fn explicit_root_targets_never_fall_back_to_relative_children() {
+        let hub = SubagentHub::with_executor(Arc::new(BlockingExecutor::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let mut surface = root_surface(&hub);
+        surface.path = spawn_agent(&hub, directory.path(), &surface, "parent", "wait").unwrap();
+        spawn_agent(&hub, directory.path(), &surface, "child", "wait").unwrap();
+        {
+            let state = hub.lock();
+            for target in ["child", "root/parent/child", "/root/parent/child"] {
+                assert_eq!(
+                    resolve_target(&state, "parent", target).unwrap(),
+                    "parent/child"
+                );
+            }
+            for target in ["root/child", "/root/child", "/child"] {
+                assert!(resolve_target(&state, "parent", target).is_err());
+            }
+        }
+        hub.shutdown();
     }
 
     #[test]

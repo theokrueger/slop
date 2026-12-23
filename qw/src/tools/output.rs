@@ -23,13 +23,11 @@ pub(crate) struct OutputAccumulator {
     raw_chunks: Vec<Vec<u8>>,
     tail_text: String,
     tail_bytes: usize,
-    tail_starts_at_line_boundary: bool,
+    clipped_line_bytes: usize,
     total_raw_bytes: usize,
     total_decoded_bytes: usize,
     completed_lines: usize,
     total_lines: usize,
-    current_line_bytes: usize,
-    has_open_line: bool,
     finished: bool,
     temp_file: Option<TempOutputFile>,
     temp_file_error: Option<String>,
@@ -47,13 +45,11 @@ impl OutputAccumulator {
             raw_chunks: Vec::new(),
             tail_text: String::new(),
             tail_bytes: 0,
-            tail_starts_at_line_boundary: true,
+            clipped_line_bytes: 0,
             total_raw_bytes: 0,
             total_decoded_bytes: 0,
             completed_lines: 0,
             total_lines: 0,
-            current_line_bytes: 0,
-            has_open_line: false,
             finished: false,
             temp_file: None,
             temp_file_error: None,
@@ -106,8 +102,8 @@ impl OutputAccumulator {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let retained = self.retained_text();
-        let mut truncation = truncate_tail(&retained, self.max_lines, self.max_bytes);
+        let (retained, clipped_bytes) = self.retained_text();
+        let mut truncation = truncate_tail(retained, self.max_lines, self.max_bytes, clipped_bytes);
         let truncated =
             self.total_lines > self.max_lines || self.total_decoded_bytes > self.max_bytes;
         truncation.truncated = truncated;
@@ -132,7 +128,6 @@ impl OutputAccumulator {
             content: truncation.content.clone(),
             truncation,
             full_output_file,
-            last_line_bytes: self.current_line_bytes,
         }
     }
 
@@ -148,27 +143,8 @@ impl OutputAccumulator {
             self.trim_tail();
         }
 
-        let mut newlines = 0usize;
-        let mut last_newline = None;
-        for (index, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                newlines += 1;
-                last_newline = Some(index);
-            }
-        }
-        let tail = match last_newline {
-            Some(index) => &text[index + 1..],
-            None => text,
-        };
-        if newlines == 0 {
-            self.current_line_bytes += bytes;
-            self.has_open_line = true;
-        } else {
-            self.completed_lines += newlines;
-            self.current_line_bytes = tail.len();
-            self.has_open_line = !tail.is_empty();
-        }
-        self.total_lines = self.completed_lines + usize::from(self.has_open_line);
+        self.completed_lines += text.bytes().filter(|&byte| byte == b'\n').count();
+        self.total_lines = self.completed_lines + usize::from(!text.ends_with('\n'));
     }
 
     fn trim_tail(&mut self) {
@@ -181,33 +157,25 @@ impl OutputAccumulator {
         while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
             start += 1;
         }
-        if start > 0 {
-            self.tail_starts_at_line_boundary = bytes[start - 1] == b'\n';
-        }
-        self.tail_text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+        // Repeated trims can discard multiple chunks of the same long line.
+        self.clipped_line_bytes = match self.tail_text[..start].rfind('\n') {
+            Some(index) => start - index - 1,
+            None => self.clipped_line_bytes + start,
+        };
+        self.tail_text.drain(..start);
         self.tail_bytes = self.tail_text.len();
     }
 
-    /// Clipping drops the partial first line of the tail. When the tail is only
-    /// the end of one over-long line (plus blank lines), nothing is left, so it
-    /// keeps the end of that line instead.
-    fn retained_text(&self) -> String {
-        let clipped = self.snapshot_text();
-        if clipped.trim().is_empty() {
-            self.tail_text.clone()
-        } else {
-            clipped
+    /// Drop a clipped first line unless only blank lines would remain.
+    /// Return the number of missing bytes from the first retained line.
+    fn retained_text(&self) -> (&str, usize) {
+        if self.clipped_line_bytes > 0
+            && let Some((_, rest)) = self.tail_text.split_once('\n')
+            && !rest.trim().is_empty()
+        {
+            return (rest, 0);
         }
-    }
-
-    fn snapshot_text(&self) -> String {
-        if self.tail_starts_at_line_boundary {
-            return self.tail_text.clone();
-        }
-        match self.tail_text.find('\n') {
-            Some(index) => self.tail_text[index + 1..].to_owned(),
-            None => self.tail_text.clone(),
-        }
+        (&self.tail_text, self.clipped_line_bytes)
     }
 
     fn should_use_temp_file(&self) -> bool {
@@ -353,7 +321,6 @@ pub(crate) struct Snapshot {
     content: String,
     truncation: Truncation,
     full_output_file: Option<OutputFile>,
-    last_line_bytes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,8 +336,12 @@ struct Truncation {
     total_lines: usize,
     total_bytes: usize,
     output_lines: usize,
-    output_bytes: usize,
-    last_line_partial: bool,
+    partial_line: Option<PartialLine>,
+}
+
+struct PartialLine {
+    shown_bytes: usize,
+    total_bytes: usize,
 }
 
 fn split_lines_for_counting(content: &str) -> Vec<&str> {
@@ -391,7 +362,12 @@ fn is_blank_line(line: &str) -> bool {
 /// Keep the last `max_lines` lines / `max_bytes` bytes, whichever is hit
 /// first, including the over-long last line edge case that keeps the end of
 /// the line instead of only blank lines.
-fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Truncation {
+fn truncate_tail(
+    content: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    clipped_bytes: usize,
+) -> Truncation {
     let total_bytes = content.len();
     let lines = split_lines_for_counting(content);
     let total_lines = lines.len();
@@ -403,17 +379,16 @@ fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Truncatio
             total_lines,
             total_bytes,
             output_lines: total_lines,
-            output_bytes: total_bytes,
-            last_line_partial: false,
+            partial_line: None,
         };
     }
 
     let mut kept: Vec<String> = Vec::new();
     let mut output_bytes = 0usize;
     let mut truncated_by = TruncatedBy::Lines;
-    let mut last_line_partial = false;
+    let mut partial_line = None;
 
-    for line in lines.iter().rev() {
+    for (index, line) in lines.iter().enumerate().rev() {
         if kept.len() >= max_lines {
             break;
         }
@@ -429,31 +404,27 @@ fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Truncatio
                     && remaining > 0)
             {
                 let truncated_line = truncate_string_to_bytes_from_end(line, remaining);
-                output_bytes += line_bytes - line.len() + truncated_line.len();
-                kept.insert(0, truncated_line);
-                last_line_partial = true;
+                partial_line = Some(PartialLine {
+                    shown_bytes: truncated_line.len(),
+                    total_bytes: line.len() + if index == 0 { clipped_bytes } else { 0 },
+                });
+                kept.push(truncated_line);
             }
             break;
         }
-        kept.insert(0, (*line).to_owned());
+        kept.push((*line).to_owned());
         output_bytes += line_bytes;
     }
 
-    if kept.len() >= max_lines && output_bytes <= max_bytes {
-        truncated_by = TruncatedBy::Lines;
-    }
-
-    let output_content = kept.join("\n");
-    let final_output_bytes = output_content.len();
+    kept.reverse();
     Truncation {
-        content: output_content,
+        content: kept.join("\n"),
         truncated: true,
         truncated_by: Some(truncated_by),
         total_lines,
         total_bytes,
         output_lines: kept.len(),
-        output_bytes: final_output_bytes,
-        last_line_partial,
+        partial_line,
     }
 }
 
@@ -498,12 +469,12 @@ pub(crate) fn format_output(snapshot: &Snapshot, empty_text: &str) -> String {
     };
     let start_line = truncation.total_lines - truncation.output_lines + 1;
     let end_line = truncation.total_lines;
-    if truncation.last_line_partial {
+    if let Some(partial) = &truncation.partial_line {
         text.push_str(&format!(
             "\n\n[Showing last {} of line {} (line is {}). {}]",
-            format_size(truncation.output_bytes),
+            format_size(partial.shown_bytes),
             start_line,
-            format_size(snapshot.last_line_bytes),
+            format_size(partial.total_bytes),
             full_output
         ));
     } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
@@ -553,4 +524,34 @@ pub(crate) fn create_output_file(data_dir: &Path) -> Result<(PathBuf, File)> {
         "failed to create a unique output file in {}",
         directory.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminated_long_line_reports_its_full_size_across_rolling_trims() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = OutputAccumulator::new(dir.path());
+        output.append(b"header\n");
+        for _ in 0..10 {
+            output.append(&vec![b'x'; MAX_BYTES]);
+        }
+        output.append(b"\n");
+        output.finish();
+        let text = format_output(&output.snapshot(), "");
+        assert!(text.contains("Showing last 50.0KB of line 2 (line is 500.0KB)"));
+    }
+
+    #[test]
+    fn partial_line_counts_exclude_trailing_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = OutputAccumulator::new(dir.path());
+        output.max_bytes = 8;
+        output.append("header\n012345678界\n\n\n".as_bytes());
+        output.finish();
+        let text = format_output(&output.snapshot(), "");
+        assert!(text.starts_with("678界\n\n[Showing last 6B of line 2 (line is 12B)"));
+    }
 }

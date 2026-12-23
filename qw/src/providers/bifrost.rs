@@ -16,6 +16,15 @@ const DEFAULT_MAX_TOKENS: u64 = 8_192;
 #[derive(Debug)]
 pub struct Bifrost;
 
+pub(super) fn configured_base_url(credential: Option<&super::StoredCredential>) -> String {
+    credential
+        .and_then(|credential| credential.base_url.clone())
+        .or_else(|| std::env::var("BIFROST_URL").ok())
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| normalize_base_url(&url).unwrap_or(url))
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
+}
+
 impl Provider for Bifrost {
     fn id(&self) -> &'static str {
         "bifrost"
@@ -42,14 +51,8 @@ impl Provider for Bifrost {
     }
 
     fn base_url(&self, data_dir: &Path) -> Option<String> {
-        load_auth(data_dir)
-            .providers
-            .get(self.id())
-            .and_then(|credential| credential.base_url.clone())
-            .or_else(|| std::env::var("BIFROST_URL").ok())
-            .filter(|url| !url.trim().is_empty())
-            .map(|url| self.normalize_base_url(&url).unwrap_or(url))
-            .or_else(|| Some(DEFAULT_BASE_URL.to_owned()))
+        let auth = load_auth(data_dir);
+        Some(configured_base_url(auth.providers.get(self.id())))
     }
 
     fn normalize_base_url(&self, value: &str) -> Result<String> {

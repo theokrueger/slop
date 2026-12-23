@@ -428,8 +428,9 @@ impl Harness for LiveHarness {
         let subagents = context.subagents.clone();
         let force_compaction_tokens = context.force_compaction_tokens;
         let (sender, receiver) = mpsc::channel();
-        let queue_state = Arc::new(Mutex::new(PendingQueues::default()));
-        self.queue = Some(Arc::clone(&queue_state));
+        // Forced compaction replaces the worker, not the run. Keep pending
+        // messages and their submission-time image snapshots across the pause.
+        let queue_state = Arc::clone(self.queue.get_or_insert_default());
         let cancellation = Arc::new(AtomicBool::new(false));
         let worker_cancellation = Arc::clone(&cancellation);
         self.cancellation = Some(cancellation);
@@ -796,10 +797,12 @@ impl Harness for LiveHarness {
                 Some(StreamUpdate::QueueDelivered(kind, item))
             }
             Ok(LiveEvent::Done(run, elapsed, model)) => {
+                if !run.paused_for_compaction {
+                    self.queue = None;
+                }
                 self.pending = Some((run, elapsed, Some(model)));
                 self.receiver = None;
                 self.cancellation = None;
-                self.queue = None;
                 self.running = false;
                 None
             }
@@ -1305,9 +1308,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_items_are_replayed_as_user_messages() {
-        let model = ModelChoice {
+    fn test_model() -> ModelChoice {
+        ModelChoice {
             input: Vec::new(),
             provider: "opencode-go".into(),
             provider_name: "OpenCode Go".into(),
@@ -1323,7 +1325,46 @@ mod tests {
             thinking_levels: Vec::new(),
             default_thinking_level: String::new(),
             apis: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn forced_compaction_preserves_undelivered_follow_ups() {
+        let (sender, receiver) = mpsc::channel();
+        let mut harness = LiveHarness {
+            running: true,
+            receiver: Some(receiver),
+            queue: Some(Arc::default()),
+            ..LiveHarness::default()
         };
+        assert!(harness.follow_up("pending"));
+        sender
+            .send(LiveEvent::Done(
+                LiveRun {
+                    items: vec![],
+                    usage: Default::default(),
+                    last_usage: Default::default(),
+                    last_context: 100,
+                    paused_for_compaction: true,
+                },
+                Duration::ZERO,
+                test_model(),
+            ))
+            .unwrap();
+        assert!(harness.poll_stream().is_none());
+        assert!(harness.poll_response().is_some());
+        assert!(harness.take_compaction_pause());
+        assert_eq!(
+            harness.unqueue_last(),
+            Some((QueueKind::FollowUp, "pending".into()))
+        );
+        harness.cancel();
+        assert!(harness.queue.is_none());
+    }
+
+    #[test]
+    fn context_items_are_replayed_as_user_messages() {
+        let model = test_model();
         let messages = history_messages(&[ChatItem::Context("synthetic goal".into())], &model);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");

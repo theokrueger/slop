@@ -250,6 +250,9 @@ pub fn process_image(
         });
     }
 
+    if options.max_width == 0 || options.max_height == 0 {
+        return Err(ProcessImageError::TooLarge);
+    }
     let mut target_width = original_width;
     let mut target_height = original_height;
     if target_width > options.max_width {
@@ -338,11 +341,22 @@ fn conversion_hint(from: Option<&str>, to: Option<&str>) -> Vec<String> {
 impl ProcessedImage {
     pub fn hints_with_dimensions(&self) -> Vec<String> {
         let mut hints = self.hints.clone();
-        if self.was_resized && self.width > 0 && self.height > 0 {
-            let scale = self.original_width as f64 / self.width as f64;
+        if (self.original_width, self.original_height) != (self.width, self.height)
+            && self.width > 0
+            && self.height > 0
+        {
+            // Rounding and the one-pixel minimum can give the axes very
+            // different scale factors, especially on thin screenshots.
+            let scale_x = self.original_width as f64 / self.width as f64;
+            let scale_y = self.original_height as f64 / self.height as f64;
+            let mapping = if scale_x == scale_y {
+                format!("Multiply coordinates by {scale_x:.2}")
+            } else {
+                format!("Multiply x by {scale_x:.4} and y by {scale_y:.4}")
+            };
             hints.push(format!(
-                "[Image: original {}x{}, displayed at {}x{}. Multiply coordinates by {:.2} to map to original image.]",
-                self.original_width, self.original_height, self.width, self.height, scale
+                "[Image: original {}x{}, displayed at {}x{}. {mapping} to map to original image.]",
+                self.original_width, self.original_height, self.width, self.height
             ));
         }
         hints
@@ -772,6 +786,35 @@ mod tests {
     }
 
     #[test]
+    fn resize_hints_account_for_rounding_on_each_axis() {
+        let bytes = png_fixture(1, 10);
+        let options = ResizeOptions {
+            max_height: 2,
+            ..ResizeOptions::default()
+        };
+        let processed = process_image(&bytes, "image/png", true, options).unwrap();
+        assert!(
+            processed.hints_with_dimensions()[0].contains("Multiply x by 1.0000 and y by 5.0000")
+        );
+    }
+
+    #[test]
+    fn zero_dimension_limits_cannot_fit_an_image() {
+        let bytes = png_fixture(2, 2);
+        for (max_width, max_height) in [(0, 1), (1, 0)] {
+            let options = ResizeOptions {
+                max_width,
+                max_height,
+                ..ResizeOptions::default()
+            };
+            assert!(matches!(
+                process_image(&bytes, "image/png", true, options),
+                Err(ProcessImageError::TooLarge)
+            ));
+        }
+    }
+
+    #[test]
     fn prefers_lossless_png_even_when_jpeg_is_smaller() {
         let image = patterned_rgba(255);
         let bytes = encode_png(&image).unwrap();
@@ -816,6 +859,7 @@ mod tests {
             assert_eq!(processed.mime_type, "image/jpeg");
             assert!(processed.was_resized);
             assert_eq!((processed.width, processed.height), (64, 64));
+            assert!(processed.hints_with_dimensions().is_empty());
             assert_eq!(BASE64.decode(&processed.data).unwrap(), expected);
         }
     }

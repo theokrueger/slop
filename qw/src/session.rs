@@ -785,6 +785,11 @@ impl SessionManager {
             return None;
         }
 
+        // Classify the retained message before including any preceding
+        // metadata (usage, model changes, etc.) in the retained suffix.
+        let starts_turn = active[cut_index].message.as_ref().is_some_and(|message| {
+            matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
+        });
         while cut_index > boundary_start {
             let previous_entry = &active[cut_index - 1];
             if previous_entry.is_compaction
@@ -798,9 +803,6 @@ impl SessionManager {
             cut_index -= 1;
         }
 
-        let starts_turn = active[cut_index].message.as_ref().is_some_and(|message| {
-            matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
-        });
         let turn_start = if starts_turn {
             None
         } else {
@@ -1820,26 +1822,22 @@ fn archive_info(path: &Path, fallback_cwd: Option<&str>) -> Option<SessionInfo> 
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
         })
         .map_or(stem, |(stem, _)| stem);
-    let parts = stem.splitn(5, '_').collect::<Vec<_>>();
-    let (created, modified, id, message_count, label) = match parts.as_slice() {
-        [created, modified, id, count, label] => (
-            created.parse::<u64>().ok()?,
+    // Session IDs may contain underscores. Read the two timestamps from
+    // the front and the count and slug (which never contain `_`) from the end.
+    let (created, rest) = stem.split_once('_')?;
+    let created = created.parse::<u64>().ok()?;
+    let (modified, id, message_count, label) = if let Some((modified, tail)) = rest.split_once('_')
+        && let Some((prefix, label)) = tail.rsplit_once('_')
+        && let Some((id, count)) = prefix.rsplit_once('_')
+    {
+        (
             modified.parse::<u64>().ok()?,
-            (*id).to_owned(),
+            id.to_owned(),
             count.parse::<usize>().ok()?,
-            (*label).to_owned(),
-        ),
-        [created, id] => {
-            let created = created.parse::<u64>().ok()?;
-            (
-                created,
-                created,
-                (*id).to_owned(),
-                0,
-                "archived session".to_owned(),
-            )
-        }
-        _ => return None,
+            label.to_owned(),
+        )
+    } else {
+        (created, rest.to_owned(), 0, "archived session".to_owned())
     };
     let header = read_archive_header(path);
     let id = header
@@ -2535,6 +2533,22 @@ mod tests {
     }
 
     #[test]
+    fn archives_with_underscores_in_the_session_id_remain_listable() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let mut manager = SessionManager::new(cwd, Some(cwd), true);
+        manager.header.id = "imported_session_123".into();
+        manager.append_message(message("hello world")).unwrap();
+        let info = read_info(manager.file().unwrap()).unwrap();
+        archive(&info, cwd).unwrap();
+        let listed = list_archived(cwd, None, false, cwd).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, manager.id());
+        assert_eq!(listed[0].message_count, 1);
+        assert_eq!(listed[0].first_message, "hello world");
+    }
+
+    #[test]
     fn archive_and_restore_collisions_keep_both_sessions_listable() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -2868,6 +2882,22 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, ChatItem::User(text) if text == "old prompt"))
         );
+    }
+
+    #[test]
+    fn usage_before_a_retained_user_message_does_not_split_the_previous_turn() {
+        let mut manager = SessionManager::in_memory(Path::new("."));
+        manager.append_message(message("old prompt")).unwrap();
+        manager
+            .append_message(ChatItem::Assistant("old reply".into()))
+            .unwrap();
+        manager.append_usage(SessionUsage::default()).unwrap();
+        manager.append_message(message("recent prompt")).unwrap();
+        let preparation = manager.prepare_compaction(1).unwrap();
+        assert!(!preparation.is_split_turn);
+        assert_eq!(preparation.messages_to_summarize.len(), 2);
+        assert!(preparation.turn_prefix_messages.is_empty());
+        assert_eq!(preparation.first_kept_entry_id, manager.entries[2].id);
     }
 
     #[test]

@@ -72,7 +72,7 @@ mod tests {
         let theme = Theme::from(&crate::config::Config::default());
         let block = SystemBlock {
             name: "aside",
-            params: "test/model".into(),
+            params: "test/model",
             body: "**bold** answer\n\n- one\n- two",
             timing: Timing::new(0, 0),
         };

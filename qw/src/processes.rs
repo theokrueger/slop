@@ -432,25 +432,37 @@ impl ProcessHub {
         self.inner.detach.request()
     }
 
-    fn ensure_capacity(state: &mut HubState, max_processes: usize) -> Result<(), String> {
-        if state.records.len() < max_processes {
-            return Ok(());
-        }
-        let finished = state
+    fn ensure_capacity(state: &HubState, max_processes: usize) -> Result<(), String> {
+        let running = state
             .records
             .iter()
-            .enumerate()
-            .filter(|(_, record)| record.status != ProcessStatus::Running)
-            .min_by_key(|(_, record)| record.last_used)
-            .map(|(index, _)| index);
-        match finished {
-            Some(index) => {
-                state.records.remove(index);
-                Ok(())
+            .filter(|record| record.status == ProcessStatus::Running)
+            .count();
+        if running >= max_processes {
+            return Err(format!(
+                "No free background process slots ({running} processes are already running). Stop one first."
+            ));
+        }
+        Ok(())
+    }
+
+    // Only discard history after the new supervisor has started successfully.
+    // A live configuration change can lower the limit by more than one slot.
+    fn prune_finished(state: &mut HubState, max_processes: usize) {
+        while state.records.len() > max_processes {
+            let Some(index) = state
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.status != ProcessStatus::Running)
+                .min_by_key(|(_, record)| record.last_used)
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            if let Some(notice) = state.records.remove(index).take_notice() {
+                state.pending_notices.push(notice);
             }
-            None => Err(format!(
-                "No free background process slots ({max_processes} processes are already running). Stop one first."
-            )),
         }
     }
 
@@ -564,7 +576,6 @@ impl ProcessHub {
                         "Process {handle} already exists. Use a different handle or rerun it after it finishes."
                     ));
                 }
-                Self::ensure_capacity(&mut state, self.max_processes())?;
                 (owner, command, timeout)
             }
             StartRequest::Rerun => {
@@ -582,6 +593,8 @@ impl ProcessHub {
                 )
             }
         };
+        let max_processes = self.max_processes();
+        Self::ensure_capacity(&state, max_processes)?;
         let child = shell_command(&command, environment)
             .spawn()
             .map_err(|error| format!("failed to start command: {error}"))?;
@@ -623,6 +636,7 @@ impl ProcessHub {
         } else {
             state.records.push(record);
         }
+        Self::prune_finished(&mut state, max_processes);
         Ok(())
     }
 
@@ -648,7 +662,8 @@ impl ProcessHub {
             let _ = child.wait();
             return Err("Background processes were shut down.".into());
         }
-        if let Err(error) = Self::ensure_capacity(&mut state, self.max_processes()) {
+        let max_processes = self.max_processes();
+        if let Err(error) = Self::ensure_capacity(&state, max_processes) {
             drop(state);
             let _ = child.kill();
             kill_process_tree(pid);
@@ -684,8 +699,6 @@ impl ProcessHub {
             stop_requested: Arc::clone(&stop_requested),
             output: ProcessOutput::from_accumulator(output),
         };
-        state.records.push(record);
-        drop(state);
         let hub = self.clone();
         let thread_handle = handle.clone();
         let spawn_result = std::thread::Builder::new()
@@ -706,11 +719,12 @@ impl ProcessHub {
                 )
             });
         if let Err(error) = spawn_result {
+            drop(state);
             kill_process_tree(pid);
-            let mut state = self.lock();
-            state.records.retain(|record| record.handle != handle);
             return Err(format!("could not start background supervisor: {error}"));
         }
+        state.records.push(record);
+        Self::prune_finished(&mut state, max_processes);
         Ok(handle)
     }
 
@@ -1432,6 +1446,64 @@ mod tests {
         assert_eq!(hub.status_view().max, 2);
         value(&call_on(&hub, cwd, json!({"action":"stop","handle":"one"})));
         value(&call_on(&hub, cwd, json!({"action":"stop","handle":"two"})));
+    }
+
+    #[test]
+    fn eviction_preserves_notices_and_failed_launch_preserves_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let hub = ProcessHub::with_max_processes(1);
+        let run = |handle: &str, command: &str| {
+            call_on(
+                &hub,
+                cwd,
+                json!({"action":"run", "handle":handle, "command":command}),
+            )
+        };
+        value(&run("first", "printf first"));
+        wait_until(|| hub.running_count() == 0);
+        // An embedded NUL makes spawning fail before the shell starts.
+        assert!(run("broken", "printf \0").is_error);
+        assert_eq!(hub.read_output("first").unwrap().output, "first");
+        value(&run("second", "printf second"));
+        wait_until(|| hub.running_count() == 0);
+        assert!(hub.read_output("first").is_err());
+        let notices = hub.take_notices();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].body, "first");
+        assert_eq!(notices[1].body, "second");
+        assert!(hub.take_notices().is_empty());
+    }
+
+    #[test]
+    fn lowering_process_limit_blocks_new_runs_and_reruns_until_capacity_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let hub = ProcessHub::with_max_processes(2);
+        value(&call_on(
+            &hub,
+            cwd,
+            json!({"action":"run","handle":"done","command":"true"}),
+        ));
+        wait_until(|| hub.running_count() == 0);
+        value(&call_on(
+            &hub,
+            cwd,
+            json!({"action":"run","handle":"busy","command":"sleep 30"}),
+        ));
+        hub.set_max_processes(1);
+        let rerun = json!({"action":"rerun","handle":"done"});
+        let new_run = json!({"action":"run","handle":"other","command":"true"});
+        assert!(call_on(&hub, cwd, rerun.clone()).is_error);
+        assert!(call_on(&hub, cwd, new_run).is_error);
+        value(&call_on(
+            &hub,
+            cwd,
+            json!({"action":"stop","handle":"busy"}),
+        ));
+        value(&call_on(&hub, cwd, rerun));
+        wait_until(|| hub.running_count() == 0);
+        assert_eq!(hub.status_view().processes.len(), 1);
     }
 
     #[test]

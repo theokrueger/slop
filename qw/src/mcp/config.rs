@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -406,15 +406,13 @@ fn validate_server(
         None => None,
     };
     let timeout = match object.get("timeout") {
-        Some(value) => {
-            let seconds = value
-                .as_f64()
-                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .ok_or_else(|| {
-                    format!("server \"{name}\": timeout must be a positive number of seconds")
-                })?;
-            Duration::from_secs_f64(seconds)
-        }
+        Some(value) => value
+            .as_f64()
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|timeout| !timeout.is_zero() && Instant::now().checked_add(*timeout).is_some())
+            .ok_or_else(|| {
+                format!("server \"{name}\": timeout must be a positive number of seconds within the supported range")
+            })?,
         None => Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS),
     };
     let protocol = match object.get("protocol") {
@@ -1745,6 +1743,24 @@ mod tests {
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.servers[0].name, "ok");
         assert_eq!(loaded.errors.len(), 2);
+    }
+
+    #[test]
+    fn invalid_timeout_ranges_do_not_prevent_loading_other_servers() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        write(
+            &user_config_path(&data),
+            r#"{"mcpServers":{
+                "overflow":{"command":"x","timeout":1e100},
+                "subnano":{"command":"x","timeout":1e-20},
+                "fractional":{"command":"x","timeout":0.25}
+            }}"#,
+        );
+        let loaded = load_config(&data, &directory.path().join("project"));
+        assert_eq!(loaded.errors.len(), 2);
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.servers[0].timeout, Duration::from_millis(250));
     }
 
     #[test]

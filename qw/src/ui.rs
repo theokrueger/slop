@@ -1731,13 +1731,17 @@ fn extend_chat_layout(
         let style = Style::default()
             .fg(theme.fg)
             .bg(item.background.unwrap_or(theme.bg));
-        let inset = if width > 4 { item.inset } else { 0 };
+        let (inset, right_inset) = if width > item.inset + item.right_inset {
+            (item.inset, item.right_inset)
+        } else {
+            (0, 0)
+        };
         let counter_width = item
             .counter
             .as_ref()
             .map_or(0, |counter| counter.width().min(width as usize));
         let content_width = width
-            .saturating_sub(inset + item.right_inset + counter_width as u16)
+            .saturating_sub(inset + right_inset + counter_width as u16)
             .max(1);
         let line = if item.single_line {
             ellipsize_line(item.line, content_width as usize, theme.fg_light)
@@ -1776,7 +1780,7 @@ fn extend_chat_layout(
             start,
             height,
             inset,
-            right_inset: item.right_inset,
+            right_inset,
             counter: item.counter,
         });
     }
@@ -1809,12 +1813,11 @@ fn apply_chat_selection(
         let screen_y = area.y + (row - visible_start) as u16;
         let text_width = (0..area.width)
             .rev()
-            .find(|x| {
-                buffer
-                    .cell((area.x + x, screen_y))
-                    .is_some_and(|cell| !cell.symbol().trim().is_empty())
+            .find_map(|x| {
+                let symbol = buffer.cell((area.x + x, screen_y))?.symbol();
+                (!symbol.trim().is_empty()).then(|| usize::from(x) + symbol.width())
             })
-            .map_or(0, |x| x as usize + 1);
+            .unwrap_or(0);
         let from = if row == start.row { start.column } else { 0 };
         let to = if row == end.row {
             end.column
@@ -1824,8 +1827,16 @@ fn apply_chat_selection(
 
         let end_column = to.min(text_width);
         let mut selected_row = String::new();
-        for column in from..end_column {
-            if let Some(cell) = buffer.cell_mut((area.x + column as u16, screen_y)) {
+        // Ratatui stores a wide grapheme in its leading cell and leaves a
+        // blank continuation cell. Copy the whole glyph when either half is
+        // selected, without inserting a spurious space after it.
+        let mut column = 0;
+        while column < end_column {
+            let Some(cell) = buffer.cell_mut((area.x + column as u16, screen_y)) else {
+                break;
+            };
+            column += cell.symbol().width().max(1);
+            if column > from {
                 selected_row.push_str(cell.symbol());
                 cell.fg = theme.fg;
                 cell.bg = theme.highlight;
@@ -2990,6 +3001,28 @@ mod tests {
     }
 
     #[test]
+    fn selection_copies_wide_characters_without_padding() {
+        let theme = Theme::from(&Config::default());
+        let area = Rect::new(0, 0, 10, 1);
+        for (start, end, expected) in [(0, 5, "界a界"), (1, 3, "界a"), (4, 5, "界")] {
+            let mut buffer = Buffer::empty(area);
+            buffer.set_string(0, 0, "界a界", Style::default());
+            let mut selection = ChatSelection::new(ChatPosition {
+                row: 0,
+                column: start,
+            });
+            selection.update_focus(ChatPosition {
+                row: 0,
+                column: end,
+            });
+            assert_eq!(
+                apply_chat_selection(&mut buffer, area, 0, &selection, &theme).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn selection_text_preserves_newlines_between_rows() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
@@ -3229,6 +3262,18 @@ mod tests {
             .unwrap();
         assert!(row(&terminal, 0).ends_with("1.2s"));
         assert!(!row(&terminal, 0).contains("(timeout"));
+    }
+
+    #[test]
+    fn narrow_chat_drops_both_user_insets_to_keep_text_visible() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::User("ab".into())]);
+        let mut terminal = Terminal::new(TestBackend::new(2, 6)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(row(&terminal, 0), "ab");
     }
 
     #[test]

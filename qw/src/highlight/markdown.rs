@@ -112,7 +112,9 @@ impl<'a> Renderer<'a> {
             Tag::Paragraph => {
                 if self.list_stack.is_empty() {
                     self.blank();
-                } else {
+                } else if !self.spans.is_empty() {
+                    // A loose list starts a paragraph immediately after its
+                    // item marker. Keep that marker for the first text line.
                     self.finish_line();
                 }
             }
@@ -290,7 +292,10 @@ impl<'a> Renderer<'a> {
     }
 
     fn finish_line(&mut self) {
-        if self.table.is_some() {
+        if self.table.is_some()
+            || (self.spans.is_empty() && self.prefix == self.continuation_prefix)
+        {
+            // A structural flush is not a new line of quote content.
             return;
         }
         let prefix = std::mem::take(&mut self.prefix);
@@ -320,11 +325,13 @@ impl<'a> Renderer<'a> {
         let Some((language, body)) = self.code.take() else {
             return;
         };
+        // Fenced info strings may include attributes after the language.
+        let language = language.split_whitespace().next().unwrap_or_default();
         if language.eq_ignore_ascii_case("mermaid") {
             if let Some(lines) = super::mermaid::render(&body, self.theme) {
                 self.output.extend(lines);
             } else {
-                self.output.extend(body.split('\n').map(|line| {
+                self.output.extend(body.lines().map(|line| {
                     Line::from(Span::styled(
                         line.to_owned(),
                         Style::default().fg(self.theme.fg_light),
@@ -333,7 +340,7 @@ impl<'a> Renderer<'a> {
             }
         } else {
             self.output
-                .extend(super::highlight_code(&language, &body, self.theme));
+                .extend(super::highlight_code(language, &body, self.theme));
         }
         if self.code_fenced {
             self.output.push(Line::from(Span::styled(
@@ -420,6 +427,32 @@ mod tests {
             span.content == "quote" && span.style.add_modifier.contains(Modifier::ITALIC)
         }));
         assert!(lines.iter().any(|line| text(line).contains("-----")));
+    }
+
+    #[test]
+    fn quote_and_loose_list_prefixes_stay_on_the_content_line() {
+        let (_, lines) = render("> quote");
+        assert_eq!(lines.iter().map(text).collect::<Vec<_>>(), ["| quote", ""]);
+        let (_, lines) = render("1. one\n\n2. two");
+        assert_eq!(
+            lines.iter().map(text).collect::<Vec<_>>(),
+            ["1. one", "2. two", ""]
+        );
+    }
+
+    #[test]
+    fn short_table_columns_fit_their_alignment_markers() {
+        let (_, lines) = render("| A | B | C |\n|:---|:---:|---:|\n| 1 | 2 | 3 |");
+        assert_eq!(text(&lines[1]), "| :- | :-: | -: |");
+        assert_eq!(lines[0].width(), lines[1].width());
+        assert_eq!(lines[1].width(), lines[2].width());
+    }
+
+    #[test]
+    fn fenced_code_uses_only_the_language_for_highlighting() {
+        let (_, lines) = render("```rust title=example\nfn main() {}\n```");
+        assert_eq!(text(&lines[0]), "```rust title=example");
+        assert!(lines[1].spans.iter().any(|span| span.content == "fn"));
     }
 
     #[test]
@@ -560,7 +593,14 @@ impl Table {
             .map(|row| row.cells.len())
             .max()
             .unwrap_or(0);
-        let mut widths = vec![0; columns];
+        // Reserve space for the alignment markers, even for empty cells.
+        let mut widths = (0..columns)
+            .map(|index| match self.alignments.get(index) {
+                Some(Alignment::Center) => 3,
+                Some(Alignment::Left | Alignment::Right) => 2,
+                _ => 1,
+            })
+            .collect::<Vec<_>>();
         for row in &self.rows {
             for (index, cell) in row.cells.iter().enumerate() {
                 widths[index] = widths[index].max(cell_width(cell));
@@ -623,8 +663,9 @@ fn render_table_separator(widths: &[usize], alignments: &[Alignment]) -> Line<'s
     for (index, width) in widths.iter().enumerate() {
         let width = (*width).max(1);
         let marker = match alignments.get(index).unwrap_or(&Alignment::None) {
-            Alignment::Right => format!("{}:", "-".repeat(width.saturating_sub(1).max(1))),
-            Alignment::Center => format!(":{}:", "-".repeat(width.saturating_sub(2).max(1))),
+            Alignment::Left => format!(":{}", "-".repeat(width - 1)),
+            Alignment::Right => format!("{}:", "-".repeat(width - 1)),
+            Alignment::Center => format!(":{}:", "-".repeat(width - 2)),
             _ => "-".repeat(width),
         };
         spans.push(Span::raw(format!("| {marker} ")));

@@ -1117,6 +1117,15 @@ impl App {
         }
     }
 
+    fn stop_compaction(&mut self) {
+        self.compaction = None;
+        if std::mem::take(&mut self.resume_after_compaction) {
+            self.harness.cancel();
+            self.restore_queued_drafts();
+        }
+        self.status.state = SessionState::Done;
+    }
+
     pub fn poll_compaction(&mut self) {
         let Some(receiver) = &self.compaction else {
             return;
@@ -1132,8 +1141,7 @@ impl App {
                         run.system_prompt,
                     ),
                     Err(error) => {
-                        self.resume_after_compaction = false;
-                        self.status.state = SessionState::Done;
+                        self.stop_compaction();
                         self.push_chat(ChatItem::Error {
                             source: "compaction".into(),
                             body: format!("Compaction failed: {error:#}"),
@@ -1144,9 +1152,7 @@ impl App {
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.compaction = None;
-                self.resume_after_compaction = false;
-                self.status.state = SessionState::Done;
+                self.stop_compaction();
                 self.push_chat(ChatItem::Error {
                     source: "compaction".into(),
                     body: "Compaction ended unexpectedly.".into(),
@@ -2020,7 +2026,6 @@ impl App {
     }
 
     fn start_compaction_with_resume(&mut self, manual: bool, resume: bool) -> bool {
-        self.resume_after_compaction = false;
         if self.compaction.is_some() {
             if manual {
                 self.chat.push(ChatItem::System {
@@ -2105,8 +2110,7 @@ impl App {
             outcome.details,
             Some(&system_prompt),
         ) {
-            self.resume_after_compaction = false;
-            self.status.state = SessionState::Done;
+            self.stop_compaction();
             self.push_chat(ChatItem::Error {
                 source: "compaction".into(),
                 body: format!("Could not save compaction: {error:#}"),
@@ -2461,7 +2465,9 @@ impl App {
             draft.push_str(&text);
         }
         if self.picker_open() || self.command_menu_draft.is_some() {
-            let cursor = if let Some((previous, cursor)) = self.command_menu_draft.take() {
+            let cursor = if let Some((previous, cursor)) = self.command_menu_draft.take()
+                && !previous.is_empty()
+            {
                 let offset = draft.len() + 1;
                 draft.push('\n');
                 draft.push_str(&previous);
@@ -3462,11 +3468,9 @@ impl App {
             self.close_menu();
             self.restore_command_draft();
         } else {
-            if !self.editor.is_empty() {
-                self.command_menu_draft =
-                    Some((self.editor.text().to_owned(), self.editor.cursor()));
-                self.editor.clear();
-            }
+            // Even an empty draft keeps command mode active after Tab.
+            let cursor = self.editor.cursor();
+            self.command_menu_draft = Some((self.editor.take(), cursor));
             self.command_menu = true;
             self.menu_key = None;
             self.sync_menu();
@@ -4577,9 +4581,7 @@ impl App {
             self.pause_goal_after_interrupt();
             self.clear_evaluating_state();
         } else if self.compaction.is_some() {
-            self.compaction = None;
-            self.resume_after_compaction = false;
-            self.status.state = SessionState::Done;
+            self.stop_compaction();
         } else {
             self.should_quit = true;
         }
@@ -6827,6 +6829,43 @@ mod tests {
         push(StreamUpdate::Text("answer".into()));
         app.poll_harness();
         assert_eq!(app.status.state, SessionState::Working);
+    }
+
+    #[test]
+    fn failed_or_cancelled_compaction_recovers_pending_input() {
+        for cancel in [true, false] {
+            let mut app = App::new("qw".into());
+            let (sender, receiver) = mpsc::channel();
+            app.compaction = Some(receiver);
+            app.resume_after_compaction = true;
+            app.follow_up_queue.push_back("still pending".into());
+            assert!(!app.start_compaction(true));
+            assert!(app.resume_after_compaction);
+            drop(sender);
+            if cancel {
+                app.cancel();
+            } else {
+                app.poll_compaction();
+            }
+            assert!(!app.resume_after_compaction);
+            assert_eq!(app.editor.text(), "still pending");
+            assert_eq!(app.queued_message_count(), 0);
+        }
+    }
+
+    #[test]
+    fn empty_alt_x_draft_survives_tab_and_blocks_unmatched_submission() {
+        let mut app = App::new("qw".into());
+        app.handle_event(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_event(Event::Paste("name".into()));
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_event(Event::Paste("not a command".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.chat.is_empty());
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.editor.is_empty());
+        assert!(app.tree_view.is_none());
     }
 
     #[test]

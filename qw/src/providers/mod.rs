@@ -628,9 +628,18 @@ fn prepare_request(
 ) -> Result<(String, ureq::Response)> {
     let provider =
         find(&model.provider).with_context(|| format!("unknown provider {}", model.provider))?;
-    let key = resolved_key(data_dir, provider)
-        .context("provider is not logged in and no API key environment variable is set")?;
+    let (key, configured_base) = resolved_credentials(data_dir, provider);
+    let key =
+        key.context("provider is not logged in and no API key environment variable is set")?;
     let (api, base_url) = select_api(model)?;
+    // A cached catalog or active session can outlive a gateway change. Never
+    // send the new credentials or conversation to the previous gateway.
+    if let Some(configured_base) = configured_base {
+        anyhow::ensure!(
+            base_url.trim_end_matches('/') == configured_base,
+            "provider gateway changed; refresh the model catalog and reselect the model"
+        );
+    }
     let endpoint = format!(
         "{}{}",
         base_url.trim_end_matches('/'),
@@ -1823,6 +1832,21 @@ fn stream_messages(
     finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
+fn merge_response_call(builder: &mut ToolCallBuilder, item: &serde_json::Value) {
+    // call_id links the tool result; id only identifies the output item.
+    if let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) {
+        builder.id = id.to_owned();
+    } else if builder.id.is_empty() {
+        builder.id = item["id"].as_str().unwrap_or_default().to_owned();
+    }
+    if let Some(name) = item["name"].as_str().filter(|name| !name.is_empty()) {
+        builder.name = name.to_owned();
+    }
+    if let Some(arguments) = item["arguments"].as_str().filter(|args| !args.is_empty()) {
+        builder.arguments = arguments.to_owned();
+    }
+}
+
 fn stream_responses(
     reader: impl std::io::Read,
     mut on_event: impl FnMut(StreamEvent),
@@ -1881,24 +1905,6 @@ fn stream_responses(
                     on_event(StreamEvent::Thinking(piece.to_owned()));
                 }
             }
-            "response.output_item.added" => {
-                let item = &event["item"];
-                if item["type"] == "reasoning" {
-                    thinking_signature = Some(item.to_string());
-                }
-                if item["type"] == "function_call" {
-                    let index = event["output_index"].as_u64().unwrap_or(0) as usize;
-                    tools.entry(index).or_insert_with(|| ToolCallBuilder {
-                        id: item["call_id"]
-                            .as_str()
-                            .or_else(|| item["id"].as_str())
-                            .unwrap_or_default()
-                            .to_owned(),
-                        name: item["name"].as_str().unwrap_or_default().to_owned(),
-                        arguments: String::new(),
-                    });
-                }
-            }
             "response.function_call_arguments.delta" => {
                 let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                 tools
@@ -1909,11 +1915,12 @@ fn stream_responses(
             }
             "response.function_call_arguments.done" => {
                 let index = event["output_index"].as_u64().unwrap_or(0) as usize;
-                if let Some(builder) = tools.get_mut(&index) {
-                    builder.arguments = event["arguments"].as_str().unwrap_or("{}").to_owned();
+                if let Some(arguments) = event["arguments"].as_str().filter(|args| !args.is_empty())
+                {
+                    tools.entry(index).or_default().arguments = arguments.to_owned();
                 }
             }
-            "response.output_item.done" => {
+            "response.output_item.added" | "response.output_item.done" => {
                 let item = &event["item"];
                 if item["type"] == "reasoning" {
                     thinking_signature = Some(item.to_string());
@@ -1921,19 +1928,7 @@ fn stream_responses(
                 if item["type"] == "function_call" {
                     let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                     let builder = tools.entry(index).or_default();
-                    if builder.id.is_empty() {
-                        builder.id = item["call_id"]
-                            .as_str()
-                            .or_else(|| item["id"].as_str())
-                            .unwrap_or_default()
-                            .to_owned();
-                    }
-                    if builder.name.is_empty() {
-                        builder.name = item["name"].as_str().unwrap_or_default().to_owned();
-                    }
-                    if let Some(arguments) = item["arguments"].as_str() {
-                        builder.arguments = arguments.to_owned();
-                    }
+                    merge_response_call(builder, item);
                 }
             }
             "response.completed"
@@ -1959,17 +1954,19 @@ fn stream_responses(
                     "provider stream omitted final response"
                 );
                 completed = true;
-                if tools.is_empty() {
-                    for call in parse_tool_calls("responses", response) {
-                        let index = tools.len();
-                        tools.insert(
-                            index,
-                            ToolCallBuilder {
-                                id: call.id,
-                                name: call.name,
-                                arguments: call.arguments,
-                            },
-                        );
+                // The final output is a snapshot, not another delta. A gateway
+                // may stream only part of a call or omit parallel calls entirely.
+                if let Some(output) = response["output"].as_array() {
+                    let mut final_tools = BTreeMap::new();
+                    for (index, item) in output.iter().enumerate() {
+                        if item["type"] == "function_call" {
+                            let mut builder = tools.remove(&index).unwrap_or_default();
+                            merge_response_call(&mut builder, item);
+                            final_tools.insert(index, builder);
+                        }
+                    }
+                    if !final_tools.is_empty() {
+                        tools = final_tools;
                     }
                 }
                 if text.is_empty() {
@@ -2536,9 +2533,12 @@ pub fn refresh(data_dir: &Path, provider_id: &str) -> Result<RefreshReport> {
 }
 
 fn refresh_provider(data_dir: &Path, provider: &dyn Provider) -> Result<RefreshReport> {
-    let endpoint = provider.models_endpoint(data_dir);
+    let (key, configured_base) = resolved_credentials(data_dir, provider);
+    let endpoint = configured_base
+        .map(|base| format!("{base}/models"))
+        .unwrap_or_else(|| provider.models_endpoint(data_dir));
     let mut request = ureq::get(&endpoint).timeout(Duration::from_secs(20));
-    if let Some(key) = resolved_key(data_dir, provider) {
+    if let Some(key) = key {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
     for (name, value) in provider.request_headers(data_dir, "") {
@@ -2599,10 +2599,14 @@ fn http_error(error: ureq::Error) -> anyhow::Error {
 
 /// Current credential token for a provider, for features such as MCP `auth`.
 pub fn access_token(data_dir: &Path, provider_id: &str) -> Option<String> {
-    find(provider_id).and_then(|provider| resolved_key(data_dir, provider))
+    find(provider_id).and_then(|provider| resolved_credentials(data_dir, provider).0)
 }
 
-fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
+// Resolve the gateway and key from one snapshot, even during concurrent login.
+fn resolved_credentials(
+    data_dir: &Path,
+    provider: &dyn Provider,
+) -> (Option<String>, Option<String>) {
     let mut auth = load_auth(data_dir);
     if provider.id() == "openai-plan" && auth.providers.contains_key(provider.id()) {
         let mut changed = false;
@@ -2627,16 +2631,21 @@ fn resolved_key(data_dir: &Path, provider: &dyn Provider) -> Option<String> {
         if changed {
             let _ = save_auth(data_dir, &auth);
         }
-        return auth
-            .providers
-            .get(provider.id())
-            .map(|credential| credential.api_key.clone());
+        return (
+            auth.providers
+                .get(provider.id())
+                .map(|credential| credential.api_key.clone()),
+            None,
+        );
     }
-    auth.providers
-        .get(provider.id())
+    let credential = auth.providers.get(provider.id());
+    let configured_base =
+        (provider.id() == "bifrost").then(|| bifrost::configured_base_url(credential));
+    let key = credential
         .map(|credential| credential.api_key.clone())
         .or_else(|| provider.auth_env().iter().find_map(|name| env_value(name)))
-        .or_else(|| provider.anonymous_api_key().map(str::to_owned))
+        .or_else(|| provider.anonymous_api_key().map(str::to_owned));
+    (key, configured_base)
 }
 
 fn openai_plan_account(data_dir: &Path) -> Option<String> {
@@ -3722,6 +3731,38 @@ mod tests {
     }
 
     #[test]
+    fn responses_final_output_repairs_partial_calls_and_adds_missing_parallel_calls() {
+        let stream = sse_data(&[
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","name":"read"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning"},{"type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"},{"type":"function_call","call_id":"call_2","name":"list","arguments":"{}"}]}}"#,
+        ]);
+        let calls = stream_responses(stream.as_bytes(), |_| {})
+            .unwrap()
+            .tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].arguments, r#"{"path":"a"}"#);
+        assert_eq!(calls[1].id, "call_2");
+    }
+
+    #[test]
+    fn responses_empty_done_fields_do_not_erase_arguments() {
+        let stream = sse_data(&[
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","name":"read"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{\"path\":\"a\"}"}"#,
+            r#"{"type":"response.function_call_arguments.done"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","arguments":""}}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+        ]);
+        let calls = stream_responses(stream.as_bytes(), |_| {})
+            .unwrap()
+            .tool_calls;
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].arguments, r#"{"path":"a"}"#);
+    }
+
+    #[test]
     fn responses_usage_survives_a_second_terminal_event() {
         let stream = sse_data(&[
             r#"{"type":"response.output_text.delta","delta":"done"}"#,
@@ -4237,6 +4278,26 @@ mod tests {
         let visible = visible_models(directory.path());
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "openai/two");
+    }
+
+    #[test]
+    fn bifrost_rejects_a_stale_gateway_before_sending_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut model = test_model("chat-completions");
+        model.provider = "bifrost".into();
+        model.apis.insert(
+            "chat-completions".into(),
+            "http://127.0.0.1:1/openai/v1".into(),
+        );
+        login_with_base_url(
+            directory.path(),
+            "bifrost",
+            "new-key",
+            Some("https://new.test"),
+        )
+        .unwrap();
+        let error = complete(directory.path(), &model, "session", &[], &[], None).unwrap_err();
+        assert!(error.to_string().contains("gateway changed"), "{error:#}");
     }
 
     #[test]

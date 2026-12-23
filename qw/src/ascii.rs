@@ -26,10 +26,18 @@ pub(crate) fn image_lines(
     theme: &Theme,
     background: Color,
 ) -> Vec<Line<'static>> {
-    FORCE_COLORS.call_once(|| colored::control::set_override(true));
-    let target_size = NonZeroU32::new(u32::from(width.saturating_sub(2).max(1)));
-    let Some(target_size) = target_size else {
+    // Artem divides by its column count and can upscale a single row to
+    // twice the source width when the whole image fits in one tile.
+    if width == 0 || image.width() == 0 || image.height() == 0 {
         return Vec::new();
+    }
+    FORCE_COLORS.call_once(|| colored::control::set_override(true));
+    let target_size =
+        NonZeroU32::new(u32::from(width.saturating_sub(2))).unwrap_or(NonZeroU32::MIN);
+    let image = if image.width() / target_size.get() > image.height() {
+        image.thumbnail(target_size.get(), 1)
+    } else {
+        image
     };
     let config = artem::ConfigBuilder::new()
         .characters(UNICODE_RAMP.to_owned())
@@ -209,6 +217,24 @@ mod tests {
         assert_eq!(line.spans[0].style.fg, Some(Color::Rgb(10, 20, 30)));
         assert_eq!(line.spans[1].content, "B");
         assert_eq!(line.spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn handles_empty_images_and_wide_strips_in_narrow_views() {
+        let theme = Theme::from(&crate::config::Config::default());
+        for (width, height, cells) in [(0, 1, 80), (1, 0, 80), (1, 1, 0)] {
+            assert!(
+                image_lines(
+                    DynamicImage::new_rgb8(width, height),
+                    cells,
+                    &theme,
+                    theme.tool_bg
+                )
+                .is_empty()
+            );
+        }
+        let strip = DynamicImage::new_rgb8(65536, 1);
+        assert_eq!(image_lines(strip, 1, &theme, theme.tool_bg).len(), 1);
     }
 
     #[test]
