@@ -1117,14 +1117,10 @@ impl SubagentHub {
         let data_dir = record.data_dir.clone();
         let config_dir = record.config_dir.clone();
         let session_id = record.session_id.clone();
-        let parent = record.parent.clone();
-        let mut system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model_label));
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&subagent_prompt_with_limit(
-            path,
-            &parent,
-            self.max_subagents(),
-        ));
+        let system_prompt = crate::system_prompt::with_preamble(
+            &subagent_preamble(path),
+            &crate::system_prompt::build(&cwd, &data_dir),
+        );
         let task = TurnTask {
             path: path.to_owned(),
             model: model_label,
@@ -1952,105 +1948,38 @@ pub(crate) fn is_tool(name: &str) -> bool {
 /// The single subagent interface, declared once with a stable schema so the
 /// request prefix does not change between model calls and invalidate provider
 /// prompt caching.
-pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-    ToolSpec {
-        name: AGENT_TOOL.into(),
-        description: "Manage background subagents. Choose `action`: `spawn` creates a new agent and returns its canonical task name; `message` sends a message and wakes an idle worker; `wait` waits for mailbox updates; `list` lists live agents; `stop` stops a worker's current turn and releases its slot.".into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": AGENT_ACTIONS,
-                    "description": "Operation to perform: spawn, message, wait, list, or stop."
-                },
-                "task_name": {"type": "string", "description": "spawn: task name for the new agent. Use lowercase letters, digits, and underscores."},
-                "message": {"type": "string", "description": "spawn: initial task. message: text for the target agent."},
-                "fork_turns": {"type": "string", "description": "spawn: use \"none\" for a fresh context, or omit / use \"all\" to inherit the full conversation history."},
-                "model": {"type": "string", "description": "spawn: optional model override (provider/id). Omit unless the user explicitly asks for another model."},
-                "thinking_level": {"type": "string", "description": "spawn: optional thinking level override. Omit to inherit the current thinking level."},
-                "target": {"type": "string", "description": "message/stop: agent id or canonical task name from spawn."},
-                "timeout_ms": {"type": "integer", "description": "wait: maximum time to wait in milliseconds (default 30000, minimum 10000, maximum 3600000)."},
-                "path_prefix": {"type": "string", "description": "list: task-path prefix filter without a trailing slash."}
+pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| ToolSpec {
+    name: AGENT_TOOL.into(),
+    description: "manage background subagents (`spawn`, `message`, `wait`, `list`, `stop`).".into(),
+    parameters: json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": AGENT_ACTIONS,
+                "description": "operation to perform"
             },
-            "required": ["action"],
-            "additionalProperties": false
-        }),
-    }
+            "task_name": {"type": "string", "description": "spawn: task name (lowercase letters, digits, underscores)"},
+            "message": {"type": "string", "description": "spawn: initial task; message: message text"},
+            "fork_turns": {"type": "string", "description": "spawn: `none` for a fresh context, `all` to inherit the conversation history"},
+            "model": {"type": "string", "description": "spawn: optional model override (provider/id)"},
+            "thinking_level": {"type": "string", "description": "spawn: optional thinking level override"},
+            "target": {"type": "string", "description": "message/stop: agent id or task path"},
+            "timeout_ms": {"type": "integer", "description": "wait: timeout in milliseconds (default 30000, min 10000, max 3600000)"},
+            "path_prefix": {"type": "string", "description": "list: task-path prefix filter"}
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    }),
 });
 
-#[cfg(test)]
-pub(crate) fn root_prompt() -> String {
-    root_prompt_with_limit(DEFAULT_MAX_RUNNING_AGENTS)
+pub(crate) fn root_preamble() -> String {
+    "you are the root orchestrator in a team of collaborative agents communicating via the `agent` tool.".to_owned()
 }
 
-pub(crate) fn root_prompt_with_limit(concurrency: usize) -> String {
+pub(crate) fn subagent_preamble(path: &str) -> String {
     format!(
-        r#"You are `root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
-
-At the start of your turn, you are the active agent.
-You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-Use the single `agent` tool with `action` set to `"spawn"` to create a new agent, `"message"` to send a message (an idle worker starts a new turn in its existing conversation), `"wait"` to wait for mailbox updates, `"list"` to inspect agents, or `"stop"` to stop a worker's current turn and release its slot.
-Child agents can also spawn their own sub-agents.
-You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.
-
-Do not spawn sub-agents unless the user or applicable project instructions explicitly ask for sub-agents, delegation, or parallel agent work.
-
-All agents share the same directory and filesystem as you, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
-
-There are {concurrency} available subagent slots; the root agent does not consume a slot, so up to {concurrency} subagents can be active at once.
-When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling. If a subagent's result is needed before you can answer, use `action: "wait"` or continue other work while it runs.
-Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
-
-You will receive messages in user-role context in the form:
-```
-Message Type: MESSAGE | FINAL_ANSWER
-Task name: <recipient>
-Sender: <author>
-Payload:
-<payload text>
-```
-Address agents by the canonical task paths returned by `spawn`.
-"#
-    )
-}
-
-#[cfg(test)]
-fn subagent_prompt(path: &str, parent: &str) -> String {
-    subagent_prompt_with_limit(path, parent, DEFAULT_MAX_RUNNING_AGENTS)
-}
-
-fn subagent_prompt_with_limit(path: &str, parent: &str, concurrency: usize) -> String {
-    format!(
-        r#"You are an agent in a team of agents collaborating to complete a task. Your task path is `{path}`; your parent is `{parent}`.
-
-You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-Use the single `agent` tool with `action` set to `"spawn"` to create a new agent, `"message"` to send a message (an idle worker starts a new turn in its existing conversation), `"wait"` to wait for mailbox updates, `"list"` to inspect agents, or `"stop"` to stop a worker's current turn and release its slot.
-Child agents can also spawn their own sub-agents.
-
-When you provide your final response, that content is delivered back to your parent agent automatically. Use `action: "wait"` only to wait for updates from agents you have spawned.
-
-Do not spawn sub-agents unless the user or applicable project instructions explicitly ask for sub-agents, delegation, or parallel agent work.
-
-All agents share the same directory and filesystem, and use the same current working directory. Edits made by one agent are immediately visible to all other agents.
-
-There are {concurrency} available subagent slots; the root agent does not consume a slot, so up to {concurrency} subagents can be active at once.
-When using `action: "wait"`, prefer longer waits (minutes) to avoid busy polling.
-Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.
-
-You will receive messages in user-role context in the form:
-```
-Message Type: MESSAGE | FINAL_ANSWER
-Task name: <recipient>
-Sender: <author>
-Payload:
-<payload text>
-```
-Address agents by the canonical task paths returned by `spawn`.
-"#
+        "you are an agent under `{path}` in a team of collaborative agents communicating via the `agent` tool."
     )
 }
 
@@ -3159,17 +3088,15 @@ mod tests {
     }
 
     #[test]
-    fn root_and_child_prompts_follow_the_codex_guidance() {
-        let root = root_prompt();
-        assert!(root.contains("You are `root`"));
-        assert!(root.contains("available subagent slots"));
-        assert!(root.contains("Use the single `agent` tool with `action`"));
-        assert!(!root.contains("`agent_spawn`"));
-        assert!(root.contains("Message Type: MESSAGE | FINAL_ANSWER"));
-        let child = subagent_prompt("worker", ROOT);
-        assert!(child.contains("Your task path is `worker`"));
-        assert!(child.contains("delivered back to your parent agent automatically"));
-        assert!(child.contains("Message Type: MESSAGE | FINAL_ANSWER"));
+    fn preambles_name_the_agent_role_and_tool() {
+        assert_eq!(
+            root_preamble(),
+            "you are the root orchestrator in a team of collaborative agents communicating via the `agent` tool."
+        );
+        assert_eq!(
+            subagent_preamble("research/tests"),
+            "you are an agent under `research/tests` in a team of collaborative agents communicating via the `agent` tool."
+        );
     }
 
     #[test]

@@ -14,12 +14,12 @@ const MAX_DESCRIPTION_CHARS: usize = 200;
 pub(super) fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME.into(),
-        description: "Find MCP tools by name, server, or what they do. Matching tools are available to call on the next model request; this tool does not execute them.".into(),
+        description: "search mcp tools by name, server, or description. matches become callable on the next request.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": format!("Keywords for the tool or task (up to {MAX_QUERY_CHARS} characters)")},
-                "limit": {"type": "integer", "description": format!("Maximum matches, 1–{MAX_LIMIT} (default {DEFAULT_LIMIT})")}
+                "query": {"type": "string", "description": format!("search keywords (up to {MAX_QUERY_CHARS} characters)")},
+                "limit": {"type": "integer", "description": format!("maximum matches (1-{MAX_LIMIT}, default {DEFAULT_LIMIT})")}
             },
             "required": ["query"]
         }),

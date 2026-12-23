@@ -449,13 +449,6 @@ impl Harness for LiveHarness {
                         model.clone(),
                         thinking_level.clone(),
                     );
-                    let mut prompt = system_prompt;
-                    if !prompt.is_empty() {
-                        prompt.push_str("\n\n");
-                    }
-                    prompt.push_str(&crate::subagents::root_prompt_with_limit(
-                        surface.hub.max_subagents(),
-                    ));
                     let guard = crate::subagents::RootRunGuard::new(hub);
                     (
                         crate::tools::RunTools::with_subagents(
@@ -464,7 +457,10 @@ impl Harness for LiveHarness {
                             &cwd,
                             surface,
                         ),
-                        prompt,
+                        crate::system_prompt::with_preamble(
+                            &crate::subagents::root_preamble(),
+                            &system_prompt,
+                        ),
                         Some(guard),
                     )
                 }

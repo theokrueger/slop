@@ -141,7 +141,7 @@ pub fn evaluator_tools() -> Vec<ToolSpec> {
         "properties": {
             "reason": {
                 "type": "string",
-                "description": "short evidence-based explanation for the verdict"
+                "description": "short explanation for the verdict"
             }
         },
         "required": ["reason"]
@@ -149,12 +149,12 @@ pub fn evaluator_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: GOAL_PASS_TOOL.into(),
-            description: "Report that the user's goal has been fully achieved. The agent's summary must show that every requirement is complete.".into(),
+            description: "report that the goal is achieved.".into(),
             parameters: reason.clone(),
         },
         ToolSpec {
             name: GOAL_FAIL_TOOL.into(),
-            description: "Report that the user's goal has not been achieved yet because the summary shows missing, incomplete, or unverified requirements.".into(),
+            description: "report that the goal is not achieved.".into(),
             parameters: reason,
         },
     ]

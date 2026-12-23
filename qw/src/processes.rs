@@ -1051,20 +1051,20 @@ pub(crate) fn is_tool(name: &str) -> bool {
 pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
     ToolSpec {
         name: BACKGROUND_TOOL.into(),
-        description: "Manage named background bash processes. Choose `action`: `run` starts a command under a handle and returns immediately; `rerun` starts a finished handle again with its saved command and timeout, replacing its output; `list` lists tracked processes; `await` waits for a process to exit or a timeout and returns new output; `output` reads new output without waiting; `stop` terminates a running process and returns remaining output.".into(),
+        description: "manage named background bash processes (`run`, `rerun`, `list`, `await`, `output`, `stop`).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
-                    "description": "Operation to perform: run, rerun, list, await, stop, or output."
+                    "description": "operation to perform"
                 },
-                "handle": {"type": "string", "description": "run: name for the process (1-32 lowercase letters, digits, underscores, or hyphens). rerun: existing finished handle. await/output/stop: existing process handle."},
-                "command": {"type": "string", "description": "run: shell command to execute in the current working directory."},
-                "timeout": {"type": "number", "description": "run: optional timeout in seconds; when it expires the process is terminated."},
-                "timeout_ms": {"type": "integer", "description": "await: maximum time to wait in milliseconds (default 30000, maximum 3600000). Output is returned if the wait times out."},
-                "handle_prefix": {"type": "string", "description": "list: optional handle prefix filter."}
+                "handle": {"type": "string", "description": "process handle; run: new name (1-32 lowercase letters, digits, underscores, hyphens)"},
+                "command": {"type": "string", "description": "run: shell command"},
+                "timeout": {"type": "number", "description": "run: timeout in seconds"},
+                "timeout_ms": {"type": "integer", "description": "await: timeout in milliseconds (default 30000, max 3600000)"},
+                "handle_prefix": {"type": "string", "description": "list: handle prefix filter"}
             },
             "required": ["action"],
             "additionalProperties": false
@@ -1592,7 +1592,7 @@ mod tests {
         ));
         assert_eq!(failed["status"], "exited");
         assert_eq!(failed["exit_code"], 3);
-        assert_eq!(failed["output"], "bad");
+        assert!(failed["output"].as_str().unwrap().starts_with("bad"));
     }
 
     #[cfg(unix)]

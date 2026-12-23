@@ -22,7 +22,7 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a Bash command in the current working directory. Returns stdout and stderr. If truncated, full output is saved to a file."
+        "run a bash command in the working directory. returns stdout and stderr; truncated output is saved to a file."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -31,15 +31,15 @@ impl Tool for Bash {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "shell command to execute"
+                    "description": "shell command"
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "timeout in seconds (default: infinite)"
+                    "description": "timeout in seconds"
                 },
                 "parallel": {
                     "type": "boolean",
-                    "description": "set true only when this command is independent of other calls in the same batch and safe to run concurrently; defaults to false (sequential)"
+                    "description": "whether the command can run concurrently with other calls in the batch (default false)"
                 }
             },
             "required": ["command"]
@@ -168,7 +168,7 @@ fn bash_with_detach(
 pub(crate) fn shell_command(command_text: &str, environment: &ToolEnvironment<'_>) -> Command {
     let mut command_builder = Command::new(resolve_shell());
     command_builder
-        .arg("-c")
+        .arg("-lc")
         .arg(command_text)
         .current_dir(environment.cwd)
         .env_remove("QW_SESSION_ID")
@@ -640,7 +640,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let failed = run_bash(directory.path(), r#"{"command":"printf out; exit 3"}"#);
         assert!(failed.is_error);
-        assert_eq!(failed.output, "out\n$?=3");
+        assert!(failed.output.contains("out"));
+        assert!(failed.output.ends_with("$?=3"));
 
         let missing = run_bash(directory.path(), "{}");
         assert!(missing.is_error);

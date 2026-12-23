@@ -2065,7 +2065,7 @@ impl App {
         };
         let cwd = self.session.cwd().to_owned();
         let data_dir = self.provider_data_dir.clone();
-        let system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model));
+        let system_prompt = crate::system_prompt::build(&cwd, &data_dir);
         let thinking_level = self.status.thinking_level.clone();
         let session_id = format!("{}-compact", self.session.id());
         let (sender, receiver) = mpsc::channel();
@@ -2944,7 +2944,7 @@ impl App {
         let system_prompt = self
             .session
             .compaction_system_prompt()
-            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, Some(&model)));
+            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir));
         let thinking_level = self.status.thinking_level.clone();
         let session_id = self.session.id().to_owned();
         let question = question.to_owned();
@@ -4985,7 +4985,7 @@ impl App {
         let system_prompt = self
             .session
             .compaction_system_prompt()
-            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir, model.as_ref()));
+            .unwrap_or_else(|| crate::system_prompt::build(&cwd, &data_dir));
         let force_compaction_tokens = model
             .as_ref()
             .and_then(compaction::CompactionBudget::from_model)

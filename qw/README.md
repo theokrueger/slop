@@ -142,7 +142,10 @@ directory and filesystem, and can spawn its own descendants. A full-history fork
 child with a fresh context. Spawned agents inherit the parent's model and
 thinking level by default, with optional `model` and `thinking_level`
 overrides. The single tool declaration stays unchanged between requests,
-keeping the request prefix stable for provider prompt caching.
+keeping the request prefix stable for provider prompt caching. Each turn's
+system prompt opens with its role: the root is "the root orchestrator", and a
+subagent is "an agent under `<path>`" in a team communicating via the `agent`
+tool.
 
 At most `max_subagents` (default 5) subagents can run at once; the root agent
 does not consume a slot. There is no cap on the total number of subagents retained per session.
@@ -303,15 +306,13 @@ qw loads a system prompt from the first available location:
 2. `<cwd>/SYSTEM.md`
 3. `~/.local/share/qw/SYSTEM.md`
 
-An optional `APPEND_SYSTEM.md` from the same search order is appended inside an
-`<addendum>` section. If no system prompt exists, a small built-in qw prompt is
-used. The assembled prompt also includes the current working directory and
-model; tool schemas are sent separately with each request. This repository
-includes example `SYSTEM.md` and `APPEND_SYSTEM.md` files.
+If no system prompt exists, a small built-in qw prompt is used. The assembled
+prompt also includes the current working directory; tool schemas are sent
+separately with each request. This repository includes an example `SYSTEM.md`.
 
 ## Tools
 
-The model receives a built-in `bash` tool. It runs commands with `bash -c` in
+The model receives a built-in `bash` tool. It runs commands with `bash -lc` in
 the session working directory, combines stdout/stderr as they
 stream in, and reports nonzero exits as tool errors. The timeout is optional
 with no default: a positive number of seconds, rejected outright if non-finite,
@@ -710,7 +711,7 @@ background shell processes can run concurrently. Both must be at least 1.
 - `menu`: shared command and `@` file-mention completion menu
 - `providers`: provider registry and implementations, auth, visibility, and cached catalogs
 - `session`: append-only JSONL session storage, listing, continue, and resume
-- `system_prompt`: project/global system and append prompt discovery
+- `system_prompt`: project/global system prompt discovery
 - `tools`: built-in tool specifications and the bash runner
 - `runtime`: terminal lifecycle, event dispatch, and external-editor resume
 - `ui`: cached Ratatui rendering; stable frames use visible rows and appends are incremental

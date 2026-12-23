@@ -19,7 +19,7 @@ impl Tool for ViewImage {
     }
 
     fn description(&self) -> &'static str {
-        "Read an image file and attach it to the conversation as an image content block. Use this to inspect screenshots, diagrams, photos, and other images. Supported formats include PNG, JPEG, GIF, WebP, and BMP."
+        "read an image file and attach it to the conversation as an image content block. supports png, jpeg, gif, webp, and bmp."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -28,7 +28,7 @@ impl Tool for ViewImage {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the image file, relative to the working directory or absolute"
+                    "description": "image file path, relative or absolute"
                 }
             },
             "required": ["path"]
