@@ -79,6 +79,10 @@ fn main() -> Result<()> {
         project_label(session.cwd()),
         Box::new(LiveHarness::default()),
     );
+    app.configure_limits(
+        config.general.max_subagents,
+        config.general.max_async_processes,
+    );
     // Register the default even on resume, so /models can mark it. The
     // session's saved model takes precedence when one is present.
     if let Some(model) = qw::providers::default_model(&qw::providers::default_data_dir()) {

@@ -440,6 +440,11 @@ pub fn inferred_input_modalities(provider: &str, id: &str) -> Vec<String> {
                 || id.contains("mistral-large")
                 || id.contains("minimax")
         }
+        "abliteration" => {
+            id == "arlen-1"
+                || id == "abliterated-model"
+                || id.starts_with("abliterated-model-large-flash")
+        }
         "opencode-go" => {
             id.contains("claude")
                 || id.contains("gpt")

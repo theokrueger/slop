@@ -1,5 +1,7 @@
 [general]
 editor = "emacs -nw"
+max_subagents = 5
+max_async_processes = 16
 
 [theme]
 fg = "#000000"

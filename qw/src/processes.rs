@@ -6,7 +6,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use crate::tools::{ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub(crate) const BACKGROUND_TOOL: &str = "bash_background";
 const ACTIONS: [&str; 6] = ["run", "rerun", "list", "await", "stop", "output"];
-const MAX_PROCESSES: usize = 64;
+pub(crate) const DEFAULT_MAX_PROCESSES: usize = 16;
 const MAX_HANDLE_CHARS: usize = 32;
 const DEFAULT_AWAIT_TIMEOUT_MS: i64 = 30_000;
 const MAX_AWAIT_TIMEOUT_MS: i64 = 3_600_000;
@@ -273,6 +273,7 @@ struct Inner {
     state: Mutex<HubState>,
     changed: Condvar,
     detach: Arc<DetachRegistry>,
+    max_processes: AtomicUsize,
 }
 
 /// Shared handle to the background processes of one session. Clones refer to
@@ -378,13 +379,28 @@ pub(crate) struct ProcessStatusView {
 
 impl ProcessHub {
     pub fn new() -> Self {
+        Self::with_max_processes(DEFAULT_MAX_PROCESSES)
+    }
+
+    pub fn with_max_processes(max_processes: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(HubState::default()),
                 changed: Condvar::new(),
                 detach: Arc::new(DetachRegistry::default()),
+                max_processes: AtomicUsize::new(max_processes),
             }),
         }
+    }
+
+    pub(crate) fn set_max_processes(&self, max_processes: usize) {
+        self.inner
+            .max_processes
+            .store(max_processes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn max_processes(&self) -> usize {
+        self.inner.max_processes.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, HubState> {
@@ -416,8 +432,8 @@ impl ProcessHub {
         self.inner.detach.request()
     }
 
-    fn ensure_capacity(state: &mut HubState) -> Result<(), String> {
-        if state.records.len() < MAX_PROCESSES {
+    fn ensure_capacity(state: &mut HubState, max_processes: usize) -> Result<(), String> {
+        if state.records.len() < max_processes {
             return Ok(());
         }
         let finished = state
@@ -433,7 +449,7 @@ impl ProcessHub {
                 Ok(())
             }
             None => Err(format!(
-                "No free background process slots ({MAX_PROCESSES} processes are already running). Stop one first."
+                "No free background process slots ({max_processes} processes are already running). Stop one first."
             )),
         }
     }
@@ -475,7 +491,7 @@ impl ProcessHub {
             stopped: 0,
             timed_out: 0,
             failed: 0,
-            max: MAX_PROCESSES,
+            max: self.max_processes(),
         };
         if state.closed {
             return view;
@@ -548,7 +564,7 @@ impl ProcessHub {
                         "Process {handle} already exists. Use a different handle or rerun it after it finishes."
                     ));
                 }
-                Self::ensure_capacity(&mut state)?;
+                Self::ensure_capacity(&mut state, self.max_processes())?;
                 (owner, command, timeout)
             }
             StartRequest::Rerun => {
@@ -632,7 +648,7 @@ impl ProcessHub {
             let _ = child.wait();
             return Err("Background processes were shut down.".into());
         }
-        if let Err(error) = Self::ensure_capacity(&mut state) {
+        if let Err(error) = Self::ensure_capacity(&mut state, self.max_processes()) {
             drop(state);
             let _ = child.kill();
             kill_process_tree(pid);
@@ -1386,6 +1402,36 @@ mod tests {
                 "pid": listed["processes"][0]["pid"],
             })
         );
+    }
+
+    #[test]
+    fn configured_process_limit_caps_running_processes() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let hub = ProcessHub::with_max_processes(2);
+        for handle in ["one", "two"] {
+            value(&call_on(
+                &hub,
+                cwd,
+                json!({"action":"run","handle":handle,"command":"sleep 30"}),
+            ));
+        }
+        let error = call_on(
+            &hub,
+            cwd,
+            json!({"action":"run","handle":"three","command":"sleep 30"}),
+        );
+        assert!(
+            error.is_error
+                && error
+                    .output
+                    .contains("No free background process slots (2 processes are already running)"),
+            "{}",
+            error.output
+        );
+        assert_eq!(hub.status_view().max, 2);
+        value(&call_on(&hub, cwd, json!({"action":"stop","handle":"one"})));
+        value(&call_on(&hub, cwd, json!({"action":"stop","handle":"two"})));
     }
 
     #[test]

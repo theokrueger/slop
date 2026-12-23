@@ -537,6 +537,10 @@ fn draw_mcp(frame: &mut Frame<'_>, area: Rect, view: &mut McpView, theme: &Theme
     if area.height < 2 {
         return;
     }
+    if view.tool_edit.is_some() {
+        draw_mcp_tool_edit(frame, area, view, theme);
+        return;
+    }
     if view.add.is_some() {
         draw_mcp_add(frame, area, view, theme);
         return;
@@ -783,6 +787,105 @@ fn draw_mcp_add(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme
     }
 }
 
+fn draw_mcp_tool_edit(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
+    let normal = Style::default().fg(theme.fg).bg(theme.bg);
+    let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
+    let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    let Some(edit) = view.tool_edit.as_ref() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(format!("mcp / {} / {} / edit", edit.server, edit.tool))
+            .style(accent.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    frame.render_widget(
+        Paragraph::new("up/down | left/right toggle | enter save | esc cancel | ctrl+u")
+            .style(muted),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+    let fields = [
+        ("name", edit.name.as_str(), None),
+        ("description", edit.description.as_str(), None),
+        (
+            "mcp__ prefix",
+            "",
+            Some(if edit.mcp_prefix { "on" } else { "off" }),
+        ),
+        (
+            "provider__ prefix",
+            "",
+            Some(if edit.provider_prefix { "on" } else { "off" }),
+        ),
+    ];
+    let body_height = area.height.saturating_sub(3) as usize;
+    if body_height > 0 {
+        for (index, (label, value, toggle)) in fields.iter().enumerate().take(body_height) {
+            let row = area.y + 1 + index as u16;
+            let selected = index == edit.field;
+            let background = if selected {
+                theme.menu_selection
+            } else {
+                theme.bg
+            };
+            let style = normal.bg(background);
+            let label = format!("{} {:<18}", if selected { ">" } else { " " }, label);
+            if selected && toggle.is_none() {
+                draw_modal_input(
+                    frame,
+                    Rect {
+                        y: row,
+                        height: 1,
+                        ..area
+                    },
+                    &label,
+                    value,
+                    style,
+                    theme,
+                );
+            } else {
+                let value = toggle.unwrap_or(value);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(label, Style::default().fg(theme.accent).bg(background)),
+                        Span::styled(
+                            value.to_owned(),
+                            style.add_modifier(if selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                        ),
+                    ]))
+                    .style(style),
+                    Rect {
+                        y: row,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+    if area.height >= 3
+        && let Some(error) = &edit.error
+    {
+        frame.render_widget(
+            Paragraph::new(format!("error: {error}"))
+                .style(Style::default().fg(theme.fg).bg(theme.err_bg)),
+            Rect {
+                y: area.y + area.height.saturating_sub(2),
+                height: 1,
+                ..area
+            },
+        );
+    }
+}
+
 fn draw_mcp_login(frame: &mut Frame<'_>, area: Rect, view: &McpView, theme: &Theme) {
     let normal = Style::default().fg(theme.fg).bg(theme.bg);
     let muted = Style::default().fg(theme.fg_light).bg(theme.bg);
@@ -884,7 +987,7 @@ fn draw_mcp_tools(
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("x cycle direct/search/hidden | esc back | ↑/↓ PgUp/PgDn Home/End wheel")
+        Paragraph::new("x cycle | n rename | d describe | e edit | m/p prefixes | esc back")
             .style(muted),
         Rect {
             y: area.y + area.height - 1,
@@ -927,7 +1030,7 @@ fn draw_mcp_tools(
                     Paragraph::new(format!(
                         "{marker}{:<6}  {}",
                         tool.exposure.as_str(),
-                        tool.name
+                        tool.exposed_name
                     ))
                     .style(style),
                     Rect {
@@ -3878,17 +3981,17 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 0).trim(), "providers (5)");
-        assert!(row(&terminal, 1).contains("Bifrost"));
-        assert!(row(&terminal, 2).contains("OpenAI"));
-        assert!(row(&terminal, 3).contains("OpenAI Plan"));
-        assert!(row(&terminal, 4).contains("OpenCode Go"));
-        assert!(row(&terminal, 5).contains("OpenRouter"));
+        assert_eq!(row(&terminal, 0).trim(), "providers (6)");
+        assert!(row(&terminal, 1).contains("Abliteration"));
+        assert!(row(&terminal, 2).contains("Bifrost"));
+        assert!(row(&terminal, 3).contains("OpenAI"));
+        assert!(row(&terminal, 4).contains("OpenAI Plan"));
+        assert!(row(&terminal, 5).contains("OpenCode Go"));
         assert!(row(&terminal, 7).contains("refresh"));
         assert!(row(&terminal, 9).contains("TPS"));
         assert!(row(&terminal, 10).starts_with("> "));
 
-        app.provider_view.as_mut().unwrap().selected = 1;
+        app.provider_view.as_mut().unwrap().selected = 2;
         app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,

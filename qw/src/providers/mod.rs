@@ -1,5 +1,6 @@
 //! Provider registry, credentials, and cached endpoint catalogs.
 
+mod abliteration;
 mod bifrost;
 mod openai;
 mod openai_plan;
@@ -17,12 +18,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::images::{ImageBlock, inferred_input_modalities, normalize_input_modalities};
 
+use abliteration::Abliteration;
 use bifrost::Bifrost;
 use openai::OpenAI;
 use openai_plan::OpenAIPlan;
 use opencode_go::OpenCodeGo;
 use openrouter::OpenRouter;
 
+static ABLITERATION: Abliteration = Abliteration;
 static BIFROST: Bifrost = Bifrost;
 static OPENCODE_GO: OpenCodeGo = OpenCodeGo;
 static OPENAI: OpenAI = OpenAI;
@@ -65,7 +68,14 @@ pub trait Provider: std::fmt::Debug + Sync {
 }
 
 pub fn all() -> Vec<&'static dyn Provider> {
-    vec![&BIFROST, &OPENAI, &OPENAI_PLAN, &OPENCODE_GO, &OPENROUTER]
+    vec![
+        &ABLITERATION,
+        &BIFROST,
+        &OPENAI,
+        &OPENAI_PLAN,
+        &OPENCODE_GO,
+        &OPENROUTER,
+    ]
 }
 
 fn find(id: &str) -> Option<&'static dyn Provider> {
@@ -971,7 +981,10 @@ fn request_body(
     };
     let thinking_enabled = !thinking_level.is_empty() && thinking_level != "off";
     match api {
-        "chat-completions" if model.provider == "openrouter" && !thinking_level.is_empty() => {
+        "chat-completions"
+            if matches!(model.provider.as_str(), "abliteration" | "openrouter")
+                && !thinking_level.is_empty() =>
+        {
             body["reasoning_effort"] = serde_json::json!(if thinking_level == "off" {
                 "none"
             } else {
@@ -3555,6 +3568,16 @@ mod tests {
         let mut model = test_model("chat-completions");
         model.provider = "openrouter".into();
         for (level, expected) in [("high", "high"), ("off", "none")] {
+            let body = request_body("chat-completions", &model, &[], &[], None, level).unwrap();
+            assert_eq!(body["reasoning_effort"], expected);
+        }
+    }
+
+    #[test]
+    fn abliteration_reasoning_effort_includes_explicit_none() {
+        let mut model = test_model("chat-completions");
+        model.provider = "abliteration".into();
+        for (level, expected) in [("max", "max"), ("high", "high"), ("off", "none")] {
             let body = request_body("chat-completions", &model, &[], &[], None, level).unwrap();
             assert_eq!(body["reasoning_effort"], expected);
         }

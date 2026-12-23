@@ -453,7 +453,9 @@ impl Harness for LiveHarness {
                     if !prompt.is_empty() {
                         prompt.push_str("\n\n");
                     }
-                    prompt.push_str(&crate::subagents::root_prompt());
+                    prompt.push_str(&crate::subagents::root_prompt_with_limit(
+                        surface.hub.max_subagents(),
+                    ));
                     let guard = crate::subagents::RootRunGuard::new(hub);
                     (
                         crate::tools::RunTools::with_subagents(

@@ -47,9 +47,11 @@ OAuth server (showing the authorization URL and accepting a pasted redirect
 URL), `L` signs out, `e` enables or disables the server, `x` cycles its
 default visibility (`direct`, `search`, `hidden`), `r` reconnects it, and `R`
 reloads configuration and reconnects all enabled servers. In server details,
-press `t` to open the tool picker, move with Up/Down, and press `x` to cycle
-only the selected tool's visibility. Esc goes back one screen; Ctrl+G closes
-`/mcp` (Esc while adding or signing in cancels that screen). The add form asks
+press `t` to open the tool picker, move with Up/Down, press `x` to cycle only
+the selected tool's visibility, `n` to rename it, `d` to edit its description,
+`e` to edit both, and `m` / `p` to toggle the `mcp__` and `<provider>__`
+prefixes. Esc goes back one screen; Ctrl+G closes `/mcp` (Esc while
+adding, editing a tool, or signing in cancels that screen). The add form asks
 for a name, stdio or HTTP transport, user or project scope, the transport
 fields (`command`, `args`,
 `env`, `cwd` for stdio; `url`, `headers` for HTTP), and an optional
@@ -142,8 +144,8 @@ thinking level by default, with optional `model` and `thinking_level`
 overrides. The single tool declaration stays unchanged between requests,
 keeping the request prefix stable for provider prompt caching.
 
-At most four subagents can run at once; the root agent does not consume a
-slot. There is no cap on the total number of subagents retained per session.
+At most `max_subagents` (default 5) subagents can run at once; the root agent
+does not consume a slot. There is no cap on the total number of subagents retained per session.
 `action: "message"` sends a message to an agent and wakes an idle worker,
 starting a new turn in its existing conversation. `action: "stop"` stops a
 worker's current turn and releases its slot; a later message resumes it, and
@@ -157,7 +159,7 @@ or a goal evaluation is pending. `/ps` lists each subagent's state
 `failed`), active tools, nested subagents, and async processes it owns. The
 `/ps` header shows bold `process list` followed by `$N &N >N` running
 foreground bash tool, process, and subagent counts. Nested agents share the same
-four slots and background-process limit. Switching sessions or quitting stops
+subagent slots and background-process limit. Switching sessions or quitting stops
 running agents cooperatively. Saved sessions reference a team manifest and
 child JSONL transcripts stored alongside the session file. Resuming restores
 conversations and mailboxes; interrupted workers return as stopped.
@@ -183,8 +185,8 @@ Only fields for the selected action are used; unknown field names are rejected.
 The expanded `&` view shows the command for `run`, `list` results, and errors;
 other successful results go to the model without expanding in the chat.
 Output is retained up to 50 KiB per read and full output is saved to a temp
-file when it grows larger. Up to 64 processes are tracked per session, with
-the least recently used finished process pruned when full.
+file when it grows larger. Up to `max_async_processes` (default 16) processes are tracked per session,
+with the least recently used finished process pruned when full.
 
 Background process completions appear as collapsible `&` system notices.
 `/ps` lists root and subagent-owned processes with their handle, state, and
@@ -246,8 +248,10 @@ an empty cursor line highlights the whole line instead.
 The prompt cursor is a filled block that blinks while the terminal window has
 focus and is solid otherwise, except that it stays solid while positioned over
 existing text inside a line; terminals that do not report focus events always
-blink. Modal text inputs (provider login, session rename, and MCP add/login
-screens) use the same block cursor. Shift+Enter
+blink. Typing a character resets the blink timer and keeps the cursor solid
+while typing; the blink interval restarts after the last edit. Modal text inputs
+(provider login, session rename, MCP tool editing, and MCP add/login screens)
+use the same block cursor. Shift+Enter
 and Alt+Enter require a terminal that supports the kitty keyboard protocol;
 other terminals may report them as plain Enter, so Shift+Enter cannot insert a
 newline and Alt+Enter cannot queue a follow-up.
@@ -351,9 +355,10 @@ Configuration uses the shared `mcpServers` JSON shape:
 - `<cwd>/.qw/mcp.json` for project servers
 
 A project entry with `command` or `url` replaces a user entry with the same
-name. A project entry with only `enabled`, `exposure`, or `toolExposure` keeps
-the user server's transport, environment, headers, and auth and overrides just
-those fields; `/mcp` saves later changes to that override. Existing `mcp.json`
+name. A project entry with only `enabled`, `exposure`, `toolExposure`,
+`toolOverrides`, `toolNames`, or `toolDescriptions` keeps the user server's
+transport, environment, headers, and auth and overrides just those fields;
+`/mcp` saves later changes to that override. Existing `mcp.json`
 files from other clients can be copied over. Server names use letters, digits,
 `_`, and `-`; names that differ only in `-` and `_` share a namespace and cannot
 both be configured.
@@ -419,6 +424,21 @@ colliding names within a server and overlong names get a deterministic hash
 suffix. If names still collide across servers, neither tool is advertised.
 Set the server's `exposure` or override individual tools in `toolExposure` using their original
 server names. Exact names take precedence over `*` patterns.
+
+Per-tool `toolOverrides` maps each server's original tool name to an object
+with optional `name` and `description` strings plus optional `mcpPrefix` and
+`providerPrefix` booleans (default `true`). `name` replaces the `<tool>` segment
+in the exposed `mcp__<server>__<tool>` name, while `mcpPrefix` and
+`providerPrefix` independently toggle the `mcp__` and `<server>__` prefixes,
+so a tool can be exposed as `mcp__<server>__x`, `mcp__x`, `<server>__x`, or
+`x`. Sanitization and collision hashing still apply, and calls still route to
+the original tool. `description` replaces the description shown to the model
+and in `/mcp`; empty or default values reset the override. `toolNames` and
+`toolDescriptions` are accepted as shorthand maps and folded into
+`toolOverrides` when edited. In the `/mcp` tool picker, `n` edits the name,
+`d` edits the description, `e` edits all fields, and `m`/`p` toggle the two
+prefixes; in the edit form, move with Up/Down/Tab and toggle prefixes with
+Left/Right/Space. Enter saves and Esc cancels.
 
 - `direct` (default): include the tool in the initial model request.
 - `search`: omit the tool initially. When connected servers offer searchable
@@ -535,6 +555,16 @@ Use `/providers` and press `r` to refresh a catalog. Public catalog requests do
 not require a key; when a credential is available it is sent as
 `Authorization: Bearer ...`.
 
+### Abliteration
+
+Abliteration refreshes `https://api.abliteration.ai/v1/models` and uses its
+OpenAI-compatible `https://api.abliteration.ai/v1/chat/completions` endpoint.
+Set `ABLITERATION_API_KEY` or `ABLIT_KEY`, or log in through `/providers`. The
+catalog keeps ready, available, tool-capable text models, including image
+support and per-million-token costs from the catalog pricing. Model-specific
+reasoning levels and defaults cover the documented `arlen-1` and
+`abliterated-model` families, with `off` sent as `reasoning_effort: "none"`.
+
 ### OpenAI
 
 OpenAI refreshes `https://api.openai.com/v1/models` and uses the OpenAI
@@ -602,6 +632,8 @@ configured here; select it in `/models` and press Ctrl+S, which stores it in
 ```toml
 [general]
 editor = "emacs -nw"
+max_subagents = 5
+max_async_processes = 16
 
 [theme]
 fg = "#000000"
@@ -662,6 +694,10 @@ explicit `storage` override wins.
 The editor command supports shell-style quoting but is not evaluated by a
 shell. Ctrl+F suspends the TUI, opens a temporary `prompt.md`, and resumes with
 the edited text after a successful exit. Failures leave the prompt unchanged.
+
+`max_subagents` (default 5) caps how many subagents run concurrently; the root
+agent does not consume a slot. `max_async_processes` (default 16) caps how many
+background shell processes can run concurrently. Both must be at least 1.
 
 ## Architecture
 

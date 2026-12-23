@@ -23,12 +23,30 @@ pub struct Config {
 pub struct GeneralConfig {
     /// Command used by Ctrl+F. Arguments are shell-style quoted, not evaluated.
     pub editor: String,
+    /// Maximum number of subagents running concurrently; the root does not count.
+    #[serde(
+        alias = "max_agents",
+        alias = "max_running_agents",
+        alias = "max_running_subagents",
+        alias = "max_concurrent_subagents"
+    )]
+    pub max_subagents: usize,
+    /// Maximum number of background shell processes running concurrently.
+    #[serde(
+        alias = "max_processes",
+        alias = "max_running_processes",
+        alias = "max_background_processes",
+        alias = "max_concurrent_processes"
+    )]
+    pub max_async_processes: usize,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             editor: "emacs -nw".to_owned(),
+            max_subagents: 5,
+            max_async_processes: 16,
         }
     }
 }
@@ -309,10 +327,19 @@ impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text).context("invalid TOML")?;
         match shell_words::split(&config.general.editor) {
-            Ok(parts) if parts.first().is_some_and(|name| !name.trim().is_empty()) => Ok(config),
+            Ok(parts) if parts.first().is_some_and(|name| !name.trim().is_empty()) => {}
             Ok(_) => anyhow::bail!("editor must not be empty"),
             Err(error) => anyhow::bail!("invalid editor command: {error}"),
         }
+        anyhow::ensure!(
+            config.general.max_subagents > 0,
+            "max_subagents must be at least 1"
+        );
+        anyhow::ensure!(
+            config.general.max_async_processes > 0,
+            "max_async_processes must be at least 1"
+        );
+        Ok(config)
     }
 
     pub fn default_path() -> Option<PathBuf> {
@@ -355,6 +382,19 @@ mod tests {
         assert_eq!(config.theme.bg, ThemeConfig::default().bg);
         assert_eq!(config.theme.highlight, ThemeConfig::default().highlight);
         assert_eq!(config.general.editor, "emacs -nw");
+        assert_eq!(config.general.max_subagents, 5);
+        assert_eq!(config.general.max_async_processes, 16);
+    }
+
+    #[test]
+    fn concurrency_limits_are_configurable() {
+        let config =
+            Config::from_toml("[general]\nmax_subagents = 2\nmax_async_processes = 8\n").unwrap();
+        assert_eq!(config.general.max_subagents, 2);
+        assert_eq!(config.general.max_async_processes, 8);
+
+        assert!(Config::from_toml("[general]\nmax_subagents = 0\n").is_err());
+        assert!(Config::from_toml("[general]\nmax_async_processes = 0\n").is_err());
     }
 
     #[test]

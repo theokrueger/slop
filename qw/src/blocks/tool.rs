@@ -77,7 +77,8 @@ impl ChatBlock for ToolBlock<'_> {
                 ));
             }
         } else {
-            lines.push(styled_heading(self.name, self.arguments, theme));
+            let arguments = format_arguments(self.arguments);
+            lines.push(styled_heading(self.name, &arguments, theme));
         }
         if self.name == "view_image" {
             if show_tool_content {
@@ -243,9 +244,104 @@ fn bash_command(arguments: &str) -> String {
     command.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn format_arguments(arguments: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(serde_json::Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| format!("{}: {}", unquoted(key), format_json_value(value)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Ok(value) => format_json_value(&value),
+        Err(_) => arguments.trim().to_owned(),
+    }
+}
+
+fn format_json_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_owned(),
+        serde_json::Value::Bool(value) => value.to_string(),
+        serde_json::Value::Number(value) => value.to_string(),
+        serde_json::Value::String(value) => unquoted(value),
+        serde_json::Value::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(format_json_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        serde_json::Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| format!("{}: {}", unquoted(key), format_json_value(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn unquoted(value: &str) -> String {
+    serde_json::to_string(value)
+        .ok()
+        .and_then(|quoted| {
+            quoted
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| value.to_owned())
+}
+
 fn timeout_ms(value: &serde_json::Value) -> Option<f64> {
     value["timeout_ms"]
         .as_f64()
         .filter(|ms| *ms > 0.0)
         .map(|ms| ms / 1_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn generic_arguments_omit_top_level_braces_and_string_quotes() {
+        let theme = Theme::from(&crate::config::Config::default());
+        let block = ToolBlock {
+            name: "tool_search",
+            arguments: r#"{"query":"alpha beta","limit":5,"options":{"tags":["one","two"]}}"#,
+            result: "",
+            images: &[],
+            width: 80,
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let lines = block.lines(&theme, false);
+        assert_eq!(
+            text(&lines[0]),
+            "tool_search query: alpha beta, limit: 5, options: {tags: [one, two]}"
+        );
+    }
+
+    #[test]
+    fn invalid_generic_arguments_render_unchanged() {
+        let theme = Theme::from(&crate::config::Config::default());
+        let block = ToolBlock {
+            name: "plain",
+            arguments: "  not json  ",
+            result: "",
+            images: &[],
+            width: 80,
+            is_error: false,
+            timing: Timing::new(0, 0),
+        };
+        let lines = block.lines(&theme, false);
+        assert_eq!(text(&lines[0]), "plain not json");
+    }
 }

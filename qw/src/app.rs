@@ -441,6 +441,18 @@ struct McpSignInJob {
     receiver: Receiver<mcp::oauth::SignInEvent>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct McpToolEdit {
+    pub(crate) server: String,
+    pub(crate) tool: String,
+    pub(crate) field: usize,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) mcp_prefix: bool,
+    pub(crate) provider_prefix: bool,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Debug)]
 pub(crate) struct McpView {
     pub(crate) snapshot: Snapshot,
@@ -452,6 +464,7 @@ pub(crate) struct McpView {
     pub(crate) message: Option<String>,
     pub(crate) login: Option<McpLogin>,
     pub(crate) add: Option<McpAddForm>,
+    pub(crate) tool_edit: Option<McpToolEdit>,
 }
 
 impl McpView {
@@ -465,6 +478,7 @@ impl McpView {
             message: None,
             login: None,
             add: None,
+            tool_edit: None,
         };
         view.reload(config_dir, data_dir, cwd);
         view
@@ -599,6 +613,7 @@ pub struct App {
     pub(crate) tree_view: Option<TreeView>,
     focused: bool,
     cursor_blink: bool,
+    cursor_blink_reset: bool,
     spinner_frame: usize,
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
@@ -610,6 +625,8 @@ pub struct App {
     goal_last_turn_used_tools: bool,
     aside_runs: Vec<Receiver<AsideResult>>,
     pub(crate) subagents: crate::subagents::SubagentHub,
+    max_subagents: usize,
+    max_async_processes: usize,
     subagent_running_count: usize,
     subagent_cost_accounted: f64,
     process_running_count: usize,
@@ -676,6 +693,7 @@ impl App {
             tree_view: None,
             focused: true,
             cursor_blink: true,
+            cursor_blink_reset: false,
             spinner_frame: 0,
             stream_text_index: None,
             stream_thinking_index: None,
@@ -687,6 +705,8 @@ impl App {
             goal_last_turn_used_tools: false,
             aside_runs: Vec::new(),
             subagents: crate::subagents::SubagentHub::new(),
+            max_subagents: crate::subagents::DEFAULT_MAX_RUNNING_AGENTS,
+            max_async_processes: crate::processes::DEFAULT_MAX_PROCESSES,
             subagent_running_count: 0,
             subagent_cost_accounted: 0.0,
             process_running_count: 0,
@@ -708,6 +728,15 @@ impl App {
     pub fn set_chat(&mut self, items: Vec<ChatItem>) {
         self.chat.replace(items);
         self.reset_tool_expansion_overrides();
+    }
+
+    /// Apply configured concurrency limits to the active team and its
+    /// background-process table.
+    pub fn configure_limits(&mut self, max_subagents: usize, max_async_processes: usize) {
+        self.max_subagents = max_subagents;
+        self.max_async_processes = max_async_processes;
+        self.subagents
+            .set_limits(max_subagents, max_async_processes);
     }
 
     pub fn extend_chat(&mut self, items: impl IntoIterator<Item = ChatItem>) {
@@ -737,6 +766,12 @@ impl App {
 
     pub(crate) fn set_cursor_blink(&mut self, visible: bool) {
         self.cursor_blink = visible;
+    }
+
+    /// Whether a text-editing input arrived since the last check. The runtime
+    /// uses this to make the cursor solid and restart its blink interval.
+    pub(crate) fn take_cursor_blink_reset(&mut self) -> bool {
+        std::mem::take(&mut self.cursor_blink_reset)
     }
 
     /// Re-read the checked-out branch for the status bar. The `.git` HEAD file
@@ -1471,39 +1506,261 @@ impl App {
     }
 
     fn handle_mcp_tools_key(&mut self, key: KeyEvent) {
-        let Some(view) = &mut self.mcp_view else {
-            return;
-        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc => view.tool_selection = None,
-            KeyCode::Up => view.move_tool_selection(false, 1),
-            KeyCode::Down => view.move_tool_selection(true, 1),
-            KeyCode::PageUp => view.move_tool_selection(false, 5),
-            KeyCode::PageDown => view.move_tool_selection(true, 5),
-            KeyCode::Home => view.tool_selection = Some(0),
-            KeyCode::End => view.tool_selection = Some(view.tools().len().saturating_sub(1)),
-            KeyCode::Char('x') | KeyCode::Char('X')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let Some((status, tool)) = view.selected().zip(view.selected_tool()) else {
+            KeyCode::Esc => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.tool_selection = None;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.move_tool_selection(false, 1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.move_tool_selection(true, 1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.move_tool_selection(false, 5);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.move_tool_selection(true, 5);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.tool_selection = Some(0);
+                }
+            }
+            KeyCode::End => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.tool_selection = Some(view.tools().len().saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                self.open_mcp_tool_edit(0);
+            }
+            KeyCode::Char('n' | 'N' | 'r' | 'R') if plain => {
+                self.open_mcp_tool_edit(0);
+            }
+            KeyCode::Char('d' | 'D') if plain => {
+                self.open_mcp_tool_edit(1);
+            }
+            KeyCode::Char('e' | 'E') if plain => {
+                self.open_mcp_tool_edit(0);
+            }
+            KeyCode::Char('m' | 'M') if plain => {
+                self.toggle_mcp_tool_prefix(true);
+            }
+            KeyCode::Char('p' | 'P') if plain => {
+                self.toggle_mcp_tool_prefix(false);
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if plain => {
+                let Some((status_name, tool_name)) = self.mcp_view.as_ref().and_then(|view| {
+                    view.selected()
+                        .zip(view.selected_tool())
+                        .map(|(status, tool)| (status.name.clone(), tool.name.clone()))
+                }) else {
                     return;
                 };
                 let config_dir = &self.config_dir;
                 let data_dir = &self.provider_data_dir;
                 let cwd = self.session.cwd();
                 let message =
-                    match mcp::cycle_tool_exposure(config_dir, cwd, &status.name, &tool.name) {
+                    match mcp::cycle_tool_exposure(config_dir, cwd, &status_name, &tool_name) {
                         Ok(exposure) => {
-                            format!("Tool {} exposure: {}", tool.name, exposure.as_str())
+                            format!("Tool {} exposure: {}", tool_name, exposure.as_str())
                         }
                         Err(error) => format!("Could not change tool exposure: {error:#}"),
                     };
-                view.reload(config_dir, data_dir, cwd);
-                view.message = Some(message);
+                if let Some(view) = &mut self.mcp_view {
+                    view.reload(config_dir, data_dir, cwd);
+                    view.message = Some(message);
+                }
             }
             _ => {}
+        }
+    }
+
+    fn open_mcp_tool_edit(&mut self, field: usize) {
+        let Some((server, tool)) = self.mcp_view.as_ref().and_then(|view| {
+            view.selected()
+                .zip(view.selected_tool())
+                .map(|(status, tool)| (status.name.clone(), tool.name.clone()))
+        }) else {
+            return;
+        };
+        let cwd = self.session.cwd();
+        let existing = mcp::find_server(&self.config_dir, cwd, &server)
+            .ok()
+            .and_then(|config| config.tool_override(&tool).cloned())
+            .unwrap_or_default();
+        let mcp_prefix = existing.mcp_prefix_enabled();
+        let provider_prefix = existing.provider_prefix_enabled();
+        if let Some(view) = &mut self.mcp_view {
+            view.tool_edit = Some(McpToolEdit {
+                server,
+                tool: tool.clone(),
+                field: field.min(3),
+                name: existing.name.unwrap_or(tool),
+                description: existing.description.unwrap_or_default(),
+                mcp_prefix,
+                provider_prefix,
+                error: None,
+            });
+            view.message = None;
+        }
+    }
+
+    fn toggle_mcp_tool_prefix(&mut self, mcp_prefix: bool) {
+        let Some((server, tool)) = self.mcp_view.as_ref().and_then(|view| {
+            view.selected()
+                .zip(view.selected_tool())
+                .map(|(status, tool)| (status.name.clone(), tool.name.clone()))
+        }) else {
+            return;
+        };
+        let cwd = self.session.cwd();
+        let existing = mcp::find_server(&self.config_dir, cwd, &server)
+            .ok()
+            .and_then(|config| config.tool_override(&tool).cloned())
+            .unwrap_or_default();
+        let mcp = if mcp_prefix {
+            !existing.mcp_prefix_enabled()
+        } else {
+            existing.mcp_prefix_enabled()
+        };
+        let provider = if mcp_prefix {
+            existing.provider_prefix_enabled()
+        } else {
+            !existing.provider_prefix_enabled()
+        };
+        let message =
+            match mcp::set_tool_prefixes(&self.config_dir, cwd, &server, &tool, mcp, provider) {
+                Ok(()) => format!(
+                    "Tool {} prefixes: mcp__ {}, provider__ {}",
+                    tool,
+                    if mcp { "on" } else { "off" },
+                    if provider { "on" } else { "off" }
+                ),
+                Err(error) => format!("Could not change tool prefixes: {error:#}"),
+            };
+        if let Some(view) = &mut self.mcp_view {
+            view.reload(&self.config_dir, &self.provider_data_dir, cwd);
+            view.message = Some(message);
+        }
+    }
+
+    fn handle_mcp_tool_edit_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            if let Some(view) = &mut self.mcp_view {
+                view.tool_edit = None;
+            }
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            self.submit_mcp_tool_edit();
+            return;
+        }
+        let Some(edit) = self
+            .mcp_view
+            .as_mut()
+            .and_then(|view| view.tool_edit.as_mut())
+        else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                edit.field = edit.field.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                edit.field = (edit.field + 1) % 4;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if edit.field >= 2 => {
+                if edit.field == 2 {
+                    edit.mcp_prefix = !edit.mcp_prefix;
+                } else {
+                    edit.provider_prefix = !edit.provider_prefix;
+                }
+            }
+            KeyCode::Backspace if edit.field == 0 => pop_grapheme(&mut edit.name),
+            KeyCode::Backspace if edit.field == 1 => pop_grapheme(&mut edit.description),
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && edit.field == 0 =>
+            {
+                edit.name.clear();
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && edit.field == 1 =>
+            {
+                edit.description.clear();
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if edit.field == 0 {
+                    edit.name.push(character);
+                } else if edit.field == 1 {
+                    edit.description.push(character);
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        edit.error = None;
+    }
+
+    fn submit_mcp_tool_edit(&mut self) {
+        let Some(edit) = self
+            .mcp_view
+            .as_ref()
+            .and_then(|view| view.tool_edit.clone())
+        else {
+            return;
+        };
+        let name = edit.name.trim();
+        let name = (!name.is_empty() && name != edit.tool).then_some(name);
+        let description = edit.description.trim();
+        let description = (!description.is_empty()).then_some(description);
+        let cwd = self.session.cwd();
+        let result = mcp::set_tool_override_with_prefixes(
+            &self.config_dir,
+            cwd,
+            &edit.server,
+            &edit.tool,
+            name,
+            description,
+            edit.mcp_prefix,
+            edit.provider_prefix,
+        );
+        match result {
+            Ok(()) => {
+                if let Some(view) = &mut self.mcp_view {
+                    view.tool_edit = None;
+                    view.reload(&self.config_dir, &self.provider_data_dir, cwd);
+                    view.message = Some(format!("Updated tool {}", edit.tool));
+                }
+            }
+            Err(error) => {
+                if let Some(edit) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.tool_edit.as_mut())
+                {
+                    edit.error = Some(format!("{error:#}"));
+                }
+            }
         }
     }
 
@@ -1529,6 +1786,14 @@ impl App {
             .is_some_and(|view| view.login.is_some())
         {
             self.handle_mcp_login_key(key);
+            return;
+        }
+        if self
+            .mcp_view
+            .as_ref()
+            .is_some_and(|view| view.tool_edit.is_some())
+        {
+            self.handle_mcp_tool_edit_key(key);
             return;
         }
         if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1933,6 +2198,8 @@ impl App {
             }
         }
         self.subagents = loaded.unwrap_or_else(crate::subagents::SubagentHub::new);
+        self.subagents
+            .set_limits(self.max_subagents, self.max_async_processes);
         self.subagent_running_count = 0;
         self.process_running_count = 0;
         self.subagent_wake_suppressed = false;
@@ -3224,14 +3491,36 @@ impl App {
         match event {
             Event::Mouse(mouse) if modal => self.scroll_modal(mouse),
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                if is_typing_key(&key) {
+                    self.cursor_blink = true;
+                    self.cursor_blink_reset = true;
+                }
                 self.handle_key(key);
             }
             Event::Paste(text) if modal => {
+                if !text.is_empty() {
+                    self.cursor_blink = true;
+                    self.cursor_blink_reset = true;
+                }
                 // Only the focused, single-line field may receive a paste. In
                 // particular, never paste credentials into the underlying prompt.
                 let text = text.lines().collect::<Vec<_>>().join(" ");
                 let text = text.replace('\t', " ").replace(char::is_control, "");
-                if let Some(form) = self.mcp_view.as_mut().and_then(|view| view.add.as_mut()) {
+                if let Some(edit) = self
+                    .mcp_view
+                    .as_mut()
+                    .and_then(|view| view.tool_edit.as_mut())
+                {
+                    if edit.field == 0 {
+                        edit.name.push_str(&text);
+                    } else if edit.field == 1 {
+                        edit.description.push_str(&text);
+                    } else {
+                        return;
+                    }
+                    edit.error = None;
+                } else if let Some(form) = self.mcp_view.as_mut().and_then(|view| view.add.as_mut())
+                {
                     form.push_text(&text);
                 } else if let Some(input) = self
                     .mcp_view
@@ -3253,6 +3542,10 @@ impl App {
                 }
             }
             Event::Paste(text) => {
+                if !text.is_empty() {
+                    self.cursor_blink = true;
+                    self.cursor_blink_reset = true;
+                }
                 self.reset_prompt_history();
                 self.editor.insert_str(&text);
             }
@@ -3631,7 +3924,7 @@ impl App {
         };
         for _ in 0..MOUSE_SCROLL_LINES {
             if let Some(view) = &mut self.mcp_view {
-                if view.add.is_some() || view.login.is_some() {
+                if view.add.is_some() || view.login.is_some() || view.tool_edit.is_some() {
                     return;
                 }
                 if view.tool_selection.is_some() {
@@ -4858,6 +5151,15 @@ fn trim_live_tool_output(output: &mut String) {
     {
         output.drain(..start);
     }
+}
+
+fn is_typing_key(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        )
 }
 
 fn pop_grapheme(text: &mut String) {
@@ -7820,6 +8122,71 @@ for line in sys.stdin:
         let view = app.mcp_view.as_ref().unwrap();
         assert!(view.detail);
         assert!(view.tool_selection.is_none());
+
+        app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('n'), KeyModifiers::NONE));
+        let edit = app.mcp_view.as_ref().unwrap().tool_edit.as_ref().unwrap();
+        assert_eq!(edit.tool, "read-doc");
+        assert_eq!(edit.name, "read-doc");
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_event(Event::Paste("read_file".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.mcp_view.as_ref().unwrap().tool_edit.is_none());
+        let snapshot = mcp::snapshot(path, path, path);
+        let tool = &snapshot.servers[0].tools[1];
+        assert_eq!(tool.exposed_name, "mcp__picker_fixture__read_file");
+        assert_eq!(tool.description, "read-doc");
+
+        app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        let edit = app.mcp_view.as_ref().unwrap().tool_edit.as_ref().unwrap();
+        assert_eq!(edit.field, 1);
+        assert!(edit.description.is_empty());
+        app.handle_event(Event::Paste("Read a document".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let snapshot = mcp::snapshot(path, path, path);
+        let tool = &snapshot.servers[0].tools[1];
+        assert_eq!(tool.exposed_name, "mcp__picker_fixture__read_file");
+        assert_eq!(tool.description, "Read a document");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved["mcpServers"]["picker-fixture"]["toolOverrides"]["read-doc"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            saved["mcpServers"]["picker-fixture"]["toolOverrides"]["read-doc"]["description"],
+            "Read a document"
+        );
+
+        app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE));
+        let snapshot = mcp::snapshot(path, path, path);
+        assert_eq!(
+            snapshot.servers[0].tools[1].exposed_name,
+            "picker_fixture__read_file"
+        );
+        app.handle_event(key(KeyCode::Char('p'), KeyModifiers::NONE));
+        let snapshot = mcp::snapshot(path, path, path);
+        assert_eq!(snapshot.servers[0].tools[1].exposed_name, "read_file");
+        app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('p'), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE));
+        for _ in 0..2 {
+            app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let snapshot = mcp::snapshot(path, path, path);
+        assert_eq!(snapshot.servers[0].tools[1].exposed_name, "read_file");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path.join("mcp.json")).unwrap()).unwrap();
+        let override_entry = &saved["mcpServers"]["picker-fixture"]["toolOverrides"]["read-doc"];
+        assert_eq!(override_entry["mcpPrefix"], false);
+        assert_eq!(override_entry["providerPrefix"], false);
+        assert_eq!(override_entry["name"], "read_file");
+        assert_eq!(override_entry["description"], "Read a document");
     }
 
     #[test]
@@ -7829,7 +8196,15 @@ for line in sys.stdin:
         app.provider_data_dir = directory.path().to_owned();
         app.config_dir = directory.path().to_owned();
         run_command(&mut app, "providers");
-        app.provider_view.as_mut().unwrap().selected = 0;
+        let selected = app
+            .provider_view
+            .as_ref()
+            .unwrap()
+            .statuses
+            .iter()
+            .position(|provider| provider.id == "bifrost")
+            .unwrap();
+        app.provider_view.as_mut().unwrap().selected = selected;
 
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.provider_view.as_ref().unwrap().entering_base_url);
@@ -8215,6 +8590,36 @@ for line in sys.stdin:
             &app.chat[1],
             ChatItem::ToolCall { timing, .. } if timing.current == std::time::Duration::ZERO
         ));
+    }
+
+    #[test]
+    fn typing_resets_the_cursor_blink_timer() {
+        let mut app = App::new("qw".into());
+        app.set_cursor_blink(false);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.cursor_visible());
+        assert!(app.take_cursor_blink_reset());
+        assert!(!app.take_cursor_blink_reset());
+
+        app.set_cursor_blink(false);
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
+        assert!(!app.cursor_visible());
+        assert!(!app.take_cursor_blink_reset());
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.cursor_visible());
+        assert!(app.take_cursor_blink_reset());
+
+        app.set_cursor_blink(false);
+        app.handle_event(Event::Paste("bc".into()));
+        assert!(app.cursor_visible());
+        assert!(app.take_cursor_blink_reset());
     }
 
     #[test]

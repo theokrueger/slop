@@ -22,6 +22,36 @@ use crate::theme::Theme;
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(150);
+
+struct CursorBlink {
+    visible: bool,
+    last_toggle: Instant,
+}
+
+impl CursorBlink {
+    fn new() -> Self {
+        Self {
+            visible: true,
+            last_toggle: Instant::now(),
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    fn reset(&mut self) {
+        self.visible = true;
+        self.last_toggle = Instant::now();
+    }
+
+    fn tick(&mut self) {
+        if self.last_toggle.elapsed() >= CURSOR_BLINK_INTERVAL {
+            self.visible = !self.visible;
+            self.last_toggle = Instant::now();
+        }
+    }
+}
 /// Branch names change outside the editor, so the status bar polls HEAD.
 const GIT_BRANCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -112,12 +142,11 @@ impl TerminalSession {
     }
 
     fn run(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
-        let mut blink = true;
-        let mut last_blink = Instant::now();
+        let mut blink = CursorBlink::new();
         let mut last_spinner = Instant::now();
         let mut last_git = Instant::now() - GIT_BRANCH_INTERVAL;
         while !app.should_quit() {
-            app.set_cursor_blink(blink);
+            app.set_cursor_blink(blink.visible());
             if last_spinner.elapsed() >= SPINNER_INTERVAL {
                 app.advance_spinner();
                 last_spinner = Instant::now();
@@ -136,6 +165,10 @@ impl TerminalSession {
             self.draw(app, theme)?;
             if event::poll(Duration::from_millis(50)).context("failed to poll terminal input")? {
                 app.handle_event(event::read().context("failed to read terminal input")?);
+                if app.take_cursor_blink_reset() {
+                    blink.reset();
+                    app.set_cursor_blink(blink.visible());
+                }
                 while let Some(action) = app.take_action() {
                     match action {
                         AppAction::OpenExternalEditor => {
@@ -150,10 +183,7 @@ impl TerminalSession {
                     }
                 }
             }
-            if last_blink.elapsed() >= CURSOR_BLINK_INTERVAL {
-                blink = !blink;
-                last_blink = Instant::now();
-            }
+            blink.tick();
         }
         Ok(())
     }
@@ -195,5 +225,23 @@ mod tests {
     fn clipboard_sequence_uses_base64_osc52() {
         assert_eq!(osc52("hello"), "\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(osc52("two\nlines"), "\x1b]52;c;dHdvCmxpbmVz\x07");
+    }
+
+    #[test]
+    fn cursor_blink_reset_makes_it_solid_and_restarts_the_interval() {
+        let mut blink = CursorBlink {
+            visible: false,
+            last_toggle: Instant::now() - Duration::from_secs(2),
+        };
+        blink.reset();
+        assert!(blink.visible());
+        assert!(blink.last_toggle.elapsed() < Duration::from_millis(100));
+
+        blink.tick();
+        assert!(blink.visible(), "reset restarts the blink interval");
+
+        blink.last_toggle = Instant::now() - CURSOR_BLINK_INTERVAL;
+        blink.tick();
+        assert!(!blink.visible());
     }
 }

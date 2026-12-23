@@ -17,11 +17,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 
 use self::client::{Client, RemoteTool};
-pub use self::config::{AddScope, Exposure, NewServer, NewTransport, find_server};
+pub use self::config::{AddScope, Exposure, NewServer, NewTransport, ToolOverride, find_server};
 use self::config::{
     OAuthConfig, ServerConfig, TransportConfig, load_config, set_server_enabled,
-    set_server_exposure, set_server_tool_exposure,
+    set_server_exposure, set_server_tool_description, set_server_tool_exposure,
+    set_server_tool_name, set_server_tool_override, set_server_tool_override_with_prefixes,
+    set_server_tool_prefixes,
 };
+use self::naming::server_tool_names_with_prefixes;
 pub use self::oauth::{OAuthChallenge, OAuthRequiredError};
 use crate::providers::ToolSpec;
 use crate::tools::{ToolEnvironment, ToolResult};
@@ -498,6 +501,79 @@ pub fn cycle_exposure(config_dir: &Path, cwd: &Path, name: &str) -> anyhow::Resu
     Ok(exposure)
 }
 
+/// Persist a tool name/description override, or clear it with empty values.
+pub fn set_tool_override(
+    config_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+) -> anyhow::Result<()> {
+    set_server_tool_override(config_dir, cwd, server_name, tool_name, name, description)
+}
+
+pub fn set_tool_name(
+    config_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    set_server_tool_name(config_dir, cwd, server_name, tool_name, name)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_tool_override_with_prefixes(
+    config_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    mcp_prefix: bool,
+    provider_prefix: bool,
+) -> anyhow::Result<()> {
+    set_server_tool_override_with_prefixes(
+        config_dir,
+        cwd,
+        server_name,
+        tool_name,
+        name,
+        description,
+        mcp_prefix,
+        provider_prefix,
+    )
+}
+
+pub fn set_tool_prefixes(
+    config_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+    mcp_prefix: bool,
+    provider_prefix: bool,
+) -> anyhow::Result<()> {
+    set_server_tool_prefixes(
+        config_dir,
+        cwd,
+        server_name,
+        tool_name,
+        mcp_prefix,
+        provider_prefix,
+    )
+}
+
+pub fn set_tool_description(
+    config_dir: &Path,
+    cwd: &Path,
+    server_name: &str,
+    tool_name: &str,
+    description: Option<&str>,
+) -> anyhow::Result<()> {
+    set_server_tool_description(config_dir, cwd, server_name, tool_name, description)
+}
+
 /// Persist the next visibility as an exact override for the server's raw tool name.
 pub fn cycle_tool_exposure(
     config_dir: &Path,
@@ -617,13 +693,61 @@ pub fn snapshot(data_dir: &Path, config_dir: &Path, cwd: &Path) -> Snapshot {
 }
 
 fn tool_statuses(server: &ServerConfig, tools: &[RemoteTool]) -> Vec<ToolStatus> {
+    effective_tools(server, tools)
+        .into_iter()
+        .map(|tool| ToolStatus {
+            exposure: server.effective_exposure(&tool.name),
+            name: tool.name,
+            exposed_name: tool.exposed_name,
+            description: tool.description,
+        })
+        .collect()
+}
+
+/// Apply configured per-tool names and descriptions to a server's discovered
+/// tools. Renames replace the `<tool>` segment and keep the server namespace,
+/// collision handling, and provider-safe naming rules.
+fn effective_tools(server: &ServerConfig, tools: &[RemoteTool]) -> Vec<RemoteTool> {
+    let namespace = format!("{}__", naming::mcp_namespace(&server.name));
+    let specs = tools
+        .iter()
+        .map(|tool| {
+            let raw = tool.name.clone();
+            let Some(entry) = server.tool_override(&tool.name) else {
+                return (raw.clone(), raw, true, true);
+            };
+            let base = entry
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| name.strip_prefix(&namespace).unwrap_or(name).to_owned())
+                .unwrap_or_else(|| raw.clone());
+            (
+                raw,
+                base,
+                entry.mcp_prefix_enabled(),
+                entry.provider_prefix_enabled(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let exposed = server_tool_names_with_prefixes(&server.name, &specs);
     tools
         .iter()
-        .map(|tool| ToolStatus {
-            name: tool.name.clone(),
-            exposed_name: tool.exposed_name.clone(),
-            description: tool.description.clone(),
-            exposure: server.effective_exposure(&tool.name),
+        .map(|tool| {
+            let mut tool = tool.clone();
+            if let Some(name) = exposed.get(&tool.name) {
+                tool.exposed_name = name.clone();
+            }
+            if let Some(description) = server
+                .tool_override(&tool.name)
+                .and_then(|entry| entry.description.as_deref())
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+            {
+                tool.description = description.to_owned();
+            }
+            tool
         })
         .collect()
 }
@@ -715,7 +839,8 @@ pub(crate) fn tool_catalog(data_dir: &Path, config_dir: &Path, cwd: &Path) -> To
             continue;
         };
         let key: Arc<str> = server_key(server, cwd).into();
-        for tool in &connected.meta.tools {
+        let tools = effective_tools(server, &connected.meta.tools);
+        for tool in &tools {
             // Server and raw tool names can themselves contain "__". Check
             // collisions across all servers, including tools hidden by config.
             if !names.insert(tool.exposed_name.clone()) {
@@ -823,9 +948,7 @@ pub(crate) fn execute_declared_tool(
             is_error: true,
         };
     };
-    if !connected
-        .meta
-        .tools
+    if !effective_tools(&server, &connected.meta.tools)
         .iter()
         .any(|entry| entry.name == tool.raw_name && entry.exposed_name == tool.spec.name)
     {
@@ -2259,5 +2382,108 @@ server.serve_forever()
         assert_eq!(formatted.images.len(), 1);
         assert_eq!(formatted.images[0].mime_type, "image/png");
         assert_eq!(formatted.images[0].data, tiny_png);
+    }
+    #[test]
+    fn tool_name_and_description_overrides_apply_to_snapshot_catalog_and_calls() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let script = write_server_script(directory.path());
+        let config = json!({
+            "mcpServers": {
+                "fake": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()],
+                    "toolOverrides": {
+                        "echo-text": {"name": "say", "description": "Say something"},
+                        "sum": {"name": "add", "description": "Add the numbers"}
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            config::user_config_path(&data_dir),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        connect_all(&data_dir, &data_dir, &cwd);
+
+        let before = snapshot(&data_dir, &data_dir, &cwd);
+        assert_eq!(before.servers.len(), 1);
+        let echo = &before.servers[0].tools[0];
+        assert_eq!(echo.name, "echo-text");
+        assert_eq!(echo.exposed_name, "mcp__fake__say");
+        assert_eq!(echo.description, "Say something");
+        let sum = &before.servers[0].tools[1];
+        assert_eq!(sum.name, "sum");
+        assert_eq!(sum.exposed_name, "mcp__fake__add");
+        assert_eq!(sum.description, "Add the numbers");
+
+        let specs = tool_specs(&data_dir, &data_dir, &cwd);
+        let names = specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"mcp__fake__say"));
+        assert!(names.contains(&"mcp__fake__add"));
+        assert_eq!(
+            specs
+                .iter()
+                .find(|spec| spec.name == "mcp__fake__add")
+                .unwrap()
+                .description,
+            "Add the numbers"
+        );
+
+        let environment = ToolEnvironment {
+            cwd: &cwd,
+            data_dir: &data_dir,
+            config_dir: &data_dir,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+            conversation: &[],
+        };
+        let result = execute_tool("mcp__fake__add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        assert_eq!(result.output, "5");
+        assert!(!result.is_error);
+
+        set_tool_override(&data_dir, &cwd, "fake", "sum", None, None).unwrap();
+        let after = snapshot(&data_dir, &data_dir, &cwd);
+        let sum = &after.servers[0].tools[1];
+        assert_eq!(sum.exposed_name, "mcp__fake__sum");
+        assert_eq!(sum.description, "Add two numbers");
+
+        set_tool_override_with_prefixes(
+            &data_dir,
+            &cwd,
+            "fake",
+            "sum",
+            Some("add"),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let after = snapshot(&data_dir, &data_dir, &cwd);
+        assert_eq!(after.servers[0].tools[1].exposed_name, "fake__add");
+        let result = execute_tool("fake__add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        assert_eq!(result.output, "5");
+        assert!(!result.is_error);
+
+        set_tool_prefixes(&data_dir, &cwd, "fake", "sum", false, false).unwrap();
+        let after = snapshot(&data_dir, &data_dir, &cwd);
+        assert_eq!(after.servers[0].tools[1].exposed_name, "add");
+        let result = execute_tool("add", r#"{"a": 2, "b": 3}"#, &environment, None);
+        assert_eq!(result.output, "5");
+        assert!(!result.is_error);
+
+        set_tool_override(&data_dir, &cwd, "fake", "sum", None, None).unwrap();
+        set_tool_prefixes(&data_dir, &cwd, "fake", "sum", false, true).unwrap();
+        let after = snapshot(&data_dir, &data_dir, &cwd);
+        assert_eq!(after.servers[0].tools[1].exposed_name, "fake__sum");
     }
 }

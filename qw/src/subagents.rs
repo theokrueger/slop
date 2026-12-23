@@ -11,7 +11,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use crate::providers::{self, ChatMessage, ModelChoice, RequestOptions, ToolSpec,
 use crate::tools::{RunTools, ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub const ROOT: &str = "root";
-pub(crate) const MAX_RUNNING_AGENTS: usize = 4;
+pub(crate) const DEFAULT_MAX_RUNNING_AGENTS: usize = 5;
 const MAX_TASK_NAME_CHARS: usize = 32;
 const MAX_PATH_CHARS: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 12_000;
@@ -307,6 +307,7 @@ struct Inner {
     executor: Arc<dyn TurnExecutor>,
     store: Option<TeamStore>,
     processes: crate::processes::ProcessHub,
+    max_subagents: AtomicUsize,
 }
 
 /// Cloneable handle shared by the app, the parent harness worker, and every
@@ -332,17 +333,38 @@ pub(crate) struct Delivered {
 
 impl SubagentHub {
     pub fn new() -> Self {
-        Self::with_executor(Arc::new(ModelExecutor))
+        Self::with_limits(
+            DEFAULT_MAX_RUNNING_AGENTS,
+            crate::processes::DEFAULT_MAX_PROCESSES,
+        )
     }
 
+    pub fn with_limits(max_subagents: usize, max_async_processes: usize) -> Self {
+        Self::with_executor_and_limits(Arc::new(ModelExecutor), max_subagents, max_async_processes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_executor(executor: Arc<dyn TurnExecutor>) -> Self {
+        Self::with_executor_and_limits(
+            executor,
+            DEFAULT_MAX_RUNNING_AGENTS,
+            crate::processes::DEFAULT_MAX_PROCESSES,
+        )
+    }
+
+    fn with_executor_and_limits(
+        executor: Arc<dyn TurnExecutor>,
+        max_subagents: usize,
+        max_async_processes: usize,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(HubState::new()),
                 changed: Condvar::new(),
                 executor,
                 store: None,
-                processes: crate::processes::ProcessHub::new(),
+                processes: crate::processes::ProcessHub::with_max_processes(max_async_processes),
+                max_subagents: AtomicUsize::new(max_subagents),
             }),
         }
     }
@@ -384,6 +406,7 @@ impl SubagentHub {
                 executor,
                 store: Some(store),
                 processes: crate::processes::ProcessHub::new(),
+                max_subagents: AtomicUsize::new(DEFAULT_MAX_RUNNING_AGENTS),
             }),
         };
         {
@@ -391,6 +414,17 @@ impl SubagentHub {
             hub.persist_manifest_locked(&state);
         }
         Ok(hub)
+    }
+
+    pub(crate) fn set_limits(&self, max_subagents: usize, max_async_processes: usize) {
+        self.inner
+            .max_subagents
+            .store(max_subagents, Ordering::Relaxed);
+        self.inner.processes.set_max_processes(max_async_processes);
+    }
+
+    pub fn max_subagents(&self) -> usize {
+        self.inner.max_subagents.load(Ordering::Relaxed)
     }
 
     pub(crate) fn tree_id(&self) -> Option<String> {
@@ -649,9 +683,10 @@ impl SubagentHub {
                 "Agent {path} already exists. Use agent action `message` to reuse it."
             ));
         }
-        if state.running_agents() >= MAX_RUNNING_AGENTS {
+        let max_subagents = self.max_subagents();
+        if state.running_agents() >= max_subagents {
             return Err(format!(
-                "No free subagent slots ({MAX_RUNNING_AGENTS} agents are already running). Wait for one to finish or stop one."
+                "No free subagent slots ({max_subagents} agents are already running). Wait for one to finish or stop one."
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -745,9 +780,10 @@ impl SubagentHub {
             return Err(format!("Agent {target} was not found."));
         };
         let was_running = state.agents[index].state == AgentState::Running;
-        if !was_running && state.running_agents() >= MAX_RUNNING_AGENTS {
+        let max_subagents = self.max_subagents();
+        if !was_running && state.running_agents() >= max_subagents {
             return Err(format!(
-                "No free subagent slots ({MAX_RUNNING_AGENTS} agents are already running). Wait for one to finish or stop one."
+                "No free subagent slots ({max_subagents} agents are already running). Wait for one to finish or stop one."
             ));
         }
         if !state.enqueue(
@@ -892,8 +928,9 @@ impl SubagentHub {
             .filter(|record| record.state == AgentState::Failed)
             .count();
         let active = state.running_agents();
+        let max_subagents = self.max_subagents();
         let mut lines = vec![format!(
-            "{running} running, {idle} idle, {stopped} stopped, {failed} failed ({active}/{MAX_RUNNING_AGENTS} slots in use)"
+            "{running} running, {idle} idle, {stopped} stopped, {failed} failed ({active}/{max_subagents} slots in use)"
         )];
         for record in &state.agents {
             let pending = state
@@ -977,9 +1014,10 @@ impl SubagentHub {
             .filter(|record| record.state == AgentState::Failed)
             .count();
         let active = state.running_agents();
+        let max_subagents = self.max_subagents();
         lines.push(format!(
             "> ({}/{}) {} running, {} idle, {} stopped, {} failed",
-            active, MAX_RUNNING_AGENTS, running, idle, stopped, failed
+            active, max_subagents, running, idle, stopped, failed
         ));
         lines.join("\n")
     }
@@ -1082,7 +1120,11 @@ impl SubagentHub {
         let parent = record.parent.clone();
         let mut system_prompt = crate::system_prompt::build(&cwd, &data_dir, Some(&model_label));
         system_prompt.push_str("\n\n");
-        system_prompt.push_str(&subagent_prompt(path, &parent));
+        system_prompt.push_str(&subagent_prompt_with_limit(
+            path,
+            &parent,
+            self.max_subagents(),
+        ));
         let task = TurnTask {
             path: path.to_owned(),
             model: model_label,
@@ -1115,7 +1157,7 @@ impl SubagentHub {
         let has_mail = state
             .mailbox_entries(path)
             .is_some_and(|mailbox| !mailbox.entries.is_empty());
-        if !has_mail || state.running_agents() >= MAX_RUNNING_AGENTS {
+        if !has_mail || state.running_agents() >= self.max_subagents() {
             return false;
         }
         let previous_state = state.agents[index].state;
@@ -1937,8 +1979,12 @@ pub(crate) static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
     }
 });
 
+#[cfg(test)]
 pub(crate) fn root_prompt() -> String {
-    let concurrency = MAX_RUNNING_AGENTS;
+    root_prompt_with_limit(DEFAULT_MAX_RUNNING_AGENTS)
+}
+
+pub(crate) fn root_prompt_with_limit(concurrency: usize) -> String {
     format!(
         r#"You are `root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
@@ -1971,8 +2017,12 @@ Address agents by the canonical task paths returned by `spawn`.
     )
 }
 
+#[cfg(test)]
 fn subagent_prompt(path: &str, parent: &str) -> String {
-    let concurrency = MAX_RUNNING_AGENTS;
+    subagent_prompt_with_limit(path, parent, DEFAULT_MAX_RUNNING_AGENTS)
+}
+
+fn subagent_prompt_with_limit(path: &str, parent: &str, concurrency: usize) -> String {
     format!(
         r#"You are an agent in a team of agents collaborating to complete a task. Your task path is `{path}`; your parent is `{parent}`.
 
@@ -2709,7 +2759,7 @@ mod tests {
         let hub = SubagentHub::with_executor(executor.clone());
         let directory = tempfile::tempdir().unwrap();
         let surface = root_surface(&hub);
-        for index in 0..MAX_RUNNING_AGENTS {
+        for index in 0..DEFAULT_MAX_RUNNING_AGENTS {
             spawn_agent(
                 &hub,
                 directory.path(),
@@ -2719,7 +2769,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
+        assert_eq!(hub.running_count(), DEFAULT_MAX_RUNNING_AGENTS);
         let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
         assert!(error.contains("No free subagent slots"), "{error}");
 
@@ -2730,7 +2780,7 @@ mod tests {
         assert!(
             app.status
                 .active_modes
-                .contains(&format!("{MAX_RUNNING_AGENTS}subagent"))
+                .contains(&format!("{DEFAULT_MAX_RUNNING_AGENTS}subagent"))
         );
 
         executor.release();
@@ -2742,7 +2792,7 @@ mod tests {
                 .iter()
                 .filter(|item| matches!(item, ChatItem::Context(_)))
                 .count(),
-            MAX_RUNNING_AGENTS,
+            DEFAULT_MAX_RUNNING_AGENTS,
             "each child delivers one completion"
         );
 
@@ -2755,7 +2805,7 @@ mod tests {
                 .iter()
                 .filter(|item| matches!(item, ChatItem::Context(_)))
                 .count(),
-            MAX_RUNNING_AGENTS + 1
+            DEFAULT_MAX_RUNNING_AGENTS + 1
         );
     }
 
@@ -2766,7 +2816,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let surface = root_surface(&hub);
         let root = RootRunGuard::new(hub.clone());
-        for index in 0..MAX_RUNNING_AGENTS {
+        for index in 0..DEFAULT_MAX_RUNNING_AGENTS {
             spawn_agent(
                 &hub,
                 directory.path(),
@@ -2776,7 +2826,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(hub.running_count(), MAX_RUNNING_AGENTS);
+        assert_eq!(hub.running_count(), DEFAULT_MAX_RUNNING_AGENTS);
         let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
         assert!(error.contains("No free subagent slots"), "{error}");
         drop(root);
@@ -2786,6 +2836,32 @@ mod tests {
         wait_until(|| hub.running_count() == 0);
         spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap();
         assert_eq!(hub.running_count(), 1);
+        executor.release();
+        wait_until(|| hub.running_count() == 0);
+    }
+
+    #[test]
+    fn configured_subagent_limit_caps_running_agents() {
+        let executor = Arc::new(BlockingExecutor::default());
+        let hub = SubagentHub::with_executor_and_limits(executor.clone(), 2, 16);
+        let directory = tempfile::tempdir().unwrap();
+        let surface = root_surface(&hub);
+        for index in 0..2 {
+            spawn_agent(
+                &hub,
+                directory.path(),
+                &surface,
+                &format!("worker_{index}"),
+                "work",
+            )
+            .unwrap();
+        }
+        let error = spawn_agent(&hub, directory.path(), &surface, "extra", "work").unwrap_err();
+        assert!(
+            error.contains("No free subagent slots (2 agents are already running)"),
+            "{error}"
+        );
+        assert!(hub.process_status_text().contains("> (2/2) 2 running"));
         executor.release();
         wait_until(|| hub.running_count() == 0);
     }
@@ -3289,14 +3365,14 @@ mod tests {
         );
         assert!(
             lines.iter().any(|line| {
-                line.starts_with("& (3/64) 3 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
+                line.starts_with("& (3/16) 3 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
             }),
             "{status}"
         );
         assert!(
             lines
                 .iter()
-                .any(|line| { line.starts_with("> (2/4) 2 running, 0 idle, 0 stopped, 0 failed") }),
+                .any(|line| { line.starts_with("> (2/5) 2 running, 0 idle, 0 stopped, 0 failed") }),
             "{status}"
         );
         hub.shutdown();
@@ -3315,8 +3391,8 @@ mod tests {
             Some(ChatItem::System { name, params, body, .. })
                 if name == "process list"
                     && params == "$0 &0 >0"
-                    && body.contains("& (0/64) 0 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
-                    && body.contains("> (0/4) 0 running, 0 idle, 0 stopped, 0 failed")
+                    && body.contains("& (0/16) 0 running, 0 exited, 0 stopped, 0 timed out, 0 failed")
+                    && body.contains("> (0/5) 0 running, 0 idle, 0 stopped, 0 failed")
         ));
     }
 

@@ -162,6 +162,28 @@ impl TransportConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolOverride {
+    /// Replacement base name for `<prefixes><tool>`.
+    pub name: Option<String>,
+    /// Replacement model-facing description.
+    pub description: Option<String>,
+    /// `Some(false)` removes the `mcp__` prefix; `None` keeps it.
+    pub mcp_prefix: Option<bool>,
+    /// `Some(false)` removes the `<server>__` prefix; `None` keeps it.
+    pub provider_prefix: Option<bool>,
+}
+
+impl ToolOverride {
+    pub fn mcp_prefix_enabled(&self) -> bool {
+        self.mcp_prefix != Some(false)
+    }
+
+    pub fn provider_prefix_enabled(&self) -> bool {
+        self.provider_prefix != Some(false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub name: String,
@@ -174,10 +196,12 @@ pub struct ServerConfig {
     /// Per-tool exposure overrides in file order. Exact names win over
     /// patterns, and earlier patterns win over later ones.
     pub tool_exposure: Vec<(String, Exposure)>,
+    /// Per-tool name and description overrides keyed by the server's raw tool name.
+    pub tool_overrides: BTreeMap<String, ToolOverride>,
     /// The `mcp.json` that defines or overrides this server.
     pub source_path: PathBuf,
     /// Whether `source_path` is a project override entry that only sets
-    /// `enabled`, `exposure`, and `toolExposure`.
+    /// `enabled`, `exposure`, per-tool exposure, and tool metadata overrides.
     pub override_only: bool,
 }
 
@@ -196,6 +220,10 @@ impl ServerConfig {
 
     pub fn uses_oauth(&self) -> bool {
         self.transport.uses_oauth()
+    }
+
+    pub fn tool_override(&self, tool_name: &str) -> Option<&ToolOverride> {
+        self.tool_overrides.get(tool_name)
     }
 
     pub fn summary(&self, instructions: Option<&str>) -> String {
@@ -309,10 +337,17 @@ fn merge_override(
     let Some(object) = raw.as_object() else {
         return Err(format!("server \"{name}\" must be an object"));
     };
-    const ALLOWED: [&str; 3] = ["enabled", "exposure", "toolExposure"];
+    const ALLOWED: [&str; 6] = [
+        "enabled",
+        "exposure",
+        "toolExposure",
+        "toolOverrides",
+        "toolNames",
+        "toolDescriptions",
+    ];
     if let Some(extra) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(format!(
-            "server \"{name}\": an override can only set enabled, exposure, toolExposure (found \"{extra}\")"
+            "server \"{name}\": an override can only set enabled, exposure, toolExposure, toolOverrides, toolNames, and toolDescriptions (found \"{extra}\")"
         ));
     }
     let Some(base) = loaded.servers.iter().find(|server| server.name == name) else {
@@ -329,6 +364,15 @@ fn merge_override(
     }
     if let Some(tool_exposure) = object.get("toolExposure") {
         merged.tool_exposure = parse_tool_exposure(tool_exposure, name)?;
+    }
+    if let Some(value) = object.get("toolOverrides") {
+        merged.tool_overrides = parse_tool_overrides(value, name)?;
+    }
+    if let Some(value) = object.get("toolNames") {
+        merge_tool_names(&mut merged.tool_overrides, value, name)?;
+    }
+    if let Some(value) = object.get("toolDescriptions") {
+        merge_tool_descriptions(&mut merged.tool_overrides, value, name)?;
     }
     merged.source_path = path.to_owned();
     merged.override_only = true;
@@ -388,6 +432,16 @@ fn validate_server(
         Some(value) => parse_tool_exposure(value, name)?,
         None => Vec::new(),
     };
+    let mut tool_overrides = match object.get("toolOverrides") {
+        Some(value) => parse_tool_overrides(value, name)?,
+        None => BTreeMap::new(),
+    };
+    if let Some(value) = object.get("toolNames") {
+        merge_tool_names(&mut tool_overrides, value, name)?;
+    }
+    if let Some(value) = object.get("toolDescriptions") {
+        merge_tool_descriptions(&mut tool_overrides, value, name)?;
+    }
 
     let kind = object.get("type").and_then(Value::as_str);
     if kind == Some("sse") {
@@ -502,6 +556,7 @@ fn validate_server(
         protocol,
         exposure,
         tool_exposure,
+        tool_overrides,
         source_path: path.to_owned(),
         override_only: false,
     })
@@ -673,6 +728,154 @@ fn parse_tool_exposure(
     Ok(overrides)
 }
 
+fn parse_tool_overrides(
+    value: &Value,
+    server: &str,
+) -> std::result::Result<BTreeMap<String, ToolOverride>, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "server \"{server}\": toolOverrides must map tool names to objects"
+        ));
+    };
+    let mut overrides = BTreeMap::new();
+    for (tool, raw) in object {
+        let Some(entry) = raw.as_object() else {
+            return Err(format!(
+                "server \"{server}\": toolOverrides \"{tool}\" must be an object"
+            ));
+        };
+        if let Some(extra) = entry.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "name"
+                    | "description"
+                    | "mcpPrefix"
+                    | "providerPrefix"
+                    | "includeMcpPrefix"
+                    | "includeProviderPrefix"
+            )
+        }) {
+            return Err(format!(
+                "server \"{server}\": toolOverrides \"{tool}\" can only set name, description, mcpPrefix, and providerPrefix (found \"{extra}\")"
+            ));
+        }
+        let mut tool_override = ToolOverride::default();
+        if let Some(name) = entry.get("name") {
+            let Some(name) = name.as_str() else {
+                return Err(format!(
+                    "server \"{server}\": toolOverrides \"{tool}\" name must be a string"
+                ));
+            };
+            tool_override.name = nonempty_owned(name);
+        }
+        if let Some(description) = entry.get("description") {
+            let Some(description) = description.as_str() else {
+                return Err(format!(
+                    "server \"{server}\": toolOverrides \"{tool}\" description must be a string"
+                ));
+            };
+            tool_override.description = nonempty_owned(description);
+        }
+        tool_override.mcp_prefix =
+            parse_optional_prefix(entry, "mcpPrefix", "includeMcpPrefix", server, tool)?;
+        tool_override.provider_prefix = parse_optional_prefix(
+            entry,
+            "providerPrefix",
+            "includeProviderPrefix",
+            server,
+            tool,
+        )?;
+        if tool_override.name.is_some()
+            || tool_override.description.is_some()
+            || tool_override.mcp_prefix.is_some()
+            || tool_override.provider_prefix.is_some()
+        {
+            overrides.insert(tool.clone(), tool_override);
+        }
+    }
+    Ok(overrides)
+}
+
+fn parse_optional_prefix(
+    entry: &Map<String, Value>,
+    field: &str,
+    alias: &str,
+    server: &str,
+    tool: &str,
+) -> std::result::Result<Option<bool>, String> {
+    let value = entry.get(field).or_else(|| entry.get(alias));
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(value) = value.as_bool() else {
+        return Err(format!(
+            "server \"{server}\": toolOverrides \"{tool}\" {field} must be a boolean"
+        ));
+    };
+    Ok((!value).then_some(false))
+}
+
+fn merge_tool_names(
+    overrides: &mut BTreeMap<String, ToolOverride>,
+    value: &Value,
+    server: &str,
+) -> std::result::Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "server \"{server}\": toolNames must map tool names to strings"
+        ));
+    };
+    for (tool, name) in object {
+        let Some(name) = name.as_str() else {
+            return Err(format!(
+                "server \"{server}\": toolNames must map tool names to strings"
+            ));
+        };
+        let entry = overrides.entry(tool.clone()).or_default();
+        entry.name = nonempty_owned(name);
+    }
+    overrides.retain(|_, entry| {
+        entry.name.is_some()
+            || entry.description.is_some()
+            || entry.mcp_prefix.is_some()
+            || entry.provider_prefix.is_some()
+    });
+    Ok(())
+}
+
+fn merge_tool_descriptions(
+    overrides: &mut BTreeMap<String, ToolOverride>,
+    value: &Value,
+    server: &str,
+) -> std::result::Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "server \"{server}\": toolDescriptions must map tool names to strings"
+        ));
+    };
+    for (tool, description) in object {
+        let Some(description) = description.as_str() else {
+            return Err(format!(
+                "server \"{server}\": toolDescriptions must map tool names to strings"
+            ));
+        };
+        let entry = overrides.entry(tool.clone()).or_default();
+        entry.description = nonempty_owned(description);
+    }
+    overrides.retain(|_, entry| {
+        entry.name.is_some()
+            || entry.description.is_some()
+            || entry.mcp_prefix.is_some()
+            || entry.provider_prefix.is_some()
+    });
+    Ok(())
+}
+
+fn nonempty_owned(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn parse_string_map(
     value: &Value,
     name: &str,
@@ -820,6 +1023,276 @@ pub fn set_server_tool_exposure(
             Ok(())
         },
     )
+}
+
+/// Set or clear a tool's name and description override in the `mcp.json` that
+/// defines or overrides its server.
+pub fn set_server_tool_override(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+) -> Result<()> {
+    set_server_tool_override_fields(config_dir, cwd, server, tool, name, description, None)
+}
+
+/// Set a tool's name, description, and optional `mcp__` / provider prefixes.
+#[allow(clippy::too_many_arguments)]
+pub fn set_server_tool_override_with_prefixes(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    mcp_prefix: bool,
+    provider_prefix: bool,
+) -> Result<()> {
+    set_server_tool_override_fields(
+        config_dir,
+        cwd,
+        server,
+        tool,
+        name,
+        description,
+        Some((mcp_prefix, provider_prefix)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_server_tool_override_fields(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    prefixes: Option<(bool, bool)>,
+) -> Result<()> {
+    let name = name.and_then(nonempty_owned);
+    let description = description.and_then(nonempty_owned);
+    let config = find_server(config_dir, cwd, server)?;
+    edit_server(
+        &config.source_path,
+        server,
+        config.override_only,
+        |entry, override_only| {
+            let overrides = tool_override_entry(entry, override_only, &config, server)?;
+            let clearing = name.is_none() && description.is_none() && prefixes.is_none();
+            if clearing {
+                if let Some(Value::Object(tool_entry)) = overrides.get_mut(tool) {
+                    tool_entry.remove("name");
+                    tool_entry.remove("description");
+                    if tool_entry.is_empty() {
+                        overrides.remove(tool);
+                    }
+                }
+            } else {
+                let tool_entry = overrides
+                    .entry(tool.to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let tool_entry = tool_entry.as_object_mut().with_context(|| {
+                    format!("server \"{server}\": toolOverrides \"{tool}\" must be an object")
+                })?;
+                match &name {
+                    Some(name) => {
+                        tool_entry.insert("name".into(), Value::String(name.clone()));
+                    }
+                    None => {
+                        tool_entry.remove("name");
+                    }
+                }
+                match &description {
+                    Some(description) => {
+                        tool_entry.insert("description".into(), Value::String(description.clone()));
+                    }
+                    None => {
+                        tool_entry.remove("description");
+                    }
+                }
+                if let Some((mcp_prefix, provider_prefix)) = prefixes {
+                    match mcp_prefix {
+                        true => {
+                            tool_entry.remove("mcpPrefix");
+                            tool_entry.remove("includeMcpPrefix");
+                        }
+                        false => {
+                            tool_entry.insert("mcpPrefix".into(), Value::Bool(false));
+                            tool_entry.remove("includeMcpPrefix");
+                        }
+                    }
+                    match provider_prefix {
+                        true => {
+                            tool_entry.remove("providerPrefix");
+                            tool_entry.remove("includeProviderPrefix");
+                        }
+                        false => {
+                            tool_entry.insert("providerPrefix".into(), Value::Bool(false));
+                            tool_entry.remove("includeProviderPrefix");
+                        }
+                    }
+                }
+                if tool_entry.is_empty() {
+                    overrides.remove(tool);
+                }
+            }
+            if overrides.is_empty() {
+                entry.remove("toolOverrides");
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Toggle only the `mcp__` and provider name prefixes for a tool override.
+pub fn set_server_tool_prefixes(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    mcp_prefix: bool,
+    provider_prefix: bool,
+) -> Result<()> {
+    let config = find_server(config_dir, cwd, server)?;
+    let existing = config.tool_override(tool).cloned().unwrap_or_default();
+    set_server_tool_override_fields(
+        config_dir,
+        cwd,
+        server,
+        tool,
+        existing.name.as_deref(),
+        existing.description.as_deref(),
+        Some((mcp_prefix, provider_prefix)),
+    )
+}
+
+pub fn set_server_tool_name(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let current = find_server(config_dir, cwd, server)?
+        .tool_override(tool)
+        .and_then(|entry| entry.description.clone());
+    set_server_tool_override(config_dir, cwd, server, tool, name, current.as_deref())
+}
+
+pub fn set_server_tool_description(
+    config_dir: &Path,
+    cwd: &Path,
+    server: &str,
+    tool: &str,
+    description: Option<&str>,
+) -> Result<()> {
+    let current = find_server(config_dir, cwd, server)?
+        .tool_override(tool)
+        .and_then(|entry| entry.name.clone());
+    set_server_tool_override(
+        config_dir,
+        cwd,
+        server,
+        tool,
+        current.as_deref(),
+        description,
+    )
+}
+
+fn tool_override_entry<'a>(
+    entry: &'a mut Map<String, Value>,
+    override_only: bool,
+    config: &ServerConfig,
+    server: &str,
+) -> Result<&'a mut Map<String, Value>> {
+    if !entry.contains_key("toolOverrides") {
+        let mut overrides = Map::new();
+        if override_only {
+            for (tool, tool_override) in &config.tool_overrides {
+                let mut value = Map::new();
+                if let Some(name) = &tool_override.name {
+                    value.insert("name".into(), Value::String(name.clone()));
+                }
+                if let Some(description) = &tool_override.description {
+                    value.insert("description".into(), Value::String(description.clone()));
+                }
+                if tool_override.mcp_prefix == Some(false) {
+                    value.insert("mcpPrefix".into(), Value::Bool(false));
+                }
+                if tool_override.provider_prefix == Some(false) {
+                    value.insert("providerPrefix".into(), Value::Bool(false));
+                }
+                overrides.insert(tool.clone(), Value::Object(value));
+            }
+        }
+        entry.insert("toolOverrides".into(), Value::Object(overrides));
+    }
+    let names = entry.remove("toolNames");
+    let descriptions = entry.remove("toolDescriptions");
+    let overrides = entry
+        .get_mut("toolOverrides")
+        .and_then(Value::as_object_mut)
+        .with_context(|| {
+            format!("server \"{server}\": toolOverrides must map tool names to objects")
+        })?;
+    if let Some(names) = names {
+        let names = names.as_object().with_context(|| {
+            format!("server \"{server}\": toolNames must map tool names to strings")
+        })?;
+        for (tool, name) in names {
+            let name = name.as_str().with_context(|| {
+                format!("server \"{server}\": toolNames must map tool names to strings")
+            })?;
+            set_tool_override_field(overrides, tool, "name", nonempty_owned(name), server)?;
+        }
+    }
+    if let Some(descriptions) = descriptions {
+        let descriptions = descriptions.as_object().with_context(|| {
+            format!("server \"{server}\": toolDescriptions must map tool names to strings")
+        })?;
+        for (tool, description) in descriptions {
+            let description = description.as_str().with_context(|| {
+                format!("server \"{server}\": toolDescriptions must map tool names to strings")
+            })?;
+            set_tool_override_field(
+                overrides,
+                tool,
+                "description",
+                nonempty_owned(description),
+                server,
+            )?;
+        }
+    }
+    Ok(overrides)
+}
+
+fn set_tool_override_field(
+    overrides: &mut Map<String, Value>,
+    tool: &str,
+    field: &str,
+    value: Option<String>,
+    server: &str,
+) -> Result<()> {
+    let Some(value) = value else {
+        if let Some(Value::Object(entry)) = overrides.get_mut(tool) {
+            entry.remove(field);
+            if entry.is_empty() {
+                overrides.remove(tool);
+            }
+        }
+        return Ok(());
+    };
+    let entry = overrides
+        .entry(tool.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| {
+            format!("server \"{server}\": toolOverrides \"{tool}\" must be an object")
+        })?;
+    entry.insert(field.into(), Value::String(value));
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1333,6 +1806,7 @@ mod tests {
                 ("*_page".into(), Exposure::Search),
                 ("get_code".into(), Exposure::Direct),
             ],
+            tool_overrides: BTreeMap::new(),
             source_path: PathBuf::from("mcp.json"),
             override_only: false,
         };
@@ -1713,5 +2187,139 @@ mod tests {
             "Bearer x"
         );
         assert!(value["mcpServers"]["remote"].get("description").is_none());
+    }
+    #[test]
+    fn parses_and_updates_tool_name_and_description_overrides() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        write(
+            &path,
+            r#"{
+  "keep": true,
+  "mcpServers": {
+    "docs": {
+      "command": "server",
+      "toolOverrides": {
+        "get_page": {"name": "read_page", "description": "Read one page"}
+      },
+      "toolNames": { "search": "find_docs" },
+      "toolDescriptions": { "search": "Search the docs" }
+    }
+  }
+}"#,
+        );
+        let config = find_server(&data, &cwd, "docs").unwrap();
+        let get_page = config.tool_override("get_page").unwrap();
+        assert_eq!(get_page.name.as_deref(), Some("read_page"));
+        assert_eq!(get_page.description.as_deref(), Some("Read one page"));
+        let search = config.tool_override("search").unwrap();
+        assert_eq!(search.name.as_deref(), Some("find_docs"));
+        assert_eq!(search.description.as_deref(), Some("Search the docs"));
+
+        set_server_tool_override(
+            &data,
+            &cwd,
+            "docs",
+            "get_page",
+            Some("fetch_page"),
+            Some("Fetch one page"),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["keep"], true);
+        let page = &value["mcpServers"]["docs"]["toolOverrides"]["get_page"];
+        assert_eq!(page["name"], "fetch_page");
+        assert_eq!(page["description"], "Fetch one page");
+        assert!(value["mcpServers"]["docs"].get("toolNames").is_none());
+        assert!(
+            value["mcpServers"]["docs"]
+                .get("toolDescriptions")
+                .is_none()
+        );
+        let search = &value["mcpServers"]["docs"]["toolOverrides"]["search"];
+        assert_eq!(search["name"], "find_docs");
+        assert_eq!(search["description"], "Search the docs");
+
+        set_server_tool_description(&data, &cwd, "docs", "get_page", None).unwrap();
+        set_server_tool_name(&data, &cwd, "docs", "get_page", None).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            value["mcpServers"]["docs"]["toolOverrides"]
+                .get("get_page")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_tool_override_shapes() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        for config in [
+            r#"{"mcpServers":{"docs":{"command":"s","toolOverrides":[]}}}"#,
+            r#"{"mcpServers":{"docs":{"command":"s","toolOverrides":{"a":{"name":1}}}}}"#,
+            r#"{"mcpServers":{"docs":{"command":"s","toolOverrides":{"a":{"extra":"x"}}}}}"#,
+            r#"{"mcpServers":{"docs":{"command":"s","toolNames":{"a":1}}}}"#,
+        ] {
+            write(&path, config);
+            assert!(!load_config(&data, &cwd).errors.is_empty(), "{config}");
+        }
+    }
+    #[test]
+    fn toggles_tool_prefixes_and_preserves_name_and_description() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let cwd = directory.path().join("project");
+        let path = user_config_path(&data);
+        write(
+            &path,
+            r#"{"mcpServers":{"docs":{"command":"server","toolOverrides":{
+                "get_page":{"name":"read_page","description":"Read one page","mcpPrefix":false,"providerPrefix":false},
+                "search":{"includeMcpPrefix":false}
+            }}}}"#,
+        );
+        let config = find_server(&data, &cwd, "docs").unwrap();
+        let page = config.tool_override("get_page").unwrap();
+        assert!(!page.mcp_prefix_enabled());
+        assert!(!page.provider_prefix_enabled());
+        let search = config.tool_override("search").unwrap();
+        assert!(!search.mcp_prefix_enabled());
+        assert!(search.provider_prefix_enabled());
+
+        set_server_tool_override_with_prefixes(
+            &data,
+            &cwd,
+            "docs",
+            "get_page",
+            Some("fetch_page"),
+            Some("Fetch one page"),
+            true,
+            false,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let page = &value["mcpServers"]["docs"]["toolOverrides"]["get_page"];
+        assert_eq!(page["name"], "fetch_page");
+        assert_eq!(page["description"], "Fetch one page");
+        assert!(page.get("mcpPrefix").is_none());
+        assert_eq!(page["providerPrefix"], false);
+
+        set_server_tool_prefixes(&data, &cwd, "docs", "get_page", true, true).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let page = &value["mcpServers"]["docs"]["toolOverrides"]["get_page"];
+        assert_eq!(page["name"], "fetch_page");
+        assert!(page.get("mcpPrefix").is_none());
+        assert!(page.get("providerPrefix").is_none());
+
+        set_server_tool_prefixes(&data, &cwd, "docs", "search", true, true).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            value["mcpServers"]["docs"]["toolOverrides"]
+                .get("search")
+                .is_none()
+        );
     }
 }
