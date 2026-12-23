@@ -1,0 +1,12 @@
+\contentsline {section}{\numberline {1}First principles}{2}{section.1}%
+\contentsline {section}{\numberline {2}Panel Sections}{3}{section.2}%
+\contentsline {section}{\numberline {3}Oscillators and source mixer}{4}{section.3}%
+\contentsline {section}{\numberline {4}Filter (VCF)}{5}{section.4}%
+\contentsline {section}{\numberline {5}Envelope and VCA}{6}{section.5}%
+\contentsline {section}{\numberline {6}LFO and modulation}{7}{section.6}%
+\contentsline {section}{\numberline {7}Pitch, portamento and bender}{8}{section.7}%
+\contentsline {section}{\numberline {8}Keyboard, arpeggiator and HOLD}{9}{section.8}%
+\contentsline {section}{\numberline {9}Sequencer and clock}{11}{section.9}%
+\contentsline {section}{\numberline {10}Saving, loading and connections}{13}{section.10}%
+\contentsline {section}{\numberline {11}Example patches}{14}{section.11}%
+\contentsline {section}{\numberline {12}Quick reference and troubleshooting}{15}{section.12}%

@@ -2,3 +2,5 @@
 *.tex
 *.pdf
 *.log
+*.tox
+*.out

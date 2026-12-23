@@ -557,11 +557,11 @@ The \textbf{LFO} (low-frequency oscillator) is a slow control source, usually <1
 \thd{LFO PITCH} & 0--100\%, default 0\% & Vibrato depth on pitch. \\
 \end{tabularx}
 
-% ----------------------------------------------------------------------
+% ======================================================================
 \clearpage
 \section{Pitch, portamento and bender}\label{sec:pitch}
-% ----------------------------------------------------------------------
-Pitch is built by adding shifts to the note you play. Each octave is 12 semitones; each semitone is a frequency ratio of $2^{1/12}$ ($\approx$5.95\%). \textbf{TUNE} is in cents: 100 cents = 1 semitone.
+% ======================================================================
+Pitch is built from the played note by adding shifts: each octave is 12 semitones, and each semitone is a frequency ratio of $2^{1/12}$ ($\approx$5.95\%). \textbf{TUNE} is in cents: 100 cents = 1 semitone.
 
 \begin{figure}[H]
 \centering
@@ -582,18 +582,18 @@ Pitch is built by adding shifts to the note you play. Each octave is 12 semitone
     {\textbf{semitones} $=$ note $+$ $12\cdot$(octave $+$ transpose) $+$ key transpose $+$ range $+$ tune$/100$ $+$ BEND X $\cdot$ BEND VCO $\cdot$ 12\\
      \textbf{frequency} $= 440 \times 2^{(\mathrm{semitones}-69)/12}$ Hz};
 \end{tikzpicture}
-\caption{Pitch assembly line. Octave switch and TRANSPOSE add whole octaves; long-press TRANSPOSE adds semitones; RANGE adds the organ-foot offset; TUNE and BEND X add fine shifts.}
+\caption{Pitch assembly line. OCTAVE and TRANSPOSE add whole octaves; long-press TRANSPOSE adds semitones; RANGE adds the organ-foot offset; TUNE and BEND X add fine shifts.}
 \label{fig:pitch}
 \end{figure}
 
 \zebra
 \begin{tabularx}{\textwidth}{@{}L{2.55cm} L{3.65cm} X@{}}
 \tabhead \thd{Control} & \thd{Range} & \thd{Function} \\
-\thd{PORTAMENTO} & 0--5\,s \textperiodcentered\ default 0 & Glide time between pitches. 0 = instant pitch change. Higher = slower slide (one-pole glide). \\
-\thd{PORTA MODE} & \textbf{AUTO} / \textbf{OFF} / \textbf{ON} \textperiodcentered\ default AUTO & \textbf{AUTO}: glide only when a new note arrives legato (gate already open). \textbf{OFF}: never glide. \textbf{ON}: always glide between notes. Set PORTAMENTO above 0 or all modes sound instant. \\
-\thd{BEND VCO} & 0--100\% \textperiodcentered\ default 50\% & Horizontal thumbstick depth on pitch. Full right/left = $\pm$BEND VCO $\times$ 12 semitones: at 50\% = $\pm$6 st; at 100\% = $\pm$12 st. \\
-\thd{BEND VCF} & 0--100\% \textperiodcentered\ default 0\% & Vertical thumbstick depth on cutoff. Full travel = $\pm$4 octaves at 100\%. 0 = thumbstick does not move the filter. \\
-\thd{PATCH LEVEL} & 0--100\% \textperiodcentered\ default 80\% & Per-patch output level, before MASTER. Balanced patches against each other. \\
+\thd{PORTAMENTO} & 0--5\,s, default 0 & Glide time between pitches. 0 = instant. Higher = slower slide (one-pole glide). \\
+\thd{PORTA MODE} & \textbf{AUTO} / \textbf{OFF} / \textbf{ON}, default AUTO & \textbf{AUTO}: glide only when a new note arrives legato (gate already open). \textbf{OFF}: never glide. \textbf{ON}: always glide. Set PORTAMENTO above 0 or all modes sound instant. \\
+\thd{BEND VCO} & 0--100\%, default 50\% & Pitch depth of the horizontal thumbstick. Full travel = $\pm$BEND VCO $\times$ 12 semitones: 50\% = $\pm$6 st; 100\% = $\pm$12 st. \\
+\thd{BEND VCF} & 0--100\%, default 0\% & Cutoff depth of the vertical thumbstick. Full travel = $\pm$4 octaves at 100\%. 0 = no movement. \\
+\thd{PATCH LEVEL} & 0--100\%, default 80\% & Per-patch output level, before MASTER. Balance patches against each other. \\
 \end{tabularx}
 
 \begin{figure}[H]
@@ -626,7 +626,7 @@ Pitch is built by adding shifts to the note you play. Each octave is 12 semitone
   }
   \node[anchor=west,font=\scriptsize,text=muted,align=left] at (4.1,0.42) {Right = higher pitch; away (up) = opens filter. Centre is dead-band $\pm$8\% so the stick rests at exactly zero.};
 \end{tikzpicture}
-\caption{Thumbstick axes and depth scaling. The PCB prints PITCH for the horizontal axis and FILTER for the vertical axis. BEND VCO is a patch slider (default 50\%); BEND VCF is another (default 0\%, so enable it first).}
+\caption{Thumbstick axes and depth scaling. The PCB prints PITCH for the horizontal and FILTER for the vertical axis. Both amounts are patch sliders; BEND VCO defaults to 50\%, BEND VCF to 0\%.}
 \label{fig:bender}
 \end{figure}
 
@@ -638,18 +638,18 @@ Set \textbf{PULSE} 55, \textbf{SAW} 65, \textbf{SUB} 25 (1 OCT). Set \textbf{CUT
 \clearpage
 \section{Keyboard, arpeggiator and HOLD}\label{sec:play}
 % ======================================================================
-The keyboard is 32 keys from F2 to C5 (F-scale, two and a half octaves). Last key pressed wins; releasing it returns to the previously held key. Three performance buttons use a short tap / long hold gesture: a long press is \textbf{0.6 seconds} and does \emph{not} also perform the tap action.
+The keyboard is 32 keys from F2 to C5 (F-scale, two and a half octaves). Pressing a new key overrides the previous one, then releasing it falls back to the previously held key. Three performance buttons use a tap / hold gesture: a long press is \textbf{0.6\,s} and does \emph{not} also run the tap action.
 
 \zebra
 \begin{tabularx}{\textwidth}{@{}L{2.5cm} L{4.0cm} X@{}}
-\tabhead \thd{Button} & \thd{Tap} & \thd{Hold for 0.6 s} \\
-\thd{ARP} & Toggle the arpeggiator on/off. LED \textbf{ARP} shows state. & Cycle arp direction: \textbf{UP} $\to$ \textbf{DOWN} $\to$ \textbf{UP/DOWN} $\to$ \textbf{RANDOM}. OLED confirms the mode. \\
-\thd{HOLD} & Toggle the key latch on/off. LED \textbf{HOLD} shows state. & Cycle arpeggiator octave range: \textbf{1} $\to$ \textbf{2} $\to$ \textbf{3} $\to$ \textbf{4}. OLED confirms. \\
-\thd{TRANSPOSE} & Cycle octave transpose: \textbf{L} $(-1)$ $\to$ \textbf{M} $(0)$ $\to$ \textbf{H} $(+1)$ then wrap. LED brightness shows the position (dim L, mid M, bright H). & Advance key transpose by one semitone: 0, 1, 2 \ldots 11, then wrap to 0. OLED shows \textbf{KEY TRANSPOSE +n}. \\
+\tabhead \thd{Button} & \thd{Tap} & \thd{Hold 0.6\,s} \\
+\thd{ARP} & Toggles the arpeggiator on/off. LED \textbf{ARP} shows state. & Cycles arp direction: \textbf{UP} $\to$ \textbf{DOWN} $\to$ \textbf{UP/DOWN} $\to$ \textbf{RANDOM}. OLED confirms the mode. \\
+\thd{HOLD} & Toggles the key latch on/off. LED \textbf{HOLD} shows state. & Cycles arpeggiator octave range: \textbf{1} $\to$ \textbf{2} $\to$ \textbf{3} $\to$ \textbf{4}. OLED confirms. \\
+\thd{TRANSPOSE} & Cycles octave transpose: \textbf{L} $(-1)$ $\to$ \textbf{M} $(0)$ $\to$ \textbf{H} $(+1)$, then wrap. LED brightness: dim L, mid M, bright H. & Advances key transpose one semitone: 0, 1, 2 \ldots 11, then wrap to 0. OLED shows \textbf{KEY TRANSPOSE +n}. \\
 \end{tabularx}
 
 \subsection*{Arpeggiator note order}
-Hold a chord (or latch one with HOLD). The arpeggiator sorts the held keys low to high and plays one note per clock step. Range stacks copies of that chord in octaves above.
+The arpeggiator sorts held keys low to high and plays one note per clock step. Range stacks copies of the chord in octaves above. Hold a chord (or latch one with HOLD).
 
 \begin{figure}[H]
 \centering
@@ -686,49 +686,50 @@ Hold a chord (or latch one with HOLD). The arpeggiator sorts the held keys low t
   \node[anchor=west,font=\scriptsize,text=ink] at (2.0,1.15) {any note, any octave: e.g.\ C3 $\to$ E4 $\to$ G3 $\to$ C4 $\to$ G4 $\to$ E3 \ldots};
   \node[anchor=west,font=\scriptsize,text=muted] at (2.0,0.78) {fixed pseudo-random pattern per step (repeats, not live random)};
 \end{tikzpicture}
-\caption{Arpeggiator modes over a C--E--G chord with a two-octave range. UP and DOWN sweep through all octaves before wrapping; UP/DOWN turns around at the extremes; RANDOM picks from all chord/octave combinations.}
+\caption{Arpeggiator modes over a C--E--G chord with a two-octave range. UP and DOWN sweep all octaves before wrapping; UP/DOWN turns around at the extremes; RANDOM picks from all chord/octave combinations.}
 \label{fig:arp}
 \end{figure}
 
 \begin{itemize}
-  \item \textbf{Arp clock:} the internal BPM clock (same rate as the sequencer: BPM/60 $\times$ 4 steps per beat). At 120\,BPM that is 8 notes per second. Each arp note is gated about 70\% of a step. External sync drives the sequencer only; the arp stays on internal BPM.
-  \item \textbf{Arp + HOLD:} latch a chord with HOLD, enable ARP, and the arpeggio keeps running hands-free. A new key pressed after all keys are released starts a fresh chord (see HOLD below).
-  \item \textbf{First note is immediate:} when you first press a key (or chord), the first arp note sounds right away; subsequent notes follow the clock.
-  \item \textbf{Arp range applies to UP, DOWN, UP/DOWN and RANDOM}—long-press HOLD to set 1--4 octaves.
+  \item \textbf{Arp clock} is the internal BPM clock (same as the sequencer: BPM/60 $\times$ 4 steps per beat). At 120\,BPM it is 8 notes/s. Each arp note is gated $\approx$70\% of a step. External sync drives the sequencer only; the arp always runs on internal BPM.
+  \item \textbf{Arp + HOLD:} latch a chord with HOLD and enable ARP for hands-free arpeggios. A new key pressed after all keys are released starts a fresh chord (see HOLD below).
+  \item \textbf{First note is immediate:} the first arp note sounds on key-down; later notes follow the clock.
+  \item \textbf{Arp range} applies to all modes; long-press HOLD to set 1--4 octaves.
 \end{itemize}
 
 \subsection*{HOLD (key latch)}
 \begin{enumerate}
-  \item Tap \textbf{HOLD} (LED lights). Press and release keys; they stay sounding/latched.
-  \item Press more keys while holding at least one physical key: they add to the latched chord.
-  \item Release everything, then press a new key (or chord): the old latch is replaced by the new chord.
+  \item Tap \textbf{HOLD} (LED lights). Keys stay sounding after release.
+  \item Holding one physical key and pressing more adds them to the latched chord.
+  \item Release all keys, then press a new key or chord: it replaces the old latch.
   \item Tap \textbf{HOLD} off: only keys physically held now remain; latched-only notes stop.
 \end{enumerate}
 
 \begin{notebox}[How HOLD behaves]
-HOLD latches keyboard notes, not sequencer steps. With ARP off, a latched chord still follows last-note priority: only the last note sounds (the rest are remembered for when you release it, or for the arpeggiator). Turn ARP on to hear the whole chord as a pattern.
+HOLD latches keyboard notes, not sequencer steps. With ARP off, a latched chord still follows last-note priority: only the last note sounds; the rest stay remembered. Turn ARP on to hear the whole chord as a pattern.
 \end{notebox}
 
+\needspace{8\baselineskip}
 \subsection*{Octave and transpose}
-The \textbf{OCTAVE} switch is the three-position physical switch left of the step row: \textbf{top $+1$}, \textbf{middle 0}, \textbf{bottom $-1$} octave. It shifts the keyboard/sequencer/arp before the VCO. \textbf{TRANSPOSE} tap cycles L/M/H ($-1/0/+1$ octave); \textbf{TRANSPOSE} hold cycles key transpose 0--11 semitones. They add together: e.g.\ OCTAVE up + TRANSPOSE H = +2 octaves, plus any key transpose semitones. Transpose and key transpose are saved with the bank.
+The \textbf{OCTAVE} switch is the three-position switch left of the step row: top $+1$, middle 0, bottom $-1$ octave. It shifts keyboard, sequencer and arp before the VCO. \textbf{TRANSPOSE} tap cycles \textbf{L}/\textbf{M}/\textbf{H} ($-1/0/+1$ octave); hold cycles key transpose 0--11 semitones. They add: OCTAVE up + TRANSPOSE H = +2 octaves, plus key transpose. Transpose and key transpose are saved with the bank.
 
 \begin{trybox}[Exercise: arpeggiator and HOLD]
-Play and release C3--E3--G3 while tapping \textbf{HOLD} so the chord latches. Tap \textbf{ARP}: you hear UP. Long-press \textbf{ARP} to change to DOWN, then UP/DOWN, then RANDOM. Long-press \textbf{HOLD} to set 2 or 3 octaves. Tap \textbf{ARP} again to stop the arp; tap \textbf{HOLD} off and press a new note to clear the latch.
+Play and release C3--E3--G3 while tapping \textbf{HOLD} to latch the chord. Tap \textbf{ARP} for UP. Long-press \textbf{ARP} for DOWN, then UP/DOWN, then RANDOM. Long-press \textbf{HOLD} to set 2 or 3 octaves. Tap \textbf{ARP} again to stop. Tap \textbf{HOLD} off and press a new note to clear the latch.
 \end{trybox}
 
 % ======================================================================
 \clearpage
 \section{Sequencer and clock}\label{sec:seq}
 % ======================================================================
-The sequencer is one track of 16 steps, stored with the patch. Each step is either a rest or a note. The 16 step buttons below the LEDs both edit and indicate the pattern.
+The sequencer is one 16-step track stored with the patch. Each step is a rest or a note. The step buttons below the LEDs edit and indicate the pattern.
 
 \subsection*{Writing a pattern}
 \begin{enumerate}
-  \item Press and release a key. That key becomes the \textbf{focused note} (shown on the OLED and remembered after release). Its note name is the note the step buttons will write.
+  \item Press and release a key. It becomes the \textbf{focused note} (shown on the OLED and remembered after release); its note name is what the step buttons write.
   \item Press a \textbf{step button} to put the focused note on that step. Press the same step again to make it a rest.
   \item Focus a different key and press an occupied step to replace its note.
-  \item Press \textbf{PLAY} to start the loop; LED \textbf{PLAY} lights. The playhead step LED is the brightest. Press PLAY again to stop.
-  \item Press \textbf{CLEAR} to erase all step notes. CLEAR and LOAD also release any active sequencer note so it does not hang.
+  \item Press \textbf{PLAY} to start the loop; LED \textbf{PLAY} lights. The playhead step LED is brightest. Press PLAY again to stop.
+  \item Press \textbf{CLEAR} to erase all step notes. CLEAR and LOAD also release any active sequencer note.
 \end{enumerate}
 
 \begin{figure}[H]
@@ -785,12 +786,12 @@ The sequencer is one track of 16 steps, stored with the patch. Each step is eith
   \node[anchor=north west,font=\scriptsize,text=ink,align=left,text width=11.3cm] at (5.0,1.42) {\textbf{Ties:} a tie holds the previous note through this step without retriggering. Ties and accents are stored in the bank; the panel has no controls for them. Accent flags are not applied in playback.};
 \end{tikzpicture}
 }
-\caption{The 16-step row and LED meanings. LEDs show pattern state, not note names. Steps beyond the stored loop length are dark and cannot be edited from the panel.}
+\caption{The 16-step row and LED meanings. LEDs show pattern state, not note names. Steps past the stored loop length stay dark and cannot be edited from the panel.}
 \label{fig:seq}
 \end{figure}
 
 \begin{notebox}[Sequence length, gate and ties]
-Loop length is 1--16 steps (default 16) and gate time is 5--100\% (factory sequence 55\%). Both are stored with the sequence; the panel has no controls for them. A tie holds a note across a step boundary; the panel has no control for ties. Accent flags are stored in the bank but not applied by playback.
+Loop length is 1--16 steps (default 16) and gate time 5--100\% (factory sequence 55\%); both are stored with the sequence. A tie holds a note across a step boundary. Ties and accent flags are stored in the bank, but the panel has no controls for them and playback does not apply accents.
 \end{notebox}
 
 \subsection*{Clock math}
@@ -842,41 +843,41 @@ The division is fixed at 4 (four steps per beat, i.e.\ 16th notes). At the defau
   \node[font=\scriptsize,text=muted] at (14.87,1.81) {1\,s timeout};
 \end{tikzpicture}
 }
-\caption{External sync input and behaviour. External clock has priority for the sequencer while it is present; PLAY still enables the sequencer; a reset edge rewinds to step 1 and releases the gate. Unplugging or stopping the external clock falls back to BPM one second later.}
+\caption{External sync input and behaviour. External clock overrides BPM for the sequencer while present; PLAY must still be on; a reset edge rewinds to step 1 and releases the gate. After 1\,s with no clock edge, BPM resumes.}
 \label{fig:clock}
 \end{figure}
 
 \begin{itemize}
-  \item \textbf{External clock edges:} one rising edge advances one sequencer step. The sequencer must be enabled with \textbf{PLAY}; there is no run/stop input on the sync jack. The arpeggiator is not clocked by this jack.
-  \item \textbf{Reset edge:} returns the sequence to step 1 (step index 0) and releases the current sequencer note. Clock and reset can arrive together.
-  \item \textbf{Timeout:} after one second with no clock edge, the internal BPM clock resumes. The external clock does not change BPM or arpeggiator mode; the arpeggiator always runs from internal BPM.
-  \item \textbf{Gate timing:} with a known external period, step gates scale to the measured period; the first external edge before a period is known uses the internal step time.
+  \item \textbf{External clock edges:} one rising edge advances one sequencer step. \textbf{PLAY} must be on; the sync jack has no run/stop input. The arpeggiator is not clocked by this jack.
+  \item \textbf{Reset edge:} returns to step 1 (step index 0) and releases the current sequencer note. Clock and reset can arrive together.
+  \item \textbf{Timeout:} after 1\,s with no clock edge, the internal BPM clock resumes. The external clock does not change BPM or arp mode.
+  \item \textbf{Gate timing:} with a known external period, step gates scale to the measured period; an edge arriving before the first period is measured uses the internal step time.
 \end{itemize}
 
 \begin{notebox}[Key priority]
-While a key (or arpeggiator) is sounding, it takes priority over the sequencer notes. Release the keys/arp and the running sequence comes back at the next step. HOLD keeps keys latched, so HOLD also keeps overriding the sequencer until cleared. Press PLAY to start/stop the loop; CLEAR or LOAD releases the sequencer gate.
+A sounding key (or arp) takes priority over the sequencer. Release the keys/arp and the sequence resumes at the next step. HOLD keeps keys latched, so it also keeps overriding the sequencer until cleared. Press PLAY to start/stop the loop; CLEAR or LOAD releases the sequencer gate.
 \end{notebox}
 
 % ======================================================================
 \clearpage
 \section{Saving, loading and connections}\label{sec:saveload}
 % ======================================================================
-One patch, its 16-step sequence and the global settings make up the saved \textbf{bank}. SAVE writes it to non-volatile memory; LOAD recalls the last successfully written bank.
+The saved \textbf{bank} is one patch, its 16-step sequence and the global settings. \textbf{SAVE} writes it to non-volatile memory; \textbf{LOAD} recalls the last successfully written bank.
 
 \zebra
 \begin{tabularx}{\textwidth}{@{}L{2.4cm} X@{}}
 \tabhead \thd{Button} & \thd{Operation} \\
-\thd{SAVE} & Captures the current patch/sequence/globals, shows \textbf{SAVING}, writes and verifies flash, then shows \textbf{SAVED}. Audio briefly mutes during the write. If it shows \textbf{SAVE FAILED}, the previously saved bank is still intact and LOAD recalls that. \\
-\thd{LOAD} & Restores the last saved bank, releases any sequencer gate, restores transpose/key transpose, and disarms slider takeover. Mode selectors, MASTER VOL and BPM always follow their physical positions. \\
+\thd{SAVE} & Captures the current patch/sequence/globals, shows \textbf{SAVING}, writes and verifies flash, then shows \textbf{SAVED}. Audio briefly mutes during the write. \textbf{SAVE FAILED}: the previously saved bank is intact and LOAD recalls it. \\
+\thd{LOAD} & Restores the last saved bank, releases any sequencer gate, restores transpose/key transpose and disarms slider takeover. Mode selectors, \textbf{MASTER VOL} and \textbf{BPM} always follow their physical positions. \\
 \thd{CLEAR} & Erases every sequence step. Audio stops on the active sequencer note (no stuck gate). \\
 \end{tabularx}
 
 \begin{rulebox}[Slider takeover after power-on or load]
-On the panel, a continuous patch slider that sits away from the recalled value is ignored so the sound does not jump. Move that slider until it reaches (or crosses) the recalled position; it then takes control and follows you. The three-position selectors, \textbf{MASTER VOL} and \textbf{BPM} follow the panel immediately and are never parked.
+A continuous patch slider away from its recalled value is ignored, so the sound does not jump. Move it to (or across) the recalled position; it then takes control. The three-position selectors, \textbf{MASTER VOL} and \textbf{BPM} follow the panel immediately and are never parked.
 \end{rulebox}
 
 \subsection*{OLED display}
-The 128$\times$64 display refreshes about five times per second and shows the live values you cannot read from a slider position plus the last gesture/save message.
+The 128$\times$64 display refreshes at $\approx$5\,Hz and shows the live values you cannot read from a slider position plus the last gesture or save message.
 
 \noindent\fbox{\parbox{3.8cm}{\ttfamily\small
 BPM 120\\
@@ -889,46 +890,46 @@ LFO 1.7H\\
 KEY TRANSPOSE +7
 }}
 
-Bottom-line feedback replaces only the last line: \texttt{ARP MODE UP/DOWN}, \texttt{ARP OCTAVES 3}, \texttt{KEY TRANSPOSE +n}, \texttt{SAVING}, \texttt{SAVED}, \texttt{SAVE FAILED}. Normal values persist when the notice expires. CUTOFF below 1\,kHz shows \texttt{H}; above it shows \texttt{K} (e.g.\ \texttt{1.2K}). TUNE is in cents; PW is pulse width as a percentage.
+Temporary feedback replaces only the bottom line: \texttt{ARP MODE UP/DOWN}, \texttt{ARP OCTAVES 3}, \texttt{KEY TRANSPOSE +n}, \texttt{SAVING}, \texttt{SAVED}, \texttt{SAVE FAILED}. Normal values return when the notice expires. \textbf{CUTOFF} below 1\,kHz shows \texttt{H}; above it shows \texttt{K} (e.g.\ \texttt{1.2K}). \textbf{TUNE} is in cents; PW is pulse width as a percentage.
 
 \subsection*{Setup, power and connections}
 \begin{itemize}
-  \item \textbf{Power:} 5\,V, 1\,A recommended, through the Pico 2 micro-USB connector. The front \textbf{POWER} switch is the two-position ON/OFF switch for the panel supply. With USB connected, switching off is not a true zero-volt state (the Pico/ADC network can back-feed); unplug USB for true off or rework.
-  \item \textbf{Audio out:} top-right 3.5\,mm mono output jack (headphone/line level from the onboard amp). Start with \textbf{MASTER VOL} low before plugging in headphones. Use a TS mono plug; a stereo plug is safe and feeds the same mono signal to both sides.
-  \item \textbf{Sync in:} top-left 3.5\,mm stereo jack: \textbf{tip = clock}, \textbf{ring = reset}, \textbf{sleeve = ground}. One rising edge per step; 5\,V tolerant input. There is no run/stop signal.
-  \item \textbf{Panel controls:} 24 continuous patch sliders and 6 three-position selectors make up the 30 patch parameters. MASTER VOL, BPM and both bender axes are also read continuously. The keyboard is monophonic. Transport and step buttons act once per press; ARP, HOLD and TRANSPOSE have a second function on a 0.6\,s hold.
+  \item \textbf{Power:} 5\,V, 1\,A recommended, via the Pico 2 micro-USB connector. The front \textbf{POWER} switch controls the panel supply. With USB connected, off is not a true zero-volt state (the Pico/ADC network can back-feed); unplug USB for true off.
+  \item \textbf{Audio out:} top-right 3.5\,mm mono output jack (headphone/line level from the onboard amp). Start with \textbf{MASTER VOL} low before plugging in headphones. TS mono plug; a stereo plug is safe and feeds both sides the same mono signal.
+  \item \textbf{Sync in:} top-left 3.5\,mm stereo jack: \textbf{tip = clock}, \textbf{ring = reset}, \textbf{sleeve = ground}. One rising edge per step; 5\,V tolerant. No run/stop signal.
+  \item \textbf{Panel controls:} 24 continuous patch sliders and 6 three-position selectors make up the 30 patch parameters. \textbf{MASTER VOL}, \textbf{BPM} and both bender axes are also read continuously. The keyboard is monophonic. Transport and step buttons act once per press; \textbf{ARP}, \textbf{HOLD} and \textbf{TRANSPOSE} have a second function on a 0.6\,s hold.
 \end{itemize}
 
 % ======================================================================
 \clearpage
 \section{Example patches}\label{sec:cookbook}
 % ======================================================================
-These are starting points. Unlisted controls stay at init-patch defaults; values are approximate knob positions. Record a result with \textbf{SAVE}.
+These patches are starting points. Unlisted controls stay at init-patch defaults; values are approximate knob positions. Record a result with \textbf{SAVE}.
 
 \subsection*{1. Acid bass (factory patch)}
-\textbf{Settings.} VCO: RANGE 16$'$, PULSE WIDTH 50\%, PWM MODE MAN, PWM DEPTH 0. MIXER: PULSE 55\%, SAW 100\%, SUB 75\%, SUB WAVE 2 OCT, NOISE 0. VCF: CUTOFF 260\,Hz, RESONANCE 45\%, ENV DEPTH 72\%, KEY FOLLOW 35\%, MOD DEPTH 0, HPF 20\,Hz. ENV/VCA: VCA MODE ENV, ATTACK minimum, DECAY 0.22\,s, SUSTAIN 18\%, RELEASE 0.12\,s, ENV TRIG GATE+TRIG. PATCH LEVEL 95\%.
+\textbf{Settings:} \textbf{VCO}: \textbf{RANGE} 16$'$, \textbf{PULSE WIDTH} 50\%, \textbf{PWM MODE} MAN, \textbf{PWM DEPTH} 0. \textbf{MIXER}: \textbf{PULSE} 55\%, \textbf{SAW} 100\%, \textbf{SUB} 75\%, \textbf{SUB WAVE} 2 OCT, \textbf{NOISE} 0. \textbf{VCF}: \textbf{CUTOFF} 260\,Hz, \textbf{RESONANCE} 45\%, \textbf{ENV DEPTH} 72\%, \textbf{KEY FOLLOW} 35\%, \textbf{MOD DEPTH} 0, \textbf{HPF} 20\,Hz. \textbf{ENV/VCA}: \textbf{VCA MODE} ENV, \textbf{ATTACK} minimum, \textbf{DECAY} 0.22\,s, \textbf{SUSTAIN} 18\%, \textbf{RELEASE} 0.12\,s, \textbf{ENV TRIG} GATE+TRIG. \textbf{PATCH LEVEL} 95\%.
 
-\textbf{Use.} Press PLAY for the factory 16-step bass line. The low cutoff and high envelope depth give the filter bite; low sustain and short decay make each step pluck. RESONANCE adds the vowel and SUB 2 OCT fills the low end.
+\textbf{Use:} Press \textbf{PLAY} for the factory 16-step bass line. Low cutoff and high envelope depth give the filter bite; low sustain and short decay make each step a pluck. \textbf{RESONANCE} adds the vowel; \textbf{SUB} 2 OCT fills the low end.
 
 \subsection*{2. Arp pluck}
-\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 35\%, PWM MODE LFO, PWM DEPTH 12\%, PULSE 60\%, SAW 70\%, SUB 0, NOISE 0. VCF: CUTOFF 1.2\,kHz, RESONANCE 35\%, ENV DEPTH 60\%, MOD DEPTH 8\%, KEY FOLLOW 50\%, HPF 30\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.5\,ms, DECAY 0.18\,s, SUSTAIN 0\%, RELEASE 0.12\,s, ENV TRIG GATE+TRIG. LFO: RATE 4\,Hz, WAVE TRI, PITCH 0. PATCH LEVEL 90\%.
+\textbf{Settings:} \textbf{VCO}: \textbf{RANGE} 8$'$, \textbf{PULSE WIDTH} 35\%, \textbf{PWM MODE} LFO, \textbf{PWM DEPTH} 12\%, \textbf{PULSE} 60\%, \textbf{SAW} 70\%, \textbf{SUB} 0, \textbf{NOISE} 0. \textbf{VCF}: \textbf{CUTOFF} 1.2\,kHz, \textbf{RESONANCE} 35\%, \textbf{ENV DEPTH} 60\%, \textbf{MOD DEPTH} 8\%, \textbf{KEY FOLLOW} 50\%, \textbf{HPF} 30\,Hz. \textbf{ENV/VCA}: \textbf{VCA MODE} ENV, \textbf{ATTACK} 1.5\,ms, \textbf{DECAY} 0.18\,s, \textbf{SUSTAIN} 0\%, \textbf{RELEASE} 0.12\,s, \textbf{ENV TRIG} GATE+TRIG. \textbf{LFO}: \textbf{RATE} 4\,Hz, \textbf{WAVE} TRI, \textbf{PITCH} 0. \textbf{PATCH LEVEL} 90\%.
 
-\textbf{Use.} Enable ARP, latch a 3--4 note chord with HOLD, and set ARP mode UP/DOWN with a 2-octave range. SUSTAIN 0 makes every step a separate pluck; ENV DEPTH gives a bright attack that closes quickly, and DECAY sets the note length.
+\textbf{Use:} Enable \textbf{ARP}, latch a 3--4 note chord with \textbf{HOLD}, and set arp mode \textbf{UP/DOWN} with a 2-octave range. \textbf{SUSTAIN} 0 makes every step a separate pluck; \textbf{ENV DEPTH} gives a bright attack that closes quickly, and \textbf{DECAY} sets the note length.
 
 \subsection*{3. PWM pad}
-\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 40\%, PWM MODE LFO, PWM DEPTH 30\%, PULSE 65\%, SAW 45\%, SUB 35\%, SUB WAVE 1 OCT, NOISE 0. VCF: CUTOFF 1.4\,kHz, RESONANCE 20\%, ENV DEPTH 30\%, MOD DEPTH 15\%, KEY FOLLOW 40\%, HPF 60\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.4\,s, DECAY 1.0\,s, SUSTAIN 80\%, RELEASE 2.2\,s, ENV TRIG GATE. LFO: RATE 0.5\,Hz, WAVE TRI, PITCH 0. PORTA: 0.15\,s, MODE AUTO. PATCH LEVEL 85\%.
+\textbf{Settings:} \textbf{VCO}: \textbf{RANGE} 8$'$, \textbf{PULSE WIDTH} 40\%, \textbf{PWM MODE} LFO, \textbf{PWM DEPTH} 30\%, \textbf{PULSE} 65\%, \textbf{SAW} 45\%, \textbf{SUB} 35\%, \textbf{SUB WAVE} 1 OCT, \textbf{NOISE} 0. \textbf{VCF}: \textbf{CUTOFF} 1.4\,kHz, \textbf{RESONANCE} 20\%, \textbf{ENV DEPTH} 30\%, \textbf{MOD DEPTH} 15\%, \textbf{KEY FOLLOW} 40\%, \textbf{HPF} 60\,Hz. \textbf{ENV/VCA}: \textbf{VCA MODE} ENV, \textbf{ATTACK} 1.4\,s, \textbf{DECAY} 1.0\,s, \textbf{SUSTAIN} 80\%, \textbf{RELEASE} 2.2\,s, \textbf{ENV TRIG} GATE. \textbf{LFO}: \textbf{RATE} 0.5\,Hz, \textbf{WAVE} TRI, \textbf{PITCH} 0. \textbf{PORTAMENTO} 0.15\,s, \textbf{PORTA MODE} AUTO. \textbf{PATCH LEVEL} 85\%.
 
-\textbf{Use.} Play single notes, or latch a chord and use ARP Up/Down. The long attack and release remove the edges; PWM and the filter LFO add slow motion. HPF at 60\,Hz keeps the low end clear.
+\textbf{Use:} Play single notes, or latch a chord and use arp \textbf{UP/DOWN}. Long attack and release remove the edges; PWM and the filter LFO add slow motion. \textbf{HPF} at 60\,Hz keeps the low end clear.
 
 \subsection*{4. Noise percussion}
-\textbf{Settings.} MIXER: PULSE 0, SAW 0, SUB 0, NOISE 90\%. VCF: CUTOFF 2.2\,kHz, RESONANCE 55\%, ENV DEPTH 70\%, MOD DEPTH 0, KEY FOLLOW 20\%, HPF 120\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 1.5\,ms, DECAY 0.08\,s, SUSTAIN 0\%, RELEASE 0.06\,s, ENV TRIG GATE+TRIG. PATCH LEVEL 90\%.
+\textbf{Settings:} \textbf{MIXER}: \textbf{PULSE} 0, \textbf{SAW} 0, \textbf{SUB} 0, \textbf{NOISE} 90\%. \textbf{VCF}: \textbf{CUTOFF} 2.2\,kHz, \textbf{RESONANCE} 55\%, \textbf{ENV DEPTH} 70\%, \textbf{MOD DEPTH} 0, \textbf{KEY FOLLOW} 20\%, \textbf{HPF} 120\,Hz. \textbf{ENV/VCA}: \textbf{VCA MODE} ENV, \textbf{ATTACK} 1.5\,ms, \textbf{DECAY} 0.08\,s, \textbf{SUSTAIN} 0\%, \textbf{RELEASE} 0.06\,s, \textbf{ENV TRIG} GATE+TRIG. \textbf{PATCH LEVEL} 90\%.
 
-\textbf{Use.} Play short notes or program steps. Lower CUTOFF for a darker snare; raise CUTOFF and shorten DECAY for a hi-hat. The envelope makes the filter snap and sets the hit length.
+\textbf{Use:} Play short notes or program steps. Lower \textbf{CUTOFF} for a darker snare; raise it and shorten \textbf{DECAY} for a hi-hat. The envelope makes the filter snap and sets the hit length.
 
 \subsection*{5. Vibrato lead}
-\textbf{Settings.} VCO: RANGE 8$'$, PULSE WIDTH 35\%, PWM MODE MAN, PWM DEPTH 0, PULSE 55\%, SAW 65\%, SUB 25\%, SUB WAVE 1 OCT, NOISE 0. VCF: CUTOFF 1.6\,kHz, RESONANCE 30\%, ENV DEPTH 45\%, MOD DEPTH 0, KEY FOLLOW 50\%, HPF 20\,Hz. ENV/VCA: VCA MODE ENV, ATTACK 5\,ms, DECAY 0.35\,s, SUSTAIN 65\%, RELEASE 0.25\,s, ENV TRIG GATE+TRIG. LFO: RATE 5.5\,Hz, WAVE TRI, PITCH 12\%. PORTA: 0.08\,s, MODE AUTO. BEND VCO 50\%, BEND VCF 40\%. PATCH LEVEL 85\%.
+\textbf{Settings:} \textbf{VCO}: \textbf{RANGE} 8$'$, \textbf{PULSE WIDTH} 35\%, \textbf{PWM MODE} MAN, \textbf{PWM DEPTH} 0, \textbf{PULSE} 55\%, \textbf{SAW} 65\%, \textbf{SUB} 25\%, \textbf{SUB WAVE} 1 OCT, \textbf{NOISE} 0. \textbf{VCF}: \textbf{CUTOFF} 1.6\,kHz, \textbf{RESONANCE} 30\%, \textbf{ENV DEPTH} 45\%, \textbf{MOD DEPTH} 0, \textbf{KEY FOLLOW} 50\%, \textbf{HPF} 20\,Hz. \textbf{ENV/VCA}: \textbf{VCA MODE} ENV, \textbf{ATTACK} 5\,ms, \textbf{DECAY} 0.35\,s, \textbf{SUSTAIN} 65\%, \textbf{RELEASE} 0.25\,s, \textbf{ENV TRIG} GATE+TRIG. \textbf{LFO}: \textbf{RATE} 5.5\,Hz, \textbf{WAVE} TRI, \textbf{PITCH} 12\%. \textbf{PORTAMENTO} 0.08\,s, \textbf{PORTA MODE} AUTO. \textbf{BEND VCO} 50\%, \textbf{BEND VCF} 40\%. \textbf{PATCH LEVEL} 85\%.
 
-\textbf{Use.} Play legato for AUTO glide; separate notes start without glide. LFO PITCH adds vibrato, and the vertical stick opens or closes the filter.
+\textbf{Use:} Play legato for \textbf{AUTO} glide; separate notes start without glide. \textbf{LFO PITCH} adds vibrato; the vertical stick moves the filter.
 
 % ======================================================================
 \clearpage
@@ -938,13 +939,13 @@ These are starting points. Unlisted controls stay at init-patch defaults; values
 \zebra
 \begin{tabularx}{\textwidth}{@{}L{2.2cm} L{4.0cm} X@{}}
 \tabhead \thd{Button} & \thd{Tap} & \thd{Hold 0.6\,s} \\
-PLAY & Start/stop sequencer (resets to step 1 on start) & --- \\
-CLEAR & Erase all sequence note steps; release gate & --- \\
-SAVE & Write patch/sequence/globals to flash & --- \\
-LOAD & Recall last saved bank; release gate; arm pickup & --- \\
-ARP & Toggle arpeggiator & Cycle mode UP $\to$ DOWN $\to$ UP/DOWN $\to$ RANDOM \\
-HOLD & Toggle key latch & Cycle arp range 1 $\to$ 2 $\to$ 3 $\to$ 4 \\
-TRANSPOSE & Cycle octave L $(-1)$ $\to$ M $(0)$ $\to$ H $(+1)$ & Advance key transpose 0--11 semitones \\
+\thd{PLAY} & Starts/stops sequencer (resets to step 1 on start) & --- \\
+\thd{CLEAR} & Erases all sequence note steps; releases gate & --- \\
+\thd{SAVE} & Writes patch/sequence/globals to flash & --- \\
+\thd{LOAD} & Recalls last saved bank; releases gate; arms pickup & --- \\
+\thd{ARP} & Toggles arpeggiator & Cycles mode \textbf{UP} $\to$ \textbf{DOWN} $\to$ \textbf{UP/DOWN} $\to$ \textbf{RANDOM} \\
+\thd{HOLD} & Toggles key latch & Cycles arp range \textbf{1} $\to$ \textbf{2} $\to$ \textbf{3} $\to$ \textbf{4} \\
+\thd{TRANSPOSE} & Cycles octave \textbf{L} $(-1)$ $\to$ \textbf{M} $(0)$ $\to$ \textbf{H} $(+1)$ & Advances key transpose 0--11 semitones \\
 \end{tabularx}
 
 \subsection*{Control reference}
@@ -953,46 +954,46 @@ TRANSPOSE & Cycle octave L $(-1)$ $\to$ M $(0)$ $\to$ H $(+1)$ & Advance key tra
 \begin{multicols}{2}
 Init-patch defaults shown.\\
 \textbf{VCO}\\
-\textbf{RANGE} 0--36 st cont.; 16$'$/8$'$/4$'$/2$'$; def 8$'$\\
-\textbf{TUNE} $\pm$50 cents; def 0\\
-\textbf{PULSE WIDTH} 50\%$\to$5\%; def 50\%\\
-\textbf{PWM MODE} MAN/LFO/ENV; def MAN\\
-\textbf{PWM DEPTH} 0--100\%; def 0\\
+\textbf{RANGE} 0--36 st cont.; 16$'$/8$'$/4$'$/2$'$; default 8$'$\\
+\textbf{TUNE} $\pm$50 cents; default 0\\
+\textbf{PULSE WIDTH} 50\%$\to$5\%; default 50\%\\
+\textbf{PWM MODE} \textbf{MAN}/\textbf{LFO}/\textbf{ENV}; default MAN\\
+\textbf{PWM DEPTH} 0--100\%; default 0\\
 \textbf{MIXER}\\
-\textbf{PULSE} level; def 80\%\\
-\textbf{SAW} level; def 80\%\\
-\textbf{SUB} level; def 0\%\\
-\textbf{SUB WAVE} 1 OCT/2 OCT/2 OCT N; def 1 OCT\\
-\textbf{NOISE} level; def 0\%\\
+\textbf{PULSE} level; default 80\%\\
+\textbf{SAW} level; default 80\%\\
+\textbf{SUB} level; default 0\%\\
+\textbf{SUB WAVE} \textbf{1 OCT}/\textbf{2 OCT}/\textbf{2 OCT N}; default 1 OCT\\
+\textbf{NOISE} level; default 0\%\\
 \textbf{VCF}\\
-\textbf{CUTOFF} 10\,Hz--20\,kHz; def 654\,Hz\\
-\textbf{RESONANCE} 0--100\%; def 25\%; self-osc $>90$\%\\
-\textbf{ENV DEPTH} 0--100\%; def 35\%\\
-\textbf{MOD DEPTH} LFO$\to$cutoff; def 0\%\\
-\textbf{KEY FOLLOW} 0--100\%; def 50\%\\
-\textbf{HPF} 20\,Hz--5\,kHz; def 20\,Hz\\
+\textbf{CUTOFF} 10\,Hz--20\,kHz; default 654\,Hz\\
+\textbf{RESONANCE} 0--100\%; default 25\%; self-osc $>90$\%\\
+\textbf{ENV DEPTH} 0--100\%; default 35\%\\
+\textbf{MOD DEPTH} LFO$\to$cutoff; default 0\%\\
+\textbf{KEY FOLLOW} 0--100\%; default 50\%\\
+\textbf{HPF} 20\,Hz--5\,kHz; default 20\,Hz\\
 \columnbreak
 \textbf{ENV / VCA}\\
-\textbf{VCA MODE} ENV/GATE; def ENV\\
-\textbf{ATTACK} 1.5\,ms--4\,s; def 1.5\,ms\\
-\textbf{DECAY} 2\,ms--10\,s; def 0.22\,s\\
-\textbf{SUSTAIN} 0--100\%; def 80\%\\
-\textbf{RELEASE} 2\,ms--10\,s; def 0.14\,s\\
-\textbf{ENV TRIG} GATE+TRIG/GATE/LFO; def GATE+TRIG\\
+\textbf{VCA MODE} \textbf{ENV}/\textbf{GATE}; default ENV\\
+\textbf{ATTACK} 1.5\,ms--4\,s; default 1.5\,ms\\
+\textbf{DECAY} 2\,ms--10\,s; default 0.22\,s\\
+\textbf{SUSTAIN} 0--100\%; default 80\%\\
+\textbf{RELEASE} 2\,ms--10\,s; default 0.14\,s\\
+\textbf{ENV TRIG} \textbf{GATE+TRIG}/\textbf{GATE}/\textbf{LFO}; default GATE+TRIG\\
 \textbf{LFO}\\
-\textbf{RATE} 0.1--30\,Hz; def 1.7\,Hz\\
-\textbf{WAVE} TRI/SQR/NOISE; def TRI\\
-\textbf{PITCH} 0--100\%; def 0\% ($\pm$6\% at 100\%)\\
+\textbf{LFO RATE} 0.1--30\,Hz; default 1.7\,Hz\\
+\textbf{LFO WAVE} \textbf{TRI}/\textbf{SQR}/\textbf{NOISE}; default TRI\\
+\textbf{LFO PITCH} 0--100\%; default 0\% ($\pm$6\% at 100\%)\\
 \textbf{CONTROLLER}\\
-\textbf{PATCH LEVEL} 0--100\%; def 80\%\\
-\textbf{PORTAMENTO} 0--5\,s; def 0\\
-\textbf{PORTA MODE} AUTO/OFF/ON; def AUTO\\
-\textbf{BEND VCO} 0--100\%; def 50\% ($\pm$6 st)\\
-\textbf{BEND VCF} 0--100\%; def 0\% ($\pm$4 oct at 100\%)\\
+\textbf{PATCH LEVEL} 0--100\%; default 80\%\\
+\textbf{PORTAMENTO} 0--5\,s; default 0\\
+\textbf{PORTA MODE} \textbf{AUTO}/\textbf{OFF}/\textbf{ON}; default AUTO\\
+\textbf{BEND VCO} 0--100\%; default 50\% ($\pm$6 st)\\
+\textbf{BEND VCF} 0--100\%; default 0\% ($\pm$4 oct at 100\%)\\
 \textbf{MASTER + CLOCK}\\
-\textbf{MASTER VOL} 0--100\%; def 80\%; always live\\
-\textbf{BPM} 40--240; def 120; always live\\
-\textbf{OCTAVE switch} top $+1$/mid 0/bottom $-1$ oct\\
+\textbf{MASTER VOL} 0--100\%; default 80\%; always live\\
+\textbf{BPM} 40--240; default 120; always live\\
+\textbf{OCTAVE} top $+1$/mid 0/bottom $-1$ oct\\
 \textbf{BENDER} X pitch, Y filter; centre dead band\\
 \textbf{SEQUENCER}\\
 16 steps; loop length 1--16 (stored); gate 5--100\% (stored), factory gate 55\%. Step rate = BPM/60 $\times$ 4. One-second external-clock timeout.
@@ -1003,18 +1004,18 @@ Init-patch defaults shown.\\
 \zebra
 \begin{tabularx}{\textwidth}{@{}L{4.6cm} X@{}}
 \tabhead \thd{Symptom} & \thd{Check, in order} \\
-No sound at all & MASTER VOL and PATCH LEVEL above 0; headphones on \textbf{AUDIO OUT}; power on; at least one of PULSE/SAW/SUB/NOISE up; a key held (or HOLD/ARP/PLAY active); if after LOAD, move sliders through their recalled values. \\
-Sound dies while key held & VCA MODE = ENV with SUSTAIN 0 or very fast DECAY; check ATTACK too long so note is still fading in. \\
-Everything sounds muffled & CUTOFF too low; filter ENV DEPTH 0 with low CUTOFF; LFO MOD DEPTH high; try CUTOFF up. (HPF thins lows and does not add brightness.) \\
-Filter squeals / whistles & RESONANCE near 100\% (self-oscillation); turn RESONANCE down, or use it as a sine source with CUTOFF as pitch while some source/noise excites it. \\
-No arp when holding a chord & ARP LED on? HOLD latched? Keys held? ARP changes only when clock runs; BPM > 0; check arp mode/range with tap/hold; live keys override sequence. \\
-Sequencer won't advance & PLAY LED on? External clock still present? Wait 1\,s after unplugging sync; BPM not zero; a step can be rest—press CLEAR and program notes again. \\
-Sliders do nothing after LOAD & Soft takeover: slide each continuous patch control to its recalled position (or across it); selectors, master and BPM are always live. \\
-Saved patch didn't persist & OLED must say \textbf{SAVED}; \textbf{SAVE FAILED} means the old saved bank is still what LOAD recalls. Audio briefly mutes during save. \\
-Only last key of a chord sounds & Monophonic! Enable ARP (with HOLD) to hear all held/latched notes as a sequence. \\
+\thd{No sound at all} & \textbf{MASTER VOL} and \textbf{PATCH LEVEL} above 0; headphones on \textbf{AUDIO OUT}; power on; at least one of \textbf{PULSE}/\textbf{SAW}/\textbf{SUB}/\textbf{NOISE} up; a key held (or \textbf{HOLD}/\textbf{ARP}/\textbf{PLAY} active); after \textbf{LOAD}, sweep sliders through their recalled values. \\
+\thd{Sound dies while key held} & \textbf{VCA MODE = ENV} with \textbf{SUSTAIN} 0 or very fast \textbf{DECAY}; also check \textbf{ATTACK} is not so long the note is still fading in. \\
+\thd{Everything sounds muffled} & \textbf{CUTOFF} too low; \textbf{ENV DEPTH} 0 with low \textbf{CUTOFF}; LFO \textbf{MOD DEPTH} high. \textbf{HPF} only thins lows and does not add brightness. \\
+\thd{Filter squeals / whistles} & \textbf{RESONANCE} near 100\% (self-oscillation); lower \textbf{RESONANCE}, or use \textbf{CUTOFF} as pitch with a source or noise exciting it. \\
+\thd{No arp when holding a chord} & \textbf{ARP} LED on? \textbf{HOLD} latched? Keys held? \textbf{ARP} runs only when the clock runs (\textbf{BPM} > 0). Check mode/range with tap/hold. Live keys override the sequence. \\
+\thd{Sequencer won't advance} & \textbf{PLAY} LED on? External clock still present? Wait 1\,s after unplugging sync. \textbf{BPM} not zero. A step may be a rest---press \textbf{CLEAR} and reprogram. \\
+\thd{Sliders do nothing after LOAD} & Soft takeover: slide each control to (or across) its recalled position. Selectors, \textbf{MASTER VOL} and \textbf{BPM} are always live. \\
+\thd{Saved patch didn't persist} & OLED must show \textbf{SAVED}; \textbf{SAVE FAILED} leaves the old saved bank intact, and \textbf{LOAD} recalls it. Audio briefly mutes during save. \\
+\thd{Only last key of a chord sounds} & Monophonic. Enable \textbf{ARP} (with \textbf{HOLD}) to hear the chord as a sequence. \\
 \end{tabularx}
 
 \medskip
-\noindent If a patch sounds wrong, check the stages in order: source levels, then CUTOFF and RESONANCE, then the VCA and envelope, then the LFO and performance controls.
+\noindent If a patch sounds wrong, check the stages in order: source levels, then \textbf{CUTOFF} and \textbf{RESONANCE}, then the VCA and envelope, then the LFO and performance controls.
 
 \end{document}
