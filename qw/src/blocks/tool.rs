@@ -35,7 +35,7 @@ impl ChatBlock for ToolBlock<'_> {
         if self.name == "agent" || self.name == "bash_background" {
             let title = if self.name == "agent" { ">" } else { "&" };
             let display = action_display(self.name, self.arguments);
-            hide_success = display.action.as_deref() != Some("list");
+            hide_success = matches!(display.action.as_deref(), Some(action) if action != "list");
             let details = match (&display.action, &display.target) {
                 (Some(action), Some(target)) if !target.is_empty() => {
                     format!("{action} {target}")

@@ -13,7 +13,9 @@ Type `/` at the start of the prompt (or press **Alt+X**) to open the command
 menu, then type to filter. Use Up/Down to select; Tab completes the command,
 subcommand, file, or model into the prompt and Enter runs it. After a command
 that takes arguments, the menu shows its subcommands and `<argument>`
-placeholders, with nested subcommands completing the same way. All completion
+placeholders, with nested subcommands completing the same way. When a
+free-form placeholder is the only completion shown, Up and Down move the cursor
+in the prompt instead of the menu. All completion
 menus share aligned columns; the file menu shows the basename and full path.
 Alt+X saves the current draft and cursor position, even through Tab completion.
 Running or cancelling the command restores the draft. An unmatched Alt+X
@@ -27,9 +29,10 @@ not reopen the completion menu until it is edited again.
 `/tree` opens the full session tree with dedicated connectors, role labels,
 and an active path marker. Up/Down
 move, Space folds a branch, Tab toggles tool entries (hidden by default),
-and Enter navigates there. Thinking, usage, model, thinking-level, tool, and
-session name entries are hidden by default. Selecting a user message moves to its parent
-and puts the text back in the editor.
+Enter jumps to the selected entry, and Alt+Enter forks at it (selecting a user
+message moves to its parent and puts the text back in the editor). Thinking,
+usage, model, thinking-level, tool, and session name entries are hidden by
+default.
 
 `/models` opens the cached model picker. Enter selects a model for the session;
 Ctrl+S saves it as the default. Ctrl+H hides or unhides the selected model, and
@@ -96,7 +99,9 @@ results are truncated, and the checkpoint records read and modified files and
 the system-prompt state at the boundary.
 `/aside <question>` asks a side question with a snapshot of the current
 conversation. It runs in parallel with no tools, and its answer is displayed in
-the chat without becoming part of the main model context.
+the chat without becoming part of the main model context. The question is the
+aside's header; its answer follows the normal collapsed rules, except that a
+newly delivered aside is shown expanded.
 `/export` writes a Markdown transcript under the qw data directory. `/ps`
 shows the unified process list: background shell processes, the subagent tree
 with each agent's activity, active tools, nested agents, and per-agent
@@ -160,7 +165,7 @@ worker's current turn and releases its slot; a later message resumes it, and
 queued input can reclaim the slot immediately. Final
 answers, errors, and inter-agent messages are delivered as hidden model-visible
 context in Codex's `Message Type` format; the main chat shows a short
-`agent` system notice (`>`). If the main agent is idle, a delivered result
+collapsible `agent` tool entry (`>`). If the main agent is idle, a delivered result
 wakes it for another turn unless the run was cancelled, compaction is active,
 or a goal evaluation is pending. `/ps` lists each subagent's state
 (`thinking`, `working`, `in tool call`, `waiting`, `idle`, `stopped`, or
@@ -196,7 +201,7 @@ Output is retained up to 50 KiB per read and full output is saved to a temp
 file when it grows larger. Up to `max_async_processes` (default 16) processes are tracked per session,
 with the least recently used finished process pruned when full.
 
-Background process completions appear as collapsible `&` system notices.
+Background process completions appear as collapsible `bash_background` tool entries (`&`).
 `/ps` lists root and subagent-owned processes with their handle, state, and
 elapsed time, appending `/budget` when a timeout is set. Switching sessions,
 `/clear`, or quitting terminates running processes. Handles and live process

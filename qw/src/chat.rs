@@ -203,11 +203,20 @@ impl ChatItem {
         }
     }
 
-    /// Tool calls and subagent/background status notices have expandable details.
+    /// Tool calls and asides have expandable details.
     pub(crate) fn is_collapsible(&self) -> bool {
         matches!(self, Self::ToolCall { .. })
-            || matches!(self, Self::System { name, .. } if name == "agent")
-            || matches!(self, Self::System { name, .. } if name == "&")
+            || matches!(self, Self::System { name, .. } if name == "aside")
+    }
+
+    /// Subagent deliveries and background process completions are tool output
+    /// rendered in the chat, but they are not part of the model conversation.
+    pub(crate) fn is_tool_notice(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall { id, name, .. }
+                if id.is_empty() && matches!(name.as_str(), "agent" | "bash_background")
+        )
     }
 
     /// Tool round boundaries, opaque provider metadata, and remembered

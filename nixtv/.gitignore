@@ -1,0 +1,9 @@
+# nixtv build artefacts
+result
+result-*
+*.img
+*.qcow2
+*.iso
+*.raw
+*.img.zst
+.direnv/

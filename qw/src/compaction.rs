@@ -328,6 +328,9 @@ fn turn_prefix_prompt(messages: &[ChatItem]) -> String {
 pub fn serialize_conversation(items: &[ChatItem]) -> String {
     let mut parts = Vec::new();
     for item in items {
+        if item.is_tool_notice() {
+            continue;
+        }
         match item {
             ChatItem::User(text)
             | ChatItem::UserWithImages { text, .. }

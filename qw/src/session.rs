@@ -86,25 +86,27 @@ pub(crate) fn compaction_summary_text(summary: &str) -> String {
 }
 
 fn is_compaction_message(item: &ChatItem) -> bool {
-    matches!(
-        item,
-        ChatItem::User(_)
-            | ChatItem::UserWithImages { .. }
-            | ChatItem::Context(_)
-            | ChatItem::Assistant(_)
-            | ChatItem::Thinking(_)
-            | ChatItem::ToolCall { .. }
-    )
+    !item.is_tool_notice()
+        && matches!(
+            item,
+            ChatItem::User(_)
+                | ChatItem::UserWithImages { .. }
+                | ChatItem::Context(_)
+                | ChatItem::Assistant(_)
+                | ChatItem::Thinking(_)
+                | ChatItem::ToolCall { .. }
+        )
 }
 
 fn is_cut_point_message(item: &ChatItem) -> bool {
-    matches!(
-        item,
-        ChatItem::User(_)
-            | ChatItem::UserWithImages { .. }
-            | ChatItem::Assistant(_)
-            | ChatItem::ToolCall { .. }
-    )
+    !item.is_tool_notice()
+        && matches!(
+            item,
+            ChatItem::User(_)
+                | ChatItem::UserWithImages { .. }
+                | ChatItem::Assistant(_)
+                | ChatItem::ToolCall { .. }
+        )
 }
 
 impl SessionEntry {
@@ -975,6 +977,12 @@ impl SessionManager {
         let entry =
             SessionEntry::agent_tree(self.next_id(), self.leaf_id.clone(), tree_id.to_owned());
         self.append(entry)
+    }
+
+    /// Move the leaf directly to an entry, so the chat jumps to it without
+    /// editing or re-issuing any message.
+    pub fn jump_to(&mut self, entry_id: &str) -> Result<()> {
+        self.branch_at(entry_id)
     }
 
     /// Move the leaf to an entry, returning editor text when navigating to a

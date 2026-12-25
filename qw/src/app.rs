@@ -58,7 +58,6 @@ struct GoalRun {
 
 struct AsideResult {
     question: String,
-    model: String,
     elapsed: Duration,
     cost_usd: f64,
     outcome: anyhow::Result<aside::AsideAnswer>,
@@ -2955,7 +2954,6 @@ impl App {
         let thinking_level = self.status.thinking_level.clone();
         let session_id = self.session.id().to_owned();
         let question = question.to_owned();
-        let model_label = format!("{}/{}", model.provider, model.id);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -2974,7 +2972,6 @@ impl App {
                 .unwrap_or_default();
             let _ = sender.send(AsideResult {
                 question,
-                model: model_label,
                 elapsed: started.elapsed(),
                 cost_usd,
                 outcome,
@@ -3079,10 +3076,13 @@ impl App {
     pub fn poll_processes(&mut self) {
         let processes = self.subagents.processes();
         for notice in processes.take_notices() {
-            self.push_chat(ChatItem::System {
-                name: "&".into(),
-                params: notice.params,
-                body: notice.body,
+            self.push_chat(ChatItem::ToolCall {
+                id: String::new(),
+                name: crate::processes::BACKGROUND_TOOL.into(),
+                arguments: notice.params,
+                result: notice.body,
+                images: Vec::new(),
+                is_error: false,
                 timing: Timing::new(0, 0),
             });
         }
@@ -3114,10 +3114,15 @@ impl App {
             Ok(answer) => {
                 self.push_chat(ChatItem::System {
                     name: "aside".into(),
-                    params: result.model,
-                    body: format!("{}\n\n{}", result.question, answer.text.trim_end()),
+                    params: result.question,
+                    body: answer.text.trim_end().to_owned(),
                     timing: Timing::new(elapsed_ms, elapsed_ms),
                 });
+                // The first delivery is expanded so the answer is immediately
+                // visible; later the aside follows the normal collapsed rules.
+                let index = self.chat.len().saturating_sub(1);
+                self.tool_expansion_overrides.insert(index, true);
+                self.tool_expansion_revision = self.tool_expansion_revision.wrapping_add(1);
             }
             Err(error) => {
                 self.push_chat(ChatItem::Error {
@@ -3682,12 +3687,8 @@ impl App {
             KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.pop_queued_to_editor();
             }
-            KeyCode::Up if self.menu.is_some() => {
-                self.select_menu(false);
-            }
-            KeyCode::Down if self.menu.is_some() => {
-                self.select_menu(true);
-            }
+            KeyCode::Up if self.menu_takes_arrows() => self.select_menu(false),
+            KeyCode::Down if self.menu_takes_arrows() => self.select_menu(true),
             KeyCode::Home if self.menu.is_some() => self.select_menu_first(),
             KeyCode::End if self.menu.is_some() => self.select_menu_last(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -4641,7 +4642,7 @@ impl App {
             KeyCode::End => view.select(view.entries.len().saturating_sub(1)),
             KeyCode::Char(' ') => view.toggle_selected(&self.session),
             KeyCode::Tab => view.toggle_tools(&self.session),
-            KeyCode::Enter => {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
                 let Some(id) = view.selected_id().map(str::to_owned) else {
                     self.tree_view = Some(view);
                     return;
@@ -4660,9 +4661,29 @@ impl App {
                             self.editor.set_text(&text);
                         }
                     }
-                    Err(error) => self.show_error(format!(
-                        "Could not navigate to a new agent branch: {error:#}"
-                    )),
+                    Err(error) => {
+                        self.show_error(format!("Could not fork at the selected entry: {error:#}"))
+                    }
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                let Some(id) = view.selected_id().map(str::to_owned) else {
+                    self.tree_view = Some(view);
+                    return;
+                };
+                let mut session = self.session.clone();
+                let result = session.jump_to(&id).and_then(|()| {
+                    if session.is_persisted() {
+                        session.begin_agent_tree()?;
+                    }
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => self.install_session(session),
+                    Err(error) => {
+                        self.show_error(format!("Could not jump to the selected entry: {error:#}"))
+                    }
                 }
                 return;
             }
@@ -4701,6 +4722,13 @@ impl App {
         if let Some(menu) = &mut self.menu {
             menu.select_index(selected);
         }
+    }
+
+    /// A sole free-form placeholder leaves the arrow keys to the editor.
+    fn menu_takes_arrows(&self) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| !menu.sole_placeholder())
     }
 
     fn select_menu(&mut self, forward: bool) {
@@ -5075,7 +5103,10 @@ impl App {
             .chat
             .iter()
             .skip(last_user + 1)
-            .filter(|item| !matches!(item, ChatItem::System { .. } | ChatItem::Command(_)))
+            .filter(|item| {
+                !matches!(item, ChatItem::System { .. } | ChatItem::Command(_))
+                    && !item.is_tool_notice()
+            })
             .collect::<Vec<_>>();
         match trailing.last() {
             Some(ChatItem::Assistant(_)) => false,
@@ -6429,6 +6460,44 @@ mod tests {
             matches!(item, ChatItem::System { name, body, .. }
                 if name == "goal" && body.contains("fix the failing test"))
         }));
+    }
+
+    #[test]
+    fn arrows_move_the_prompt_cursor_under_a_sole_freeform_argument() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        for _ in 0..3 {
+            app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_event(Event::Paste("first line".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_event(Event::Paste("second line".into()));
+
+        assert_eq!(app.editor.text(), "/goal first line\nsecond line");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.cursor(), "/goal first".len());
+        assert!(app.menu().is_some_and(|menu| menu.sole_placeholder()));
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.cursor(), "/goal first line\nsecond line".len());
+        assert!(app.menu().is_some_and(|menu| menu.sole_placeholder()));
+    }
+
+    #[test]
+    fn arrows_keep_selecting_arguments_that_are_not_a_sole_placeholder() {
+        let mut app = App::new("qw".into());
+        app.handle_event(Event::Paste("/goal ".into()));
+        assert!(!app.menu().expect("argument menu").sole_placeholder());
+        app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.menu().unwrap().items[app.menu().unwrap().selected_index()].label,
+            "pause"
+        );
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.menu().unwrap().items[app.menu().unwrap().selected_index()].label,
+            "status"
+        );
     }
 
     #[test]
@@ -8415,7 +8484,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn tree_navigates_collapses_and_re_edits_a_user_message() {
+    fn tree_jumps_folds_and_alt_enter_re_edits_a_user_message() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
         let sessions = directory.path().join("sessions");
@@ -8446,6 +8515,14 @@ for line in sys.stdin:
         assert_eq!(app.tree_view.as_ref().unwrap().entries.len(), 3);
 
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.tree_view.is_none());
+        assert!(app.editor.is_empty());
+        assert_eq!(app.chat.len(), 1);
+        assert!(matches!(&app.chat[0], ChatItem::User(text) if text == "first prompt"));
+
+        run_command(&mut app, "tree");
+        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT));
         assert!(app.tree_view.is_none());
         assert_eq!(app.editor.text(), "first prompt");
         assert!(app.chat.is_empty());
@@ -9187,7 +9264,6 @@ for line in sys.stdin:
     fn aside_answer(question: &str, answer: &str, reached: bool) -> AsideResult {
         AsideResult {
             question: question.into(),
-            model: "test/model".into(),
             elapsed: Duration::from_millis(1_200),
             cost_usd: 0.0,
             outcome: if reached {
@@ -9216,11 +9292,26 @@ for line in sys.stdin:
         assert_eq!(app.status.active_modes, vec!["1aside".to_owned()]);
         assert!(app.chat.iter().any(|item| {
             matches!(item, ChatItem::System { name, params, body, .. }
-                if name == "aside"
-                    && !params.contains("not in main context")
-                    && body.contains("why?")
-                    && body.contains("because"))
+                if name == "aside" && params == "why?" && body == "because")
         }));
+        let aside_index = app
+            .chat
+            .iter()
+            .position(|item| matches!(item, ChatItem::System { name, .. } if name == "aside"))
+            .unwrap();
+        assert!(
+            app.tool_content_expanded(aside_index),
+            "a newly delivered aside starts expanded"
+        );
+        assert!(app.session.chat_items().iter().any(|item| matches!(
+            item,
+            ChatItem::System { name, params, body, .. }
+                if name == "aside" && params == "why?" && body == "because"
+        )));
+        assert!(!app.session.context_items().iter().any(|item| matches!(
+            item,
+            ChatItem::System { name, .. } if name == "aside"
+        )));
         assert!(
             !app.session
                 .context_items()

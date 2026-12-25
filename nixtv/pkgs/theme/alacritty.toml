@@ -1,0 +1,41 @@
+# Nixtv Flamingo terminal colours (from nixtv/bg.jpg)
+[colors.primary]
+background = "#1B1522"
+foreground = "#FAD8DF"
+dim_foreground = "#B588A3"
+bright_foreground = "#FFF4F8"
+
+[colors.cursor]
+text = "#1B1522"
+cursor = "#F2B93A"
+
+[colors.vi_mode_cursor]
+text = "#1B1522"
+cursor = "#EB95AE"
+
+[colors.selection]
+text = "#FFF4F8"
+background = "#B6346A"
+
+[colors.normal]
+black = "#2E2233"
+red = "#DB6C97"
+green = "#9BD3AE"
+yellow = "#F2B93A"
+blue = "#9C89C4"
+magenta = "#EB95AE"
+cyan = "#8FD3D0"
+white = "#F2B4C6"
+
+[colors.bright]
+black = "#5C4560"
+red = "#FF8FA8"
+green = "#B7E6C4"
+yellow = "#FFD166"
+blue = "#C0ADE3"
+magenta = "#FAD8DF"
+cyan = "#B0E8E5"
+white = "#FFF4F8"
+
+[font]
+size = 12.0

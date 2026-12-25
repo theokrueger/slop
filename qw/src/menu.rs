@@ -312,6 +312,20 @@ impl Menu {
         };
     }
 
+    /// A menu whose only item is a free-form placeholder has nothing to
+    /// select, so Up and Down belong to the editor.
+    pub fn sole_placeholder(&self) -> bool {
+        self.kind == MenuKind::Arguments
+            && self.items.len() == 1
+            && matches!(
+                self.items[0].action,
+                MenuAction::Argument {
+                    placeholder: true,
+                    ..
+                }
+            )
+    }
+
     pub fn select_page(&mut self, forward: bool, page_size: usize) {
         let last = self.items.len().saturating_sub(1);
         self.selected = if forward {
@@ -1021,6 +1035,15 @@ mod tests {
             .unwrap();
         assert_eq!(menu.primary_width(200) as usize, widest);
         assert_eq!(menu.primary_width(20), 4);
+    }
+
+    #[test]
+    fn a_lone_placeholder_argument_leaves_the_arrows_to_the_editor() {
+        assert!(!Menu::arguments("goal", " ").unwrap().sole_placeholder());
+        assert!(Menu::arguments("goal", " <").unwrap().sole_placeholder());
+        assert!(Menu::arguments("name", " ").unwrap().sole_placeholder());
+        assert!(!Menu::commands("name").unwrap().sole_placeholder());
+        assert!(Menu::placeholder_argument("goal", "<goal>", "Objective").sole_placeholder());
     }
 
     #[test]

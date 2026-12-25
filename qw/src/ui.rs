@@ -1253,8 +1253,10 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, view: &mut TreeView, theme: &The
         Rect { height: 1, ..area },
     );
     frame.render_widget(
-        Paragraph::new("up/down move | space fold | tab tools | enter open | esc close")
-            .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
+        Paragraph::new(
+            "up/down move | space fold | tab tools | enter jump | alt+enter fork | esc close",
+        )
+        .style(Style::default().fg(theme.fg_light).bg(theme.bg)),
         Rect {
             y: area.y + area.height.saturating_sub(1),
             height: 1,
@@ -5578,10 +5580,13 @@ third"
         );
         assert_eq!(row(&terminal, 1).trim_end(), "&build running 1.2s/5.0s");
 
-        app.set_chat(vec![ChatItem::System {
-            name: "&".into(),
-            params: "build exited".into(),
-            body: "cargo test passed".into(),
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: String::new(),
+            name: "bash_background".into(),
+            arguments: "build exited".into(),
+            result: "cargo test passed".into(),
+            is_error: false,
             timing: Timing::new(0, 0),
         }]);
         terminal
@@ -5597,13 +5602,16 @@ third"
     }
 
     #[test]
-    fn agent_status_system_message_is_collapsible_while_other_system_messages_are_not() {
+    fn agent_status_tool_notice_is_collapsible_while_other_system_messages_are_not() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());
-        app.set_chat(vec![ChatItem::System {
+        app.set_chat(vec![ChatItem::ToolCall {
+            images: Vec::new(),
+            id: String::new(),
             name: "agent".into(),
-            params: "worker completed".into(),
-            body: "answer text".into(),
+            arguments: "worker completed".into(),
+            result: "answer text".into(),
+            is_error: false,
             timing: Timing::new(0, 0),
         }]);
         let mut terminal = Terminal::new(TestBackend::new(50, 6)).unwrap();

@@ -2339,10 +2339,13 @@ fn delivery_notice(incoming: &Incoming) -> ChatItem {
         IncomingKind::Completion { failed: false } => "completed",
         IncomingKind::Completion { failed: true } => "failed",
     };
-    ChatItem::System {
-        name: "agent".into(),
-        params: format!("{} {status}", incoming.from),
-        body: incoming.text.clone(),
+    ChatItem::ToolCall {
+        id: String::new(),
+        name: AGENT_TOOL.into(),
+        arguments: format!("{} {status}", incoming.from),
+        result: incoming.text.clone(),
+        images: Vec::new(),
+        is_error: false,
         timing: Timing::new(0, 0),
     }
 }
@@ -2596,15 +2599,22 @@ mod tests {
             delivered[0].context,
             "Message Type: FINAL_ANSWER\nTask name: root\nSender: worker\nPayload:\nanswer"
         );
-        let ChatItem::System {
-            name, params, body, ..
+        let ChatItem::ToolCall {
+            id,
+            name,
+            arguments,
+            result,
+            is_error,
+            ..
         } = &delivered[0].notice
         else {
-            panic!("expected a system notice");
+            panic!("expected a tool notice");
         };
-        assert_eq!(name, "agent");
-        assert_eq!(params, "worker completed");
-        assert_eq!(body, "answer");
+        assert!(id.is_empty());
+        assert_eq!(name, AGENT_TOOL);
+        assert_eq!(arguments, "worker completed");
+        assert_eq!(result, "answer");
+        assert!(!is_error);
 
         let status = hub.status_text();
         assert!(status.contains("worker  idle"), "{status}");
@@ -3436,8 +3446,11 @@ mod tests {
         )));
         assert!(app.chat.iter().any(|item| matches!(
             item,
-            ChatItem::System { name, params, body, .. }
-                if name == "agent" && params == "worker completed" && body == "finished work"
+            ChatItem::ToolCall { id, name, arguments, result, .. }
+                if id.is_empty()
+                    && name == AGENT_TOOL
+                    && arguments == "worker completed"
+                    && result == "finished work"
         )));
         assert!(app.chat.iter().any(|item| matches!(
             item,
@@ -3612,8 +3625,11 @@ mod tests {
         )));
         assert!(app.chat.iter().any(|item| matches!(
             item,
-            ChatItem::System { name, params, body, .. }
-                if name == "agent" && params == "worker message" && body == "queued note"
+            ChatItem::ToolCall { id, name, arguments, result, .. }
+                if id.is_empty()
+                    && name == AGENT_TOOL
+                    && arguments == "worker message"
+                    && result == "queued note"
         )));
         assert!(app.chat.iter().any(|item| matches!(
             item,

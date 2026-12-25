@@ -1938,8 +1938,11 @@ mod tests {
         app.poll_processes();
         assert!(app.chat.iter().any(|item| matches!(
             item,
-            crate::chat::ChatItem::System { name, params, body, .. }
-                if name == "&" && params == "job exited" && body == "ready"
+            crate::chat::ChatItem::ToolCall { id, name, arguments, result, .. }
+                if id.is_empty()
+                    && name == crate::processes::BACKGROUND_TOOL
+                    && arguments == "job exited"
+                    && result == "ready"
         )));
         let count = app.chat.len();
         app.poll_processes();

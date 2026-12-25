@@ -1041,11 +1041,15 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
     let mut messages = Vec::new();
     let mut pending_thinking = String::new();
     let mut pending_signature: Option<String> = None;
-    // Display-only notices (e.g. an aside arriving during a tool batch)
-    // must not separate an assistant's thinking, tool calls or results.
+    // Display-only notices (e.g. an aside or subagent/process update arriving
+    // during a tool batch) must not separate an assistant's thinking, tool
+    // calls or results.
     let mut history = history
         .iter()
-        .filter(|item| !matches!(item, ChatItem::System { .. } | ChatItem::Command(_)))
+        .filter(|item| {
+            !matches!(item, ChatItem::System { .. } | ChatItem::Command(_))
+                && !item.is_tool_notice()
+        })
         .peekable();
     while let Some(&item) = history.peek() {
         match item {

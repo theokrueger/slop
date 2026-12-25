@@ -19,16 +19,8 @@ impl ChatBlock for SystemBlock<'_> {
     }
 
     fn lines(&self, theme: &Theme, show_tool_content: bool, width: usize) -> Vec<RenderedLine> {
-        let agent_notice = self.name == "agent";
-        let process_notice = self.name == "&";
-        let collapsible = agent_notice || process_notice;
-        let heading = if agent_notice {
-            styled_heading(">", self.params, theme)
-        } else if process_notice {
-            styled_heading("&", self.params, theme)
-        } else {
-            styled_heading(self.name, self.params, theme)
-        };
+        let collapsible = self.name == "aside";
+        let heading = styled_heading(self.name, self.params, theme);
         let mut lines = vec![RenderedLine::from(heading)];
         if !self.body.is_empty() && (!collapsible || show_tool_content) {
             if self.name == "aside" {
@@ -50,7 +42,7 @@ impl ChatBlock for SystemBlock<'_> {
     }
 
     fn single_line(&self, index: usize, show_tool_content: bool) -> bool {
-        let collapsible = self.name == "agent" || self.name == "&";
+        let collapsible = self.name == "aside";
         index == 0 && (!collapsible || !show_tool_content)
     }
 }
@@ -70,15 +62,17 @@ mod tests {
     }
 
     #[test]
-    fn aside_bodies_render_markdown() {
+    fn aside_bodies_render_markdown_when_expanded() {
         let theme = Theme::from(&crate::config::Config::default());
         let block = SystemBlock {
             name: "aside",
-            params: "test/model",
+            params: "why?",
             body: "**bold** answer\n\n- one\n- two",
             timing: Timing::new(0, 0),
         };
-        let lines = block.lines(&theme, false, 80);
+        let collapsed = block.lines(&theme, false, 80);
+        assert_eq!(collapsed.len(), 1);
+        let lines = block.lines(&theme, true, 80);
         let bold = lines
             .iter()
             .find(|line| text(line) == "bold answer")

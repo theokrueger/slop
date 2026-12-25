@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nuvio
+Comment=Media player and library (Nuvio)
+Exec=nuvio %u
+Icon=nuvio
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+StartupNotify=true
+StartupWMClass=com-nuvio-app-MainKt
+MimeType=x-scheme-handler/nuvio;x-scheme-handler/stremio;
