@@ -25,6 +25,10 @@ impl Command for Goal {
         GOAL_ARGUMENTS
     }
 
+    fn saves_history(&self) -> bool {
+        true
+    }
+
     fn execute(&self, app: &mut App, full_text: &str) {
         let arguments = full_text.strip_prefix("/goal").unwrap_or_default().trim();
         match arguments {

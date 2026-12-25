@@ -156,6 +156,10 @@ pub enum ChatItem {
     /// goal continuation prompt). It is sent to the model as a user message but
     /// is hidden from the chat and prompt history.
     Context(String),
+    /// A slash command invocation remembered in the prompt history. It has no
+    /// display text and is never sent to the model, so only the editor's
+    /// Up/Down cycling sees it.
+    Command(String),
     Assistant(String),
     Thinking(Thinking),
     System {
@@ -206,9 +210,11 @@ impl ChatItem {
             || matches!(self, Self::System { name, .. } if name == "&")
     }
 
-    /// Tool round boundaries and opaque provider metadata have no display text.
+    /// Tool round boundaries, opaque provider metadata, and remembered
+    /// commands have no display text.
     pub(crate) fn is_replay_only(&self) -> bool {
         matches!(self, Self::Assistant(text) if text.is_empty())
+            || matches!(self, Self::Command(_))
             || matches!(self, Self::Thinking(block) if block.text.trim().is_empty() && block.signature.is_some())
     }
 

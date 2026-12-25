@@ -25,7 +25,9 @@ pub(crate) trait ChatBlock {
         None
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine>;
+    /// Renders the block into chat lines. `width` is the cell width available
+    /// to each line's content, which wide constructs such as tables fit into.
+    fn lines(&self, theme: &Theme, show_tool_content: bool, width: usize) -> Vec<RenderedLine>;
 
     fn default_insets(&self) -> (u16, u16) {
         (0, 0)
@@ -48,7 +50,7 @@ pub(crate) trait ChatBlock {
 struct HiddenBlock;
 
 impl ChatBlock for HiddenBlock {
-    fn lines(&self, _theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
+    fn lines(&self, _theme: &Theme, _show_tool_content: bool, _width: usize) -> Vec<RenderedLine> {
         Vec::new()
     }
 }
@@ -62,7 +64,7 @@ pub(crate) fn block_with_width(item: &ChatItem, width: u16) -> Box<dyn ChatBlock
     match item {
         ChatItem::User(text) => Box::new(user::UserBlock { text, images: &[] }),
         ChatItem::UserWithImages { text, images } => Box::new(user::UserBlock { text, images }),
-        ChatItem::Context(_) => Box::new(HiddenBlock),
+        ChatItem::Context(_) | ChatItem::Command(_) => Box::new(HiddenBlock),
         ChatItem::Assistant(text) => Box::new(assistant::AssistantBlock { text }),
         ChatItem::Thinking(thinking) => Box::new(thinking::ThinkingBlock {
             text: &thinking.text,

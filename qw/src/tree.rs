@@ -285,7 +285,7 @@ fn is_hidden(entry: &SessionEntry, show_tools: bool) -> bool {
 fn entry_kind(entry: &SessionEntry) -> TreeEntryKind {
     match &entry.message {
         Some(ChatItem::User(_) | ChatItem::UserWithImages { .. }) => TreeEntryKind::User,
-        Some(ChatItem::Context(_)) => TreeEntryKind::Other,
+        Some(ChatItem::Context(_) | ChatItem::Command(_)) => TreeEntryKind::Other,
         Some(ChatItem::Assistant(_)) => TreeEntryKind::Assistant,
         Some(ChatItem::ToolCall { .. }) => TreeEntryKind::Tool,
         Some(ChatItem::Thinking(_)) => TreeEntryKind::Thinking,
@@ -314,7 +314,8 @@ fn preview(entry: &SessionEntry) -> String {
             ChatItem::User(text)
             | ChatItem::UserWithImages { text, .. }
             | ChatItem::Assistant(text)
-            | ChatItem::Context(text),
+            | ChatItem::Context(text)
+            | ChatItem::Command(text),
         ) => first_line(text),
         Some(ChatItem::Thinking(thinking)) => first_line(&thinking.text),
         Some(ChatItem::System { body, .. }) | Some(ChatItem::Error { body, .. }) => {

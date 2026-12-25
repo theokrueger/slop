@@ -14,7 +14,7 @@ impl ChatBlock for ThinkingBlock<'_> {
         true
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
+    fn lines(&self, theme: &Theme, _show_tool_content: bool, _width: usize) -> Vec<RenderedLine> {
         self.text
             .split('\n')
             .map(|text| {

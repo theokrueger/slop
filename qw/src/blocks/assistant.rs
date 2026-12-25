@@ -11,7 +11,7 @@ impl ChatBlock for AssistantBlock<'_> {
         true
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
-        crate::highlight::markdown_rendered(self.text, theme)
+    fn lines(&self, theme: &Theme, _show_tool_content: bool, width: usize) -> Vec<RenderedLine> {
+        crate::highlight::markdown_rendered(self.text, theme, width)
     }
 }

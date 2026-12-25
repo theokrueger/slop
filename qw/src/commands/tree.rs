@@ -14,6 +14,10 @@ impl Command for Tree {
         "Browse the session tree"
     }
 
+    fn saves_history(&self) -> bool {
+        true
+    }
+
     fn execute(&self, app: &mut App, _full_text: &str) {
         app.open_tree();
     }

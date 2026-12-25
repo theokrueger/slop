@@ -3819,13 +3819,19 @@ impl App {
         self.prompt_history_draft = None;
     }
 
+    /// Keep a command invocation in the prompt history so Up recalls it like a
+    /// submitted prompt. The item is displayless and never reaches the model.
+    fn remember_command(&mut self, full_text: &str) {
+        self.push_chat(ChatItem::Command(full_text.to_owned()));
+    }
+
     fn prompt_history(&self) -> Vec<String> {
         self.chat
             .iter()
             .filter_map(|item| match item {
-                ChatItem::User(prompt) | ChatItem::UserWithImages { text: prompt, .. } => {
-                    Some(prompt.clone())
-                }
+                ChatItem::User(prompt)
+                | ChatItem::UserWithImages { text: prompt, .. }
+                | ChatItem::Command(prompt) => Some(prompt.clone()),
                 _ => None,
             })
             .collect()
@@ -3853,9 +3859,8 @@ impl App {
                 self.prompt_history_index = None;
                 self.editor = self.prompt_history_draft.take().unwrap_or_default();
             }
-            true
         } else if history.is_empty() {
-            false
+            return false;
         } else {
             let next = self
                 .prompt_history_index
@@ -3865,8 +3870,16 @@ impl App {
             }
             self.prompt_history_index = Some(next);
             self.editor.set_text(&history[next]);
-            true
         }
+        self.suppress_menu_after_recall();
+        true
+    }
+
+    /// Recalled text was not typed now, so keep completions closed over it.
+    /// Up and Down keep cycling history until the recalled text is edited.
+    fn suppress_menu_after_recall(&mut self) {
+        self.menu = None;
+        self.menu_key = Some((self.editor.text().to_owned(), self.editor.cursor()));
     }
 
     /// Follow new output only when the view is already at the bottom.
@@ -4923,7 +4936,11 @@ impl App {
     fn execute_command(&mut self, name: &'static str, full_text: &str) {
         self.editor.clear();
         self.close_menu();
+        self.reset_prompt_history();
         if let Some(command) = commands::find(name) {
+            if command.saves_history() {
+                self.remember_command(full_text);
+            }
             command.execute(self, full_text);
         }
         // /models leaves the model picker in the prompt box and restores the
@@ -5058,7 +5075,7 @@ impl App {
             .chat
             .iter()
             .skip(last_user + 1)
-            .filter(|item| !matches!(item, ChatItem::System { .. }))
+            .filter(|item| !matches!(item, ChatItem::System { .. } | ChatItem::Command(_)))
             .collect::<Vec<_>>();
         match trailing.last() {
             Some(ChatItem::Assistant(_)) => false,
@@ -5072,7 +5089,8 @@ impl App {
                 ChatItem::User(_)
                 | ChatItem::UserWithImages { .. }
                 | ChatItem::Context(_)
-                | ChatItem::System { .. },
+                | ChatItem::System { .. }
+                | ChatItem::Command(_),
             ) => false,
         }
     }
@@ -5708,6 +5726,72 @@ mod tests {
         assert_eq!(app.editor.text(), "unfinished draft");
         app.handle_event(key(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.editor.text(), "unfinished draft");
+    }
+
+    #[test]
+    fn saved_commands_join_the_prompt_history() {
+        let mut app = App::new("qw".into());
+        app.push_chat(ChatItem::User("a prompt".into()));
+        run_command(&mut app, "aside why");
+        run_command(&mut app, "goal status");
+        run_command(&mut app, "retry");
+
+        assert_eq!(
+            app.prompt_history(),
+            ["a prompt", "/aside why", "/goal status", "/retry"]
+        );
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/retry");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/goal status");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/aside why");
+        app.handle_event(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "a prompt");
+    }
+
+    #[test]
+    fn unsaved_commands_stay_out_of_the_prompt_history() {
+        let mut app = App::new("qw".into());
+        app.push_chat(ChatItem::User("a prompt".into()));
+        run_command(&mut app, "ps");
+        assert_eq!(app.prompt_history(), ["a prompt"]);
+    }
+
+    #[test]
+    fn saved_commands_stay_out_of_the_chat_and_the_model_history() {
+        let mut app = App::new("qw".into());
+        app.push_chat(ChatItem::User("a prompt".into()));
+        run_command(&mut app, "aside why");
+
+        assert!(
+            !app.session
+                .chat_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::Command(_)))
+        );
+        assert_eq!(
+            app.session.context_items(),
+            [ChatItem::User("a prompt".into())]
+        );
+        assert!(!app.session.markdown().contains("/aside why"));
+    }
+
+    #[test]
+    fn saved_commands_survive_a_session_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sessions = directory.path().join("sessions");
+        let mut app = App::new("qw".into());
+        app.install_session(SessionManager::new(&cwd, Some(&sessions), true));
+        app.push_chat(ChatItem::User("a prompt".into()));
+        run_command(&mut app, "goal status");
+
+        let reopened = SessionManager::open(app.session.file().unwrap(), Some(&sessions)).unwrap();
+        let mut resumed = App::new("qw".into());
+        resumed.install_session(reopened);
+        assert_eq!(resumed.prompt_history(), ["a prompt", "/goal status"]);
     }
 
     #[test]

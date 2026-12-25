@@ -15,8 +15,8 @@ impl ChatBlock for UserBlock<'_> {
         Some(theme.user_bg)
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
-        let mut lines = crate::highlight::user_markdown_rendered(self.text, theme);
+    fn lines(&self, theme: &Theme, _show_tool_content: bool, width: usize) -> Vec<RenderedLine> {
+        let mut lines = crate::highlight::user_markdown_rendered(self.text, theme, width);
         for (index, image) in self.images.iter().enumerate() {
             lines.push(
                 Line::from(ratatui::text::Span::styled(

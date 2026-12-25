@@ -30,6 +30,13 @@ pub trait Command: Sync {
     fn arguments(&self) -> &'static [ArgCompletion] {
         &[]
     }
+
+    /// Whether running this command keeps its invocation in the prompt
+    /// history, where Up and Down cycle back to it. Commands that only open a
+    /// view or change local state stay out of the history.
+    fn saves_history(&self) -> bool {
+        false
+    }
 }
 
 /// What selecting an argument completion means.
@@ -225,6 +232,16 @@ mod tests {
         assert_eq!(resolve_arguments(NESTED, " outer ")[0].value, "inner");
         assert_eq!(resolve_arguments(NESTED, " outer inner ")[0].value, "leaf");
         assert!(resolve_arguments(NESTED, " outer missing ").is_empty());
+    }
+
+    #[test]
+    fn only_some_commands_are_saved_in_the_prompt_history() {
+        let saved = COMMANDS
+            .iter()
+            .filter(|command| command.saves_history())
+            .map(|command| command.name())
+            .collect::<Vec<_>>();
+        assert_eq!(saved, ["aside", "goal", "retry", "tree"]);
     }
 
     #[test]

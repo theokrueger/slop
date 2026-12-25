@@ -18,7 +18,7 @@ impl ChatBlock for SystemBlock<'_> {
         Some(theme.sys_bg)
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine> {
+    fn lines(&self, theme: &Theme, show_tool_content: bool, width: usize) -> Vec<RenderedLine> {
         let agent_notice = self.name == "agent";
         let process_notice = self.name == "&";
         let collapsible = agent_notice || process_notice;
@@ -32,7 +32,7 @@ impl ChatBlock for SystemBlock<'_> {
         let mut lines = vec![RenderedLine::from(heading)];
         if !self.body.is_empty() && (!collapsible || show_tool_content) {
             if self.name == "aside" {
-                lines.extend(crate::highlight::markdown_rendered(self.body, theme));
+                lines.extend(crate::highlight::markdown_rendered(self.body, theme, width));
             } else {
                 lines.extend(self.body.split('\n').map(|text| {
                     RenderedLine::from(Line::from(Span::styled(
@@ -78,7 +78,7 @@ mod tests {
             body: "**bold** answer\n\n- one\n- two",
             timing: Timing::new(0, 0),
         };
-        let lines = block.lines(&theme, false);
+        let lines = block.lines(&theme, false, 80);
         let bold = lines
             .iter()
             .find(|line| text(line) == "bold answer")

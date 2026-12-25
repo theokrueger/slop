@@ -19,6 +19,11 @@ Alt+X saves the current draft and cursor position, even through Tab completion.
 Running or cancelling the command restores the draft. An unmatched Alt+X
 filter is never sent as a prompt.
 
+`/aside`, `/goal`, `/retry`, and `/tree` keep their invocation in the prompt
+history, so Up cycles back to them like a submitted prompt. Commands that only
+open a view or change local state are not remembered. A recalled command does
+not reopen the completion menu until it is edited again.
+
 `/tree` opens the full session tree with dedicated connectors, role labels,
 and an active path marker. Up/Down
 move, Space folds a branch, Tab toggles tool entries (hidden by default),
@@ -218,7 +223,7 @@ to the prompt as a draft.
 - **Shift+Enter**: insert a newline
 - **Ctrl+F**: edit the prompt in the configured external editor
 - **Alt+X**: open or close the command menu (typing `/` at the start of the prompt opens it too)
-- **Up / Down**: cycle through submitted prompt history at the first/last prompt line; in between, move vertically through multiline input
+- **Up / Down**: cycle through submitted prompt history, including the commands that keep theirs, at the first/last prompt line; in between, move vertically through multiline input
 - **Ctrl+P / Ctrl+N**: same as Up / Down in prompts, menus, and list views
 - **Ctrl+C**: close a picker or fullscreen view, clear nonempty input, cancel
   a running request or compaction, pause a goal evaluation, or quit (in that
@@ -731,7 +736,9 @@ SystemVerilog, Markdown, C/C++, Bash, TOML, JSON, YAML, TypeScript, and other
 bundled bat grammars. Parsing uses `pulldown-cmark`; thinking blocks remain plain
 italic text. Mermaid fences render as terminal diagrams through Merman's full
 ASCII backend. Link text and bare URLs are underlined, and Ctrl+click opens the
-URL under the pointer. Relative Markdown links stay inert.
+URL under the pointer. Relative Markdown links stay inert. Tables shrink their
+widest columns to the width the chat leaves them, ellipsizing cells that still
+do not fit.
 
 Configuration resets use a same-directory temporary file and atomic rename.
 Automatic creation uses exclusive file creation so concurrent launches cannot

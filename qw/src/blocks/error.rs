@@ -17,7 +17,7 @@ impl ChatBlock for ErrorBlock<'_> {
         Some(theme.err_bg)
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
+    fn lines(&self, theme: &Theme, _show_tool_content: bool, _width: usize) -> Vec<RenderedLine> {
         let mut lines = vec![RenderedLine::from(styled_heading(
             "error",
             self.source,

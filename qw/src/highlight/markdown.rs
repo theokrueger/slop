@@ -1,6 +1,7 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
@@ -32,26 +33,29 @@ pub struct LinkSpan {
 }
 
 pub fn markdown_lines(text: &str, theme: &Theme) -> Vec<Line<'static>> {
-    markdown_rendered(text, theme)
+    markdown_rendered(text, theme, usize::MAX)
         .into_iter()
         .map(|rendered| rendered.line)
         .collect()
 }
 
-pub fn markdown_rendered(text: &str, theme: &Theme) -> Vec<RenderedLine> {
-    markdown_rendered_with_breaks(text, theme, false)
+/// Renders Markdown for a region `width` cells wide. Tables shrink their
+/// columns to fit that width instead of overflowing it.
+pub fn markdown_rendered(text: &str, theme: &Theme, width: usize) -> Vec<RenderedLine> {
+    markdown_rendered_with_breaks(text, theme, false, width)
 }
 
-pub fn user_markdown_rendered(text: &str, theme: &Theme) -> Vec<RenderedLine> {
-    markdown_rendered_with_breaks(text, theme, true)
+pub fn user_markdown_rendered(text: &str, theme: &Theme, width: usize) -> Vec<RenderedLine> {
+    markdown_rendered_with_breaks(text, theme, true, width)
 }
 
 fn markdown_rendered_with_breaks(
     text: &str,
     theme: &Theme,
     preserve_softbreaks: bool,
+    width: usize,
 ) -> Vec<RenderedLine> {
-    let mut renderer = Renderer::new(theme, preserve_softbreaks);
+    let mut renderer = Renderer::new(theme, preserve_softbreaks, width);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH);
     for event in Parser::new_ext(text, options) {
@@ -81,11 +85,12 @@ struct Renderer<'a> {
     code: Option<(String, String)>,
     code_fenced: bool,
     preserve_softbreaks: bool,
+    width: usize,
     table: Option<Table>,
 }
 
 impl<'a> Renderer<'a> {
-    fn new(theme: &'a Theme, preserve_softbreaks: bool) -> Self {
+    fn new(theme: &'a Theme, preserve_softbreaks: bool, width: usize) -> Self {
         Self {
             theme,
             output: Vec::new(),
@@ -101,6 +106,7 @@ impl<'a> Renderer<'a> {
             code: None,
             code_fenced: false,
             preserve_softbreaks,
+            width,
             table: None,
         }
     }
@@ -277,7 +283,7 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
-                    self.output.extend(table.render());
+                    self.output.extend(table.render(self.width));
                 }
                 self.blank();
             }
@@ -613,8 +619,12 @@ mod tests {
     }
 
     fn rendered(text: &str) -> (Theme, Vec<RenderedLine>) {
+        rendered_in(text, usize::MAX)
+    }
+
+    fn rendered_in(text: &str, width: usize) -> (Theme, Vec<RenderedLine>) {
         let theme = Theme::from(&crate::config::Config::default());
-        let lines = markdown_rendered(text, &theme);
+        let lines = markdown_rendered(text, &theme, width);
         (theme, lines)
     }
 
@@ -772,6 +782,7 @@ mod tests {
 second
 third",
             &theme,
+            usize::MAX,
         )
         .into_iter()
         .map(|rendered| rendered.line)
@@ -904,6 +915,75 @@ second",
     }
 
     #[test]
+    fn tables_shrink_columns_to_fit_the_width() {
+        let table = "| Name | Notes |\n| --- | --- |\n| alpha | a long description |";
+        let (_, lines) = rendered_in(table, 24);
+        let rows = lines
+            .iter()
+            .map(|line| text(&line.line))
+            .filter(|row| !row.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row.width(), 24, "{rows:?}");
+        }
+        // The short column keeps its text while the long one is ellipsized.
+        assert_eq!(rows[0], "| Name  | Notes        |", "{rows:?}");
+        assert_eq!(rows[1], "| ----- | ------------ |", "{rows:?}");
+        assert_eq!(rows[2], "| alpha | a long desc… |", "{rows:?}");
+    }
+
+    #[test]
+    fn tables_that_fit_keep_their_natural_width() {
+        let table = "| Name | Notes |\n| --- | --- |\n| alpha | a long description |";
+        let (_, natural) = rendered(table);
+        let (_, fitted) = rendered_in(table, 80);
+        let natural = natural
+            .iter()
+            .map(|line| text(&line.line))
+            .collect::<Vec<_>>();
+        let fitted = fitted
+            .iter()
+            .map(|line| text(&line.line))
+            .collect::<Vec<_>>();
+        assert_eq!(natural, fitted);
+        assert!(natural[0].width() < 80);
+    }
+
+    #[test]
+    fn shrunk_table_cells_keep_their_links_in_place() {
+        let table = "| Site | Link |\n| --- | --- |\n| docs | https://example.com/docs |";
+        let (_, lines) = rendered_in(table, 32);
+        for line in &lines {
+            assert!(text(&line.line).width() <= 32, "{}", text(&line.line));
+        }
+        let row = lines
+            .iter()
+            .find(|line| text(&line.line).contains("https"))
+            .unwrap();
+        let row_text = text(&row.line);
+        let start = row_text.find("https").unwrap();
+        let link = &row.links[0];
+        assert_eq!(link.url, "https://example.com/docs");
+        assert_eq!(link.start, start);
+        let shown = &row_text[link.start..link.end];
+        assert_eq!(shown, "https://example.com/", "{row_text}");
+    }
+
+    #[test]
+    fn tables_too_narrow_for_markers_keep_the_marker_width() {
+        let table = "| A | B | C |\n|:---|:---:|---:|\n| 1 | 2 | 3 |";
+        let (_, lines) = rendered_in(table, 4);
+        let rows = lines
+            .iter()
+            .map(|line| text(&line.line))
+            .collect::<Vec<_>>();
+        assert_eq!(rows[1], "| :- | :-: | -: |");
+        assert_eq!(rows[0].width(), rows[1].width());
+        assert_eq!(rows[1].width(), rows[2].width());
+    }
+
+    #[test]
     fn links_after_prefixes_count_the_prefix_width() {
         let (_, lines) = rendered("# see https://example.com/a");
         assert_eq!(lines[0].links[0].start, "see ".len());
@@ -961,7 +1041,7 @@ impl Table {
         });
     }
 
-    fn render(self) -> Vec<RenderedLine> {
+    fn render(self, max_width: usize) -> Vec<RenderedLine> {
         let columns = self
             .rows
             .iter()
@@ -969,18 +1049,20 @@ impl Table {
             .max()
             .unwrap_or(0);
         // Reserve space for the alignment markers, even for empty cells.
-        let mut widths = (0..columns)
+        let minimums = (0..columns)
             .map(|index| match self.alignments.get(index) {
                 Some(Alignment::Center) => 3,
                 Some(Alignment::Left | Alignment::Right) => 2,
                 _ => 1,
             })
             .collect::<Vec<_>>();
+        let mut widths = minimums.clone();
         for row in &self.rows {
             for (index, cell) in row.cells.iter().enumerate() {
                 widths[index] = widths[index].max(cell_width(cell));
             }
         }
+        fit_widths(&mut widths, &minimums, max_width);
 
         let mut output = Vec::new();
         for row in &self.rows {
@@ -1002,6 +1084,67 @@ fn cell_width(cell: &[Piece]) -> usize {
     cell.iter().map(|piece| piece.span.content.width()).sum()
 }
 
+/// Shrinks the widest columns until the table fits `max_width`, never below the
+/// space a column's alignment marker needs.
+fn fit_widths(widths: &mut [usize], minimums: &[usize], max_width: usize) {
+    // Each column spends three cells on `| ` and the trailing padding, and the
+    // row spends one more on the closing bar.
+    let overhead = widths.len() * 3 + 1;
+    let budget = max_width.saturating_sub(overhead);
+    let mut total = widths.iter().sum::<usize>();
+    while total > budget {
+        let widest = widths
+            .iter()
+            .enumerate()
+            .filter(|(index, width)| **width > minimums[*index])
+            .max_by_key(|(index, width)| (**width, std::cmp::Reverse(*index)))
+            .map(|(index, _)| index);
+        let Some(index) = widest else {
+            break;
+        };
+        widths[index] -= 1;
+        total -= 1;
+    }
+}
+
+/// Keeps the pieces of a cell that fit `limit` cells, cutting a span at a
+/// grapheme boundary when the cell has to be shortened.
+fn truncate_pieces(cell: &[Piece], limit: usize) -> Vec<Piece> {
+    let mut output = Vec::new();
+    let mut remaining = limit;
+    for piece in cell {
+        if remaining == 0 {
+            break;
+        }
+        let width = piece.span.content.width();
+        if width <= remaining {
+            remaining -= width;
+            output.push(Piece {
+                span: piece.span.clone(),
+                link: piece.link.clone(),
+            });
+            continue;
+        }
+        let mut text = String::new();
+        for grapheme in piece.span.content.graphemes(true) {
+            let width = grapheme.width();
+            if width > remaining {
+                break;
+            }
+            text.push_str(grapheme);
+            remaining -= width;
+        }
+        if !text.is_empty() {
+            output.push(Piece {
+                span: Span::styled(text, piece.span.style),
+                link: piece.link.clone(),
+            });
+        }
+        break;
+    }
+    output
+}
+
 fn render_table_row(
     cells: &[Vec<Piece>],
     widths: &[usize],
@@ -1013,7 +1156,11 @@ fn render_table_row(
     let mut column = 0;
     for (index, width) in widths.iter().enumerate() {
         let cell = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
-        let width_used = cell_width(cell);
+        // A cell that overflows its column keeps one cell for the ellipsis.
+        let overflow = cell_width(cell) > *width;
+        let truncated = overflow.then(|| truncate_pieces(cell, width.saturating_sub(1)));
+        let pieces = truncated.as_deref().unwrap_or(cell);
+        let width_used = cell_width(pieces) + usize::from(overflow);
         let padding = width.saturating_sub(width_used);
         let (left, right) = match alignments.get(index).unwrap_or(&Alignment::None) {
             Alignment::Right => (padding, 0),
@@ -1023,7 +1170,7 @@ fn render_table_row(
         spans.push(Span::raw("| "));
         spans.push(Span::raw(" ".repeat(left)));
         column += 2 + left;
-        for piece in cell {
+        for piece in pieces {
             let width = piece.span.content.width();
             let mut span = piece.span.clone();
             if header {
@@ -1034,6 +1181,15 @@ fn render_table_row(
             }
             column += width;
             spans.push(span);
+        }
+        if overflow {
+            let style = if header {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            spans.push(Span::styled("…", style));
+            column += 1;
         }
         spans.push(Span::raw(" ".repeat(right)));
         spans.push(Span::raw(" "));

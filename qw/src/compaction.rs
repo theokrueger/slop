@@ -361,7 +361,10 @@ pub fn serialize_conversation(items: &[ChatItem]) -> String {
                     ));
                 }
             }
-            ChatItem::Thinking(_) | ChatItem::System { .. } | ChatItem::Error { .. } => {}
+            ChatItem::Thinking(_)
+            | ChatItem::System { .. }
+            | ChatItem::Error { .. }
+            | ChatItem::Command(_) => {}
         }
     }
     parts.join("\n\n")

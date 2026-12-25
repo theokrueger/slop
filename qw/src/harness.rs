@@ -1045,7 +1045,7 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
     // must not separate an assistant's thinking, tool calls or results.
     let mut history = history
         .iter()
-        .filter(|item| !matches!(item, ChatItem::System { .. }))
+        .filter(|item| !matches!(item, ChatItem::System { .. } | ChatItem::Command(_)))
         .peekable();
     while let Some(&item) = history.peek() {
         match item {
@@ -1120,7 +1120,7 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     messages.extend(results);
                 }
             }
-            ChatItem::Error { .. } | ChatItem::System { .. } => {
+            ChatItem::Error { .. } | ChatItem::System { .. } | ChatItem::Command(_) => {
                 pending_thinking.clear();
                 pending_signature = None;
                 history.next();

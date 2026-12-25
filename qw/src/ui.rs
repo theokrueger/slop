@@ -1722,9 +1722,21 @@ fn extend_chat_layout(
 
         let user_first_line = block.user_first_line();
         let background = block.background(theme);
-        let item_lines = block.lines(theme, show_tool_content);
         let default_insets = block.default_insets();
+        let (inset, right_inset) = if width > default_insets.0 + default_insets.1 {
+            default_insets
+        } else {
+            (0, 0)
+        };
         let counter = block.counter();
+        let counter_width = counter
+            .as_ref()
+            .map_or(0, |counter| counter.width().min(width as usize) as u16);
+        // Wide lines such as tables shrink to the cells the layout has left.
+        let available = width
+            .saturating_sub(inset + right_inset + counter_width)
+            .max(1);
+        let item_lines = block.lines(theme, show_tool_content, usize::from(available));
         lines.extend(
             item_lines
                 .into_iter()
@@ -1735,8 +1747,8 @@ fn extend_chat_layout(
                     background,
                     owner: Some(item_index),
                     user_first_line: user_first_line.clone(),
-                    inset: default_insets.0,
-                    right_inset: default_insets.1,
+                    inset,
+                    right_inset,
                     counter: (index == 0).then(|| counter.clone()).flatten(),
                     single_line: block.single_line(index, show_tool_content),
                 }),
@@ -3801,6 +3813,32 @@ mod tests {
 
         let (text, positions) = chat_cells(&terminal, &app, app.chat_area);
         assert_url_cells(&terminal, &app, &theme, &text, &positions, url);
+    }
+
+    #[test]
+    fn wide_tables_shrink_to_the_chat_width() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant(
+            "| Name | Notes |\n| --- | --- |\n| alpha | a long description that overflows |".into(),
+        )]);
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let area = app.chat_area;
+        let rows = (0..area.height)
+            .map(|offset| row(&terminal, area.y + offset))
+            .filter(|line| line.trim_start().starts_with('|'))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for line in &rows {
+            let line = line.trim_end();
+            assert!(line.ends_with('|'), "{line:?}");
+            assert!(line.width() <= area.width as usize, "{line:?}");
+        }
+        assert!(rows[2].contains('…'), "{rows:?}");
     }
 
     #[test]

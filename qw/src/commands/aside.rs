@@ -23,6 +23,10 @@ impl Command for Aside {
         ASIDE_ARGUMENTS
     }
 
+    fn saves_history(&self) -> bool {
+        true
+    }
+
     fn execute(&self, app: &mut App, full_text: &str) {
         let question = full_text.strip_prefix("/aside").unwrap_or_default().trim();
         app.start_aside(question);

@@ -29,7 +29,7 @@ impl ChatBlock for ToolBlock<'_> {
         })
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine> {
+    fn lines(&self, theme: &Theme, show_tool_content: bool, _width: usize) -> Vec<RenderedLine> {
         let mut lines = Vec::new();
         let mut hide_success = false;
         if self.name == "agent" || self.name == "bash_background" {
@@ -343,7 +343,7 @@ mod tests {
             is_error: false,
             timing: Timing::new(0, 0),
         };
-        let lines = block.lines(&theme, false);
+        let lines = block.lines(&theme, false, 80);
         assert_eq!(
             text(&lines[0]),
             "tool_search query: alpha beta, limit: 5, options: {tags: [one, two]}"
@@ -362,7 +362,7 @@ mod tests {
             is_error: false,
             timing: Timing::new(0, 0),
         };
-        let lines = block.lines(&theme, false);
+        let lines = block.lines(&theme, false, 80);
         assert_eq!(text(&lines[0]), "plain not json");
     }
 }

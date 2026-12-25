@@ -1179,7 +1179,7 @@ impl SessionManager {
                         ));
                     }
                 }
-                ChatItem::Context(_) => {}
+                ChatItem::Context(_) | ChatItem::Command(_) => {}
                 ChatItem::Assistant(text) => {
                     output.push_str(&format!("## Assistant\n\n{text}\n\n"));
                 }
@@ -2204,6 +2204,8 @@ fn estimated_message_tokens(item: &ChatItem) -> u64 {
         | ChatItem::UserWithImages { text, .. }
         | ChatItem::Context(text)
         | ChatItem::Assistant(text) => chars(text),
+        // Remembered commands never reach the model.
+        ChatItem::Command(_) => 0,
         ChatItem::Thinking(thinking) => chars(&thinking.text),
         ChatItem::System {
             name, params, body, ..

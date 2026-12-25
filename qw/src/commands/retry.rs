@@ -14,6 +14,10 @@ impl Command for Retry {
         "Retry the last failed or aborted request"
     }
 
+    fn saves_history(&self) -> bool {
+        true
+    }
+
     fn execute(&self, app: &mut App, _full_text: &str) {
         app.retry_last_request();
     }
