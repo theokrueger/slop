@@ -6,6 +6,7 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 
 use crate::chat::ChatItem;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 mod assistant;
@@ -24,7 +25,7 @@ pub(crate) trait ChatBlock {
         None
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>>;
+    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine>;
 
     fn default_insets(&self) -> (u16, u16) {
         (0, 0)
@@ -47,7 +48,7 @@ pub(crate) trait ChatBlock {
 struct HiddenBlock;
 
 impl ChatBlock for HiddenBlock {
-    fn lines(&self, _theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
+    fn lines(&self, _theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
         Vec::new()
     }
 }

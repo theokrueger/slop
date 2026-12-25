@@ -2,6 +2,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::ChatBlock;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 pub(super) struct ThinkingBlock<'a> {
@@ -13,16 +14,16 @@ impl ChatBlock for ThinkingBlock<'_> {
         true
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
+    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
         self.text
             .split('\n')
             .map(|text| {
-                Line::from(Span::styled(
+                RenderedLine::from(Line::from(Span::styled(
                     text.to_owned(),
                     Style::default()
                         .fg(theme.fg_light)
                         .add_modifier(Modifier::ITALIC),
-                ))
+                )))
             })
             .collect()
     }

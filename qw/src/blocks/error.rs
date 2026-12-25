@@ -3,6 +3,7 @@ use ratatui::text::{Line, Span};
 
 use super::{ChatBlock, styled_heading, timed_counter};
 use crate::chat::Timing;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 pub(super) struct ErrorBlock<'a> {
@@ -16,13 +17,17 @@ impl ChatBlock for ErrorBlock<'_> {
         Some(theme.err_bg)
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
-        let mut lines = vec![styled_heading("error", self.source, theme)];
+    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
+        let mut lines = vec![RenderedLine::from(styled_heading(
+            "error",
+            self.source,
+            theme,
+        ))];
         lines.extend(self.body.split('\n').map(|text| {
-            Line::from(Span::styled(
+            RenderedLine::from(Line::from(Span::styled(
                 text.to_owned(),
                 Style::default().fg(theme.fg_light),
-            ))
+            )))
         }));
         lines
     }

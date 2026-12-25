@@ -3,14 +3,15 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Widget, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, BranchView, McpAddField, McpView, ProviderView, SessionView};
-use crate::chat::{ChatItem, ChatLog, ChatSelection};
+use crate::chat::{ChatItem, ChatLog, ChatPosition, ChatSelection};
 use crate::editor::{CONTINUATION_PREFIX, PROMPT_PREFIX};
 use crate::harness::{SPINNER_FRAMES, SessionState, Status};
+use crate::highlight::LinkSpan;
 use crate::mcp::StatusState;
 use crate::menu::Menu;
 use crate::theme::Theme;
@@ -1396,6 +1397,7 @@ fn tree_entry_spans(
 
 struct ChatLine {
     line: Line<'static>,
+    links: Vec<LinkSpan>,
     background: Option<Color>,
     owner: Option<usize>,
     user_first_line: Option<String>,
@@ -1413,9 +1415,20 @@ struct ItemRange {
     user_first_line: Option<String>,
 }
 
+/// A link inside a wrapped chat line. Rows and columns are relative to the
+/// line's content area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrappedLink {
+    row: usize,
+    start: usize,
+    end: usize,
+    url: String,
+}
+
 #[derive(Debug)]
 struct CachedChatLine {
     paragraph: Paragraph<'static>,
+    links: Vec<WrappedLink>,
     owner: Option<usize>,
     background: Option<Color>,
     start: usize,
@@ -1695,6 +1708,7 @@ fn extend_chat_layout(
         if previous_was_model.is_some_and(|previous| previous != is_model) {
             lines.push(ChatLine {
                 line: Line::default(),
+                links: Vec::new(),
                 background: None,
                 owner: None,
                 user_first_line: None,
@@ -1715,8 +1729,9 @@ fn extend_chat_layout(
             item_lines
                 .into_iter()
                 .enumerate()
-                .map(|(index, line)| ChatLine {
-                    line,
+                .map(|(index, rendered)| ChatLine {
+                    line: rendered.line,
+                    links: rendered.links,
                     background,
                     owner: Some(item_index),
                     user_first_line: user_first_line.clone(),
@@ -1751,6 +1766,7 @@ fn extend_chat_layout(
         } else {
             item.line
         };
+        let links = wrapped_links(&line, &item.links, content_width, item.single_line);
         let paragraph = Paragraph::new(line).style(style).wrap(Wrap { trim: false });
         let height = if item.single_line {
             1
@@ -1779,6 +1795,7 @@ fn extend_chat_layout(
         layout.lines.push(CachedChatLine {
             owner: item.owner,
             paragraph,
+            links,
             background: item.background,
             start,
             height,
@@ -1794,6 +1811,134 @@ fn extend_chat_layout(
     layout.last_update_item_count = chat.len() - start_index;
     layout.last_was_model = previous_was_model;
     layout.total_height = total_height;
+}
+
+/// Locates the links of a line after it is wrapped, so pointer input can map
+/// cells back to URLs. The probe line carries a background color per link and
+/// is rendered exactly as the chat renders it: wrapping depends only on the
+/// text, so the probe cells line up with the real ones.
+fn wrapped_links(
+    line: &Line<'static>,
+    links: &[LinkSpan],
+    width: u16,
+    single_line: bool,
+) -> Vec<WrappedLink> {
+    if links.is_empty() || width == 0 {
+        return Vec::new();
+    }
+    let probe = link_probe_line(line, links);
+    let paragraph = Paragraph::new(probe).wrap(Wrap { trim: false });
+    let height = if single_line {
+        1
+    } else {
+        paragraph.line_count(width).max(1)
+    };
+    let area = Rect::new(0, 0, width, height as u16);
+    let mut buffer = Buffer::empty(area);
+    paragraph.render(area, &mut buffer);
+
+    let mut wrapped = Vec::new();
+    for row in 0..height as u16 {
+        let mut column = 0;
+        while column < width {
+            let Some(index) = probe_link(&buffer, column, row, links.len()) else {
+                column += 1;
+                continue;
+            };
+            let start = column;
+            let mut end = column + 1;
+            column += 1;
+            while column < width {
+                match probe_link(&buffer, column, row, links.len()) {
+                    Some(next) if next == index => {
+                        end = column + 1;
+                        column += 1;
+                    }
+                    // Cells hidden by a wide grapheme keep no style of their own.
+                    None if buffer
+                        .cell((column, row))
+                        .is_some_and(|cell| cell.symbol().is_empty())
+                        && probe_link(&buffer, column + 1, row, links.len()) == Some(index) =>
+                    {
+                        end = column + 1;
+                        column += 1;
+                    }
+                    _ => break,
+                }
+            }
+            wrapped.push(WrappedLink {
+                row: row as usize,
+                start: start as usize,
+                end: end as usize,
+                url: links[index].url.clone(),
+            });
+        }
+    }
+    wrapped
+}
+
+/// Marks every link span with its own background color.
+fn link_probe_line(line: &Line<'static>, links: &[LinkSpan]) -> Line<'static> {
+    let mut column = 0;
+    let spans = line
+        .spans
+        .iter()
+        .map(|span| {
+            let mut span = span.clone();
+            let width = span.content.width();
+            if let Some(index) = links
+                .iter()
+                .position(|link| column >= link.start && column < link.end)
+                && index < usize::from(u8::MAX)
+            {
+                span.style = span.style.bg(Color::Indexed(index as u8 + 1));
+            }
+            column += width;
+            span
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans)
+}
+
+/// Reads the link a probe cell belongs to. Chat styles never use indexed
+/// colors, so an indexed background means the cell came from a link span.
+fn probe_link(buffer: &Buffer, column: u16, row: u16, links: usize) -> Option<usize> {
+    match buffer.cell((column, row))?.bg {
+        Color::Indexed(index) if usize::from(index) <= links && index > 0 => {
+            Some(usize::from(index) - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the URL of the link at a chat position.
+pub(crate) fn link_at(app: &App, position: ChatPosition) -> Option<String> {
+    let area = app.chat_area;
+    if area.is_empty() {
+        return None;
+    }
+    let lines = &app.chat_layout.lines;
+    let index = lines.partition_point(|line| line.end() <= position.row);
+    let line = lines.get(index)?;
+    if line.links.is_empty() {
+        return None;
+    }
+    let counter_width = line
+        .counter
+        .as_ref()
+        .map_or(0, |counter| counter.width().min(area.width as usize) as u16);
+    let column = position.column.checked_sub(usize::from(line.inset))?;
+    let content_width = area
+        .width
+        .saturating_sub(line.inset + line.right_inset + counter_width);
+    if column >= usize::from(content_width) {
+        return None;
+    }
+    let row = position.row.checked_sub(line.start)?;
+    line.links
+        .iter()
+        .find(|link| link.row == row && column >= link.start && column < link.end)
+        .map(|link| link.url.clone())
 }
 
 fn apply_chat_selection(
@@ -2293,6 +2438,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::AppAction;
     use crate::chat::ChatPosition;
     use crate::config::Config;
 
@@ -3502,6 +3648,196 @@ mod tests {
         assert_eq!(line.spans[0].style.add_modifier, Modifier::BOLD);
         assert_eq!(line.spans[1].content, "...");
         assert_eq!(line.spans[1].style.fg, Some(Color::Red));
+    }
+
+    /// Screen row of a chat row.
+    fn area_row(app: &App, row: usize) -> u16 {
+        app.chat_area.y + (row - app.chat_visible_start) as u16
+    }
+
+    /// Cells of the visible chat, in reading order, paired with the chat
+    /// position that points at them.
+    fn chat_cells(
+        terminal: &Terminal<TestBackend>,
+        app: &App,
+        area: Rect,
+    ) -> (String, Vec<ChatPosition>) {
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        let mut positions = Vec::new();
+        for offset in 0..area.height {
+            let y = area.y + offset;
+            let cells = (area.x..area.x + area.width)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
+                .collect::<Vec<_>>();
+            let length = cells
+                .iter()
+                .rposition(|symbol| !symbol.trim().is_empty())
+                .map_or(0, |index| index + 1);
+            for (column, symbol) in cells.into_iter().enumerate().take(length) {
+                text.push_str(&symbol);
+                positions.push(ChatPosition {
+                    row: app.chat_visible_start + offset as usize,
+                    column,
+                });
+            }
+        }
+        (text, positions)
+    }
+
+    /// Checks that every on-screen cell of `url` is an underlined link that
+    /// resolves to `url`, and that the cells around it are not links.
+    fn assert_url_cells(
+        terminal: &Terminal<TestBackend>,
+        app: &App,
+        theme: &Theme,
+        text: &str,
+        positions: &[ChatPosition],
+        url: &str,
+    ) {
+        let start = text.find(url).expect("the url is on screen");
+        let buffer = terminal.backend().buffer();
+        for (index, position) in positions[start..start + url.len()].iter().enumerate() {
+            assert_eq!(
+                link_at(app, *position).as_deref(),
+                Some(url),
+                "cell {} of {text:?}",
+                start + index
+            );
+            let cell = buffer
+                .cell((
+                    app.chat_area.x + position.column as u16,
+                    area_row(app, position.row),
+                ))
+                .unwrap();
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(cell.fg, theme.accent);
+        }
+        let before = start.checked_sub(1).map(|index| positions[index]);
+        assert!(before.is_none_or(|position| link_at(app, position).is_none()));
+        let after = positions.get(start + url.len()).copied();
+        assert!(after.is_none_or(|position| link_at(app, position).is_none()));
+    }
+
+    #[test]
+    fn links_under_the_pointer_follow_wrapped_urls() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let url = "https://example.com/docs/guide";
+        app.set_chat(vec![ChatItem::Assistant(format!("read {url} for details"))]);
+        let mut terminal = Terminal::new(TestBackend::new(22, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let (text, positions) = chat_cells(&terminal, &app, app.chat_area);
+        assert_eq!(text.matches("https").count(), 1, "url drawn once: {text}");
+        let start = text.find(url).expect("the url is on screen");
+        // The url is wider than the chat, so it wraps onto another row.
+        assert!(
+            positions[start..start + url.len()]
+                .iter()
+                .any(|position| position.row > positions[start].row)
+        );
+        assert_url_cells(&terminal, &app, &theme, &text, &positions, url);
+    }
+
+    #[test]
+    fn ctrl_click_opens_the_url_under_the_pointer() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let url = "https://example.com/docs";
+        app.set_chat(vec![ChatItem::Assistant(format!("read {url}"))]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let (text, positions) = chat_cells(&terminal, &app, app.chat_area);
+        let position = positions[text.find(url).expect("the url is on screen")];
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: position.column as u16,
+            row: area_row(&app, position.row),
+            modifiers: KeyModifiers::CONTROL,
+        }));
+        assert_eq!(app.take_action(), Some(AppAction::OpenUrl(url.into())));
+        assert!(app.chat_selection.is_none());
+        assert_eq!(app.take_action(), None);
+    }
+
+    #[test]
+    fn relative_links_stay_inert() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant("[guide](docs/guide.md)".into())]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let (text, positions) = chat_cells(&terminal, &app, app.chat_area);
+        let position = positions[text.find("guide").expect("the link is on screen")];
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: position.column as u16,
+            row: area_row(&app, position.row),
+            modifiers: KeyModifiers::CONTROL,
+        }));
+        assert_eq!(app.take_action(), None);
+        assert!(app.chat_selection.is_some());
+    }
+
+    #[test]
+    fn links_under_the_pointer_use_the_user_block_inset() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        let url = "https://example.com";
+        app.set_chat(vec![ChatItem::User(format!("open {url}"))]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let (text, positions) = chat_cells(&terminal, &app, app.chat_area);
+        assert_url_cells(&terminal, &app, &theme, &text, &positions, url);
+    }
+
+    #[test]
+    fn links_under_the_pointer_ignore_plain_text() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant("no links here".into())]);
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        let (_, positions) = chat_cells(&terminal, &app, app.chat_area);
+        assert!(
+            positions
+                .iter()
+                .all(|position| link_at(&app, *position).is_none())
+        );
+    }
+
+    #[test]
+    fn ctrl_click_on_plain_text_still_selects() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.set_chat(vec![ChatItem::Assistant("no links here".into())]);
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        }));
+        assert!(app.chat_selection.is_some());
+        assert_eq!(app.take_action(), None);
     }
 
     #[test]

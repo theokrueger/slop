@@ -1,6 +1,5 @@
-use ratatui::text::Line;
-
 use super::ChatBlock;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 pub(super) struct AssistantBlock<'a> {
@@ -12,7 +11,7 @@ impl ChatBlock for AssistantBlock<'_> {
         true
     }
 
-    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<Line<'static>> {
-        crate::highlight::markdown_lines(self.text, theme)
+    fn lines(&self, theme: &Theme, _show_tool_content: bool) -> Vec<RenderedLine> {
+        crate::highlight::markdown_rendered(self.text, theme)
     }
 }

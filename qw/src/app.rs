@@ -33,6 +33,7 @@ const MOUSE_SCROLL_LINES: usize = 1;
 pub enum AppAction {
     OpenExternalEditor,
     CopySelection,
+    OpenUrl(String),
 }
 
 #[derive(Debug, Clone)]
@@ -3963,6 +3964,13 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll_chat_up(MOUSE_SCROLL_LINES),
             MouseEventKind::ScrollDown => self.scroll_chat_down(MOUSE_SCROLL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
+                if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                    && let Some(url) = self.link_at_mouse(mouse)
+                {
+                    self.clear_selection();
+                    self.pending_actions.push_back(AppAction::OpenUrl(url));
+                    return;
+                }
                 self.selected_text = None;
                 let position = self
                     .chat_contains(mouse.column, mouse.row)
@@ -4000,6 +4008,15 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Returns the openable link under the pointer, if any.
+    fn link_at_mouse(&self, mouse: MouseEvent) -> Option<String> {
+        if !self.chat_contains(mouse.column, mouse.row) {
+            return None;
+        }
+        let position = self.position_from_mouse(mouse.column, mouse.row)?;
+        crate::ui::link_at(self, position).filter(|url| crate::open::is_openable(url))
     }
 
     fn chat_contains(&self, column: u16, row: u16) -> bool {

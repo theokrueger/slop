@@ -180,6 +180,7 @@ impl TerminalSession {
                                     .context("failed to copy selection to clipboard")?;
                             }
                         }
+                        AppAction::OpenUrl(url) => crate::open::url(&url),
                     }
                 }
             }

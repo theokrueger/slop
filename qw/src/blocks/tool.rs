@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 
 use super::{ChatBlock, format_duration, styled_heading};
 use crate::chat::Timing;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 const MAX_TOOL_OUTPUT_LINES: usize = 15;
@@ -28,7 +29,7 @@ impl ChatBlock for ToolBlock<'_> {
         })
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
+    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine> {
         let mut lines = Vec::new();
         let mut hide_success = false;
         if self.name == "agent" || self.name == "bash_background" {
@@ -42,43 +43,45 @@ impl ChatBlock for ToolBlock<'_> {
                 (Some(action), _) => action.clone(),
                 (None, _) => self.arguments.trim().to_owned(),
             };
-            lines.push(styled_heading(title, &details, theme));
+            lines.push(styled_heading(title, &details, theme).into());
             if show_tool_content && let Some(message) = display.message {
                 for line in message.trim_end_matches(['\n', '\r']).lines() {
-                    lines.push(Line::from(Span::styled(
-                        line.trim_end_matches('\r').to_owned(),
-                        Style::default().fg(theme.fg_light),
-                    )));
+                    lines.push(
+                        Line::from(Span::styled(
+                            line.trim_end_matches('\r').to_owned(),
+                            Style::default().fg(theme.fg_light),
+                        ))
+                        .into(),
+                    );
                 }
             }
         } else if self.name == "view_image" {
             let path = view_image_path(self.arguments);
-            lines.push(styled_heading("*", &path, theme));
+            lines.push(styled_heading("*", &path, theme).into());
         } else if self.name == "bash" {
             let command = bash_command(self.arguments);
             if show_tool_content {
                 let mut command_lines = command.lines();
-                lines.push(styled_heading(
-                    "$",
-                    command_lines.next().unwrap_or_default(),
-                    theme,
-                ));
+                lines.push(
+                    styled_heading("$", command_lines.next().unwrap_or_default(), theme).into(),
+                );
                 for continuation in command_lines {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {}", continuation.trim_end()),
-                        Style::default().fg(theme.fg),
-                    )));
+                    lines.push(
+                        Line::from(Span::styled(
+                            format!("  {}", continuation.trim_end()),
+                            Style::default().fg(theme.fg),
+                        ))
+                        .into(),
+                    );
                 }
             } else {
-                lines.push(styled_heading(
-                    "$",
-                    &command.replace(['\n', '\r', '\t'], " "),
-                    theme,
-                ));
+                lines.push(
+                    styled_heading("$", &command.replace(['\n', '\r', '\t'], " "), theme).into(),
+                );
             }
         } else {
             let arguments = format_arguments(self.arguments);
-            lines.push(styled_heading(self.name, &arguments, theme));
+            lines.push(styled_heading(self.name, &arguments, theme).into());
         }
         if self.name == "view_image" {
             if show_tool_content {
@@ -87,16 +90,15 @@ impl ChatBlock for ToolBlock<'_> {
                 } else {
                     theme.tool_bg
                 };
-                lines.extend(ascii_image_lines(
-                    self.images,
-                    self.width,
-                    theme,
-                    background,
-                ));
+                lines.extend(
+                    ascii_image_lines(self.images, self.width, theme, background)
+                        .into_iter()
+                        .map(RenderedLine::from),
+                );
             }
         } else {
             for (index, image) in self.images.iter().enumerate() {
-                lines.push(image_marker(index, image, theme));
+                lines.push(image_marker(index, image, theme).into());
             }
         }
         let show_result =
@@ -106,16 +108,19 @@ impl ChatBlock for ToolBlock<'_> {
             let output_lines = output.split('\n').collect::<Vec<_>>();
             let omitted = output_lines.len().saturating_sub(MAX_TOOL_OUTPUT_LINES);
             if omitted > 0 {
-                lines.push(Line::from(Span::styled(
-                    format!("... ({omitted} earlier lines)"),
-                    Style::default().fg(theme.fg_light),
-                )));
+                lines.push(
+                    Line::from(Span::styled(
+                        format!("... ({omitted} earlier lines)"),
+                        Style::default().fg(theme.fg_light),
+                    ))
+                    .into(),
+                );
             }
             lines.extend(output_lines[omitted..].iter().map(|text| {
-                Line::from(Span::styled(
+                RenderedLine::from(Line::from(Span::styled(
                     text.trim_end_matches('\r').to_owned(),
                     Style::default().fg(theme.fg_light),
-                ))
+                )))
             }));
         }
         lines
@@ -304,8 +309,9 @@ fn timeout_ms(value: &serde_json::Value) -> Option<f64> {
 mod tests {
     use super::*;
 
-    fn text(line: &Line<'_>) -> String {
-        line.spans
+    fn text(line: &RenderedLine) -> String {
+        line.line
+            .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect()

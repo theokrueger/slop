@@ -231,6 +231,7 @@ to the prompt as a draft.
 - **Ctrl+PageUp / Ctrl+PageDown**: same as Home / End (chat boundaries or first / last menu item)
 - **Mouse wheel**: scroll chat
 - **Left mouse drag**: select chat text; click a tool block to toggle its expansion
+- **Ctrl+Left mouse click**: open the underlined URL under the pointer in your browser
 - **Ctrl+X**: copy the selected text using OSC 52 clipboard integration
 - **Ctrl+V**: paste an image, file paths, or text from the system clipboard; pasted images are saved to a temp file path that attaches on submit
 - **Ctrl+Left / Ctrl+Right**: move by one word
@@ -709,6 +710,7 @@ background shell processes can run concurrently. Both must be at least 1.
 - `highlight`: cached syntect/two-face full Markdown and fenced-code rendering for assistant and user messages
 - `mcp`: MCP configuration, stdio/streamable HTTP client, tool naming, and connection management
 - `menu`: shared command and `@` file-mention completion menu
+- `open`: opens URLs with the platform launcher, shared by browser sign-in and chat links
 - `providers`: provider registry and implementations, auth, visibility, and cached catalogs
 - `session`: append-only JSONL session storage, listing, continue, and resume
 - `system_prompt`: project/global system prompt discovery
@@ -728,7 +730,8 @@ lists, blockquotes, rules, GFM tables, and fenced code with Python, Rust, Lua,
 SystemVerilog, Markdown, C/C++, Bash, TOML, JSON, YAML, TypeScript, and other
 bundled bat grammars. Parsing uses `pulldown-cmark`; thinking blocks remain plain
 italic text. Mermaid fences render as terminal diagrams through Merman's full
-ASCII backend.
+ASCII backend. Link text and bare URLs are underlined, and Ctrl+click opens the
+URL under the pointer. Relative Markdown links stay inert.
 
 Configuration resets use a same-directory temporary file and atomic rename.
 Automatic creation uses exclusive file creation so concurrent launches cannot

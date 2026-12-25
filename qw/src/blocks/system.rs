@@ -3,6 +3,7 @@ use ratatui::text::{Line, Span};
 
 use super::{ChatBlock, styled_heading, timed_counter};
 use crate::chat::Timing;
+use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
 pub(super) struct SystemBlock<'a> {
@@ -17,7 +18,7 @@ impl ChatBlock for SystemBlock<'_> {
         Some(theme.sys_bg)
     }
 
-    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<Line<'static>> {
+    fn lines(&self, theme: &Theme, show_tool_content: bool) -> Vec<RenderedLine> {
         let agent_notice = self.name == "agent";
         let process_notice = self.name == "&";
         let collapsible = agent_notice || process_notice;
@@ -28,16 +29,16 @@ impl ChatBlock for SystemBlock<'_> {
         } else {
             styled_heading(self.name, self.params, theme)
         };
-        let mut lines = vec![heading];
+        let mut lines = vec![RenderedLine::from(heading)];
         if !self.body.is_empty() && (!collapsible || show_tool_content) {
             if self.name == "aside" {
-                lines.extend(crate::highlight::markdown_lines(self.body, theme));
+                lines.extend(crate::highlight::markdown_rendered(self.body, theme));
             } else {
                 lines.extend(self.body.split('\n').map(|text| {
-                    Line::from(Span::styled(
+                    RenderedLine::from(Line::from(Span::styled(
                         text.to_owned(),
                         Style::default().fg(theme.fg_light),
-                    ))
+                    )))
                 }));
             }
         }
@@ -60,8 +61,9 @@ mod tests {
 
     use super::*;
 
-    fn text(line: &Line<'_>) -> String {
-        line.spans
+    fn text(line: &RenderedLine) -> String {
+        line.line
+            .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
@@ -81,7 +83,7 @@ mod tests {
             .iter()
             .find(|line| text(line) == "bold answer")
             .unwrap();
-        assert!(bold.spans.iter().any(|span| {
+        assert!(bold.line.spans.iter().any(|span| {
             span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
         }));
         assert!(lines.iter().any(|line| text(line) == "- one"));

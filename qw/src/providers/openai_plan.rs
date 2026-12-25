@@ -162,19 +162,7 @@ pub(super) fn begin() -> Result<(String, String, String)> {
         "{AUTHORIZE}?client_id={CLIENT_ID}&redirect_uri={}&response_type=code&scope=openid%20profile%20email%20offline_access&state={state}&code_challenge={challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=pi",
         url_encode(REDIRECT)
     );
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("rundll32")
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    if cfg!(target_os = "windows") {
-        command.args(["url.dll,FileProtocolHandler", &url]);
-    } else {
-        command.arg(&url);
-    }
-    let _ = command.spawn();
+    crate::open::url(&url);
     Ok((url, verifier, state))
 }
 
