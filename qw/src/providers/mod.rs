@@ -438,6 +438,23 @@ impl<'a> RequestOptions<'a> {
 pub enum StreamEvent {
     Text(String),
     Thinking(String),
+    /// A tool call whose arguments are still streaming from the provider.
+    ToolCallProgress(ToolCallProgress),
+    /// A tool call whose arguments form a complete JSON value, so the call can
+    /// be dispatched before the response ends. Streamed arguments are prefixes
+    /// of the final value, and a complete JSON value (other than a number)
+    /// cannot be a strict prefix of another, so these arguments cannot grow.
+    ToolCallComplete(ToolCallProgress),
+}
+
+/// Everything received so far for a tool call that is still streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallProgress {
+    /// Provider-assigned position of the call within the current response.
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 #[derive(Debug, Default)]
@@ -445,6 +462,48 @@ struct ToolCallBuilder {
     id: String,
     name: String,
     arguments: String,
+    complete_reported: bool,
+}
+
+/// Snapshot a tool call once its name is known; nameless call fragments
+/// cannot be rendered. Endpoints that omit IDs still share one synthetic ID
+/// between the stream and the completed call.
+fn tool_snapshot(index: usize, builder: &ToolCallBuilder) -> Option<ToolCallProgress> {
+    (!builder.name.is_empty()).then(|| ToolCallProgress {
+        index,
+        id: if builder.id.is_empty() {
+            format!("qw_call_{index}")
+        } else {
+            builder.id.clone()
+        },
+        name: builder.name.clone(),
+        arguments: builder.arguments.clone(),
+    })
+}
+
+/// Report the latest snapshot, upgrading to a completion once the arguments
+/// can no longer change.
+fn tool_event(index: usize, builder: &mut ToolCallBuilder) -> Option<StreamEvent> {
+    let snapshot = tool_snapshot(index, builder)?;
+    if builder.complete_reported {
+        return None;
+    }
+    if arguments_complete(&builder.arguments) {
+        builder.complete_reported = true;
+        Some(StreamEvent::ToolCallComplete(snapshot))
+    } else {
+        Some(StreamEvent::ToolCallProgress(snapshot))
+    }
+}
+
+/// A streamed JSON prefix whose value is already complete. Numbers are
+/// excluded because a shorter digit string is a prefix of a longer one.
+fn arguments_complete(arguments: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(arguments.trim()) {
+        Ok(serde_json::Value::Number(_)) => false,
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -884,17 +943,39 @@ fn stream_chat_completions(
             }
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
+            let mut progressed = Vec::new();
             for (position, call) in calls.iter().enumerate() {
                 let index = call["index"].as_u64().unwrap_or(position as u64) as usize;
                 let builder = tools.entry(index).or_default();
-                if let Some(id) = call["id"].as_str() {
+                let mut changed = false;
+                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                     builder.id = id.to_owned();
+                    changed = true;
                 }
-                if let Some(name) = call["function"]["name"].as_str() {
+                if let Some(name) = call["function"]["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                {
                     builder.name.push_str(name);
+                    changed = true;
                 }
-                if let Some(arguments) = call["function"]["arguments"].as_str() {
+                if let Some(arguments) = call["function"]["arguments"]
+                    .as_str()
+                    .filter(|args| !args.is_empty())
+                {
                     builder.arguments.push_str(arguments);
+                    changed = true;
+                }
+                if changed && !progressed.contains(&index) {
+                    progressed.push(index);
+                }
+            }
+            for index in progressed {
+                let event = tools
+                    .get_mut(&index)
+                    .and_then(|builder| tool_event(index, builder));
+                if let Some(event) = event {
+                    on_event(event);
                 }
             }
         }
@@ -917,7 +998,9 @@ fn stream_chat_completions(
     finish_stream_completion(text, thinking, thinking_signature, usage, tools)
 }
 
-// Incomplete text can still be displayed, but never dispatch a partial tool turn.
+// Incomplete text can still be displayed. A call whose arguments were already
+// complete may have been dispatched while the response streamed, but an
+// incomplete turn still ends in an error instead of a tool result.
 fn message_stop_reason(delta: &serde_json::Value) -> Result<Option<&str>> {
     match delta["stop_reason"].as_str() {
         None | Some("" | "end_turn" | "stop_sequence" | "tool_use") => Ok(None),
@@ -1845,14 +1928,17 @@ fn stream_messages(
                 let block = &event["content_block"];
                 match block["type"].as_str().unwrap_or_default() {
                     "tool_use" => {
-                        tools.insert(
-                            index,
-                            ToolCallBuilder {
-                                id: block["id"].as_str().unwrap_or_default().to_owned(),
-                                name: block["name"].as_str().unwrap_or_default().to_owned(),
-                                arguments: String::new(),
-                            },
-                        );
+                        let mut builder = ToolCallBuilder {
+                            id: block["id"].as_str().unwrap_or_default().to_owned(),
+                            name: block["name"].as_str().unwrap_or_default().to_owned(),
+                            arguments: String::new(),
+                            ..ToolCallBuilder::default()
+                        };
+                        let event = tool_event(index, &mut builder);
+                        tools.insert(index, builder);
+                        if let Some(event) = event {
+                            on_event(event);
+                        }
                     }
                     "text" => {
                         let piece = block["text"].as_str().unwrap_or_default();
@@ -1904,10 +1990,16 @@ fn stream_messages(
                         }
                     }
                     "input_json_delta" => {
-                        if let Some(builder) = tools.get_mut(&index) {
-                            builder
-                                .arguments
-                                .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                        let piece = delta["partial_json"].as_str().unwrap_or_default();
+                        let event = match tools.get_mut(&index) {
+                            Some(builder) if !piece.is_empty() => {
+                                builder.arguments.push_str(piece);
+                                tool_event(index, builder)
+                            }
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            on_event(event);
                         }
                     }
                     _ => {}
@@ -2012,17 +2104,24 @@ fn stream_responses(
             }
             "response.function_call_arguments.delta" => {
                 let index = event["output_index"].as_u64().unwrap_or(0) as usize;
-                tools
-                    .entry(index)
-                    .or_default()
-                    .arguments
-                    .push_str(event["delta"].as_str().unwrap_or_default());
+                let piece = event["delta"].as_str().unwrap_or_default();
+                if !piece.is_empty() {
+                    let builder = tools.entry(index).or_default();
+                    builder.arguments.push_str(piece);
+                    if let Some(event) = tool_event(index, builder) {
+                        on_event(event);
+                    }
+                }
             }
             "response.function_call_arguments.done" => {
                 let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                 if let Some(arguments) = event["arguments"].as_str().filter(|args| !args.is_empty())
                 {
-                    tools.entry(index).or_default().arguments = arguments.to_owned();
+                    let builder = tools.entry(index).or_default();
+                    builder.arguments = arguments.to_owned();
+                    if let Some(event) = tool_event(index, builder) {
+                        on_event(event);
+                    }
                 }
             }
             "response.output_item.added" | "response.output_item.done" => {
@@ -2034,6 +2133,9 @@ fn stream_responses(
                     let index = event["output_index"].as_u64().unwrap_or(0) as usize;
                     let builder = tools.entry(index).or_default();
                     merge_response_call(builder, item);
+                    if let Some(event) = tool_event(index, builder) {
+                        on_event(event);
+                    }
                 }
             }
             "response.completed"
@@ -2157,14 +2259,17 @@ fn stream_generate_content(
                         &serde_json::json!({ "candidates": [{ "content": { "parts": [part] } }] }),
                     ) {
                         let index = tools.len();
-                        tools.insert(
-                            index,
-                            ToolCallBuilder {
-                                id: call.id,
-                                name: call.name,
-                                arguments: call.arguments,
-                            },
-                        );
+                        let mut builder = ToolCallBuilder {
+                            id: call.id,
+                            name: call.name,
+                            arguments: call.arguments,
+                            ..ToolCallBuilder::default()
+                        };
+                        let event = tool_event(index, &mut builder);
+                        tools.insert(index, builder);
+                        if let Some(event) = event {
+                            on_event(event);
+                        }
                     }
                     continue;
                 }
@@ -3855,6 +3960,78 @@ mod tests {
     }
 
     #[test]
+    fn chat_and_messages_streams_forward_partial_tool_arguments() {
+        let stream = sse_data(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":\"ec"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ho hi\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let mut events = Vec::new();
+        stream_chat_completions(stream.as_bytes(), |event| events.push(event)).unwrap();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: String::new(),
+                }),
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ec"#.into(),
+                }),
+                StreamEvent::ToolCallComplete(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo hi"}"#.into(),
+                }),
+            ]
+        );
+
+        let stream = sse_data(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_2","name":"bash"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ho hi\"}"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let mut events = Vec::new();
+        let completion = stream_messages(stream.as_bytes(), |event| events.push(event)).unwrap();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                    arguments: String::new(),
+                }),
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ec"#.into(),
+                }),
+                StreamEvent::ToolCallComplete(ToolCallProgress {
+                    index: 0,
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo hi"}"#.into(),
+                }),
+            ]
+        );
+        assert_eq!(
+            completion.tool_calls[0].arguments,
+            r#"{"command":"echo hi"}"#
+        );
+    }
+
+    #[test]
     fn chat_stream_preserves_the_non_sse_json_fallback() {
         let response = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
         let completion = stream_chat_completions(response.as_bytes(), |_| {}).unwrap();
@@ -3918,6 +4095,24 @@ mod tests {
                 StreamEvent::Thinking("plan".into()),
                 StreamEvent::Text("hel".into()),
                 StreamEvent::Text("lo world".into()),
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: String::new(),
+                }),
+                StreamEvent::ToolCallProgress(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"#.into(),
+                }),
+                StreamEvent::ToolCallComplete(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                }),
             ]
         );
         assert_eq!(completion.text, "hello world");
@@ -4075,6 +4270,12 @@ mod tests {
                 StreamEvent::Text("hello ".into()),
                 StreamEvent::Thinking("plan".into()),
                 StreamEvent::Text("world".into()),
+                StreamEvent::ToolCallComplete(ToolCallProgress {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                }),
             ]
         );
         assert_eq!(completion.text, "hello world");

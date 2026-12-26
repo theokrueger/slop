@@ -279,7 +279,11 @@ fn is_hidden(entry: &SessionEntry, show_tools: bool) -> bool {
         entry.message,
         Some(ChatItem::Thinking(_) | ChatItem::Context(_))
     ) || entry.message.as_ref().is_some_and(ChatItem::is_replay_only)
-        || (!show_tools && matches!(entry.message, Some(ChatItem::ToolCall { .. })))
+        || (!show_tools
+            && matches!(
+                entry.message,
+                Some(ChatItem::ToolCall { .. } | ChatItem::ToolCallStream { .. })
+            ))
 }
 
 fn entry_kind(entry: &SessionEntry) -> TreeEntryKind {
@@ -287,7 +291,7 @@ fn entry_kind(entry: &SessionEntry) -> TreeEntryKind {
         Some(ChatItem::User(_) | ChatItem::UserWithImages { .. }) => TreeEntryKind::User,
         Some(ChatItem::Context(_) | ChatItem::Command(_)) => TreeEntryKind::Other,
         Some(ChatItem::Assistant(_)) => TreeEntryKind::Assistant,
-        Some(ChatItem::ToolCall { .. }) => TreeEntryKind::Tool,
+        Some(ChatItem::ToolCall { .. } | ChatItem::ToolCallStream { .. }) => TreeEntryKind::Tool,
         Some(ChatItem::Thinking(_)) => TreeEntryKind::Thinking,
         Some(ChatItem::System { .. }) => TreeEntryKind::System,
         Some(ChatItem::Error { .. }) => TreeEntryKind::Error,
@@ -322,6 +326,9 @@ fn preview(entry: &SessionEntry) -> String {
             first_line(body)
         }
         Some(ChatItem::ToolCall {
+            name, arguments, ..
+        })
+        | Some(ChatItem::ToolCallStream {
             name, arguments, ..
         }) => {
             let value = serde_json::from_str::<serde_json::Value>(arguments).ok();

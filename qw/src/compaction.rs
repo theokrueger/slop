@@ -367,7 +367,8 @@ pub fn serialize_conversation(items: &[ChatItem]) -> String {
             ChatItem::Thinking(_)
             | ChatItem::System { .. }
             | ChatItem::Error { .. }
-            | ChatItem::Command(_) => {}
+            | ChatItem::Command(_)
+            | ChatItem::ToolCallStream { .. } => {}
         }
     }
     parts.join("\n\n")

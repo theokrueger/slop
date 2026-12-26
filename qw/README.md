@@ -330,7 +330,12 @@ with no default: a positive number of seconds, rejected outright if non-finite,
 not positive, or above 2147483.647. Output is capped at the last 2000 lines or
 50 KiB; when truncated, the footer reports the shown line range and the full
 output is saved under `~/.local/share/qw/tool-output/`. Tool calls appear in the
-chat as execution starts; with detailed tool output enabled, stdout/stderr is
+chat while the provider is still streaming their arguments: the heading renders
+the arguments received so far, keeping every completed JSON field and any string
+still arriving, with the pending background and a `streaming` counter. The
+completed call replaces that entry in place, and a failed or cancelled request
+drops the preview without sending or saving it. They also appear as execution
+starts; with detailed tool output enabled, stdout/stderr is
 shown incrementally while the command runs, and expanded logs display only the
 last 15 lines with an omitted-line count. The completed output is persisted
 once the command finishes. A command that is aborted reports `Command aborted` and is
@@ -347,11 +352,15 @@ block for the model. Its transcript heading is a bold `*` followed by the file
 path, and expanding the entry renders the image in the terminal as colored
 unicode shade art using `artem`. Unsupported or unreadable files are reported as tool errors.
 The bash tool's `parallel` flag (default false) tells qw a call is safe to run
-concurrently with other parallel calls in the same batch. Consecutive
-parallel-safe calls execute together up to the next unsafe call; the unsafe
-call runs alone and the pattern repeats. Results always stay in call order.
-Each call in the batch appears in the chat immediately; calls waiting behind an
-unsafe barrier show a `pending` counter until they start. Tools expose
+concurrently with other parallel calls in the same batch. A tool call is
+dispatched as soon as its streamed arguments form a complete JSON value, while
+the rest of the response is still arriving, and calls still dispatch in model
+call order. Consecutive parallel-safe calls execute together up to the next
+unsafe call; the unsafe call waits for the running calls, then runs alone, and
+the pattern repeats. Results always stay in call order. Each call in the batch
+appears in the chat immediately; calls waiting behind an unsafe barrier show a
+`pending` counter until they start. Calls whose arguments never become complete
+JSON while streaming are dispatched when the response finishes. Tools expose
 `QW_SESSION_ID`, `QW_SESSION_FILE`, `QW_MODEL`, and `QW_REASONING_LEVEL` to
 the command. Ctrl+C cancels the running tool's process
 group as well as detaching the provider run, while keeping the partial output
@@ -655,6 +664,8 @@ cursor = "#ff0000"
 highlight = "#66cdaa"
 fg_light = "#5f6b70"
 tool_bg = "#b1e2b1"
+tool_pending_bg = "#ffd9a0"
+tool_running_bg = "#ffef00"
 user_bg = "#c0c0c0"
 sys_bg = "#ceafce"
 err_bg = "#edc8ce"
@@ -693,8 +704,11 @@ theme: LightBlue background, black text, red cursor, MediumAquamarine
 selection, a PaleGoldenrod status bar whose project name is bold with a red
 Emacs-style underline, Helm-style command menu with green selection and pink
 command names, a cyan hl-line-style prompt line highlight, Blue3 keywords,
-Magenta4 strings, red functions, `#b35caf` builtins, and teal constants. Inline code,
-headings, links, list markers, and muted text follow the same palette.
+Magenta4 strings, red functions, `#b35caf` builtins, and teal constants. Tool
+calls are light orange (`tool_pending_bg`) while they come in from the
+provider and wait to start, traffic-light yellow (`tool_running_bg`) while they
+run, green when they succeed, and red when they fail. Inline code, headings, links, list markers,
+and muted text follow the same palette.
 
 Syntax colors are resolved per language. Fence labels, syntax names, and file
 extensions are matched case-insensitively; a `[syntax.languages.<name>]` table

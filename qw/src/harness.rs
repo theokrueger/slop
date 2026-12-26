@@ -1,6 +1,6 @@
 //! Model execution, streaming, usage accounting, and the UI/harness boundary.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,13 +236,21 @@ impl PendingQueues {
 pub enum StreamUpdate {
     Text(String),
     Thinking(String),
+    /// A tool call whose arguments are still streaming from the provider.
+    ToolCallProgress(providers::ToolCallProgress),
     Item(ChatItem),
     ToolQueued(ChatItem),
     ToolStart(ChatItem),
-    ToolOutput { id: String, delta: String },
+    ToolOutput {
+        id: String,
+        delta: String,
+    },
     ToolComplete(ChatItem),
     Usage(u64),
-    Context { tokens: u64, estimated: bool },
+    Context {
+        tokens: u64,
+        estimated: bool,
+    },
     QueueDelivered(QueueKind, ChatItem),
 }
 
@@ -368,6 +376,7 @@ struct LiveRun {
 enum LiveEvent {
     Text(String),
     Thinking(String),
+    ToolCallProgress(providers::ToolCallProgress),
     Item(ChatItem),
     ToolQueued(ChatItem),
     ToolStart(ChatItem),
@@ -504,35 +513,59 @@ impl Harness for LiveHarness {
                     };
                     tools.specifications(&environment)
                 };
-                let stream_sender = sender.clone();
-                let streamed = providers::complete_streaming_with_options(
-                    &data_dir,
-                    &model,
-                    &session_id,
-                    &messages,
-                    &specifications,
-                    providers::RequestOptions::new(
-                        if request_system_prompt.is_empty() {
-                            None
-                        } else {
-                            Some(request_system_prompt.as_str())
-                        },
-                        &thinking_level,
-                    ),
-                    move |event| match event {
-                        providers::StreamEvent::Text(text) => {
-                            let _ = stream_sender.send(LiveEvent::Text(text));
-                        }
-                        providers::StreamEvent::Thinking(text) => {
-                            let _ = stream_sender.send(LiveEvent::Thinking(text));
-                        }
-                    },
-                );
-                match streamed {
-                    Ok(completion) => {
-                        if worker_cancellation.load(Ordering::Relaxed) {
-                            return;
-                        }
+                let (dispatch_tx, dispatch_rx) = mpsc::channel::<ToolDispatch>();
+                let environment = crate::tools::ToolEnvironment {
+                    cwd: &cwd,
+                    data_dir: &data_dir,
+                    config_dir: &config_dir,
+                    session_id: &session_id,
+                    session_file: session_file.as_deref(),
+                    model: &model.id,
+                    thinking_level: &thinking_level,
+                    conversation: &messages,
+                };
+                let (streamed, dispatched) = std::thread::scope(|scope| {
+                    let mut dispatch_end = DispatchEnd {
+                        sender: dispatch_tx.clone(),
+                        sent: false,
+                    };
+                    let dispatcher = {
+                        let tools = &mut tools;
+                        let environment = &environment;
+                        let dispatch_tx = dispatch_tx.clone();
+                        let dispatch_sender = sender.clone();
+                        let cancellation = Arc::clone(&worker_cancellation);
+                        let hub = root_hub.as_ref();
+                        scope.spawn(move || {
+                            dispatch_tools(
+                                dispatch_rx,
+                                &dispatch_tx,
+                                tools,
+                                environment,
+                                &cancellation,
+                                &dispatch_sender,
+                                hub,
+                            )
+                        })
+                    };
+                    let mut streamed_tools = StreamedTools::default();
+                    let stream = providers::complete_streaming_with_options(
+                        &data_dir,
+                        &model,
+                        &session_id,
+                        &messages,
+                        &specifications,
+                        providers::RequestOptions::new(
+                            if request_system_prompt.is_empty() {
+                                None
+                            } else {
+                                Some(request_system_prompt.as_str())
+                            },
+                            &thinking_level,
+                        ),
+                        |event| streamed_tools.observe(event, &sender, &dispatch_tx),
+                    );
+                    if let Ok(completion) = &stream {
                         last_usage = completion.usage;
                         let estimated = !last_usage.has_context();
                         last_context = if estimated {
@@ -540,7 +573,7 @@ impl Harness for LiveHarness {
                                 &request_system_prompt,
                                 &messages,
                                 &specifications,
-                                &completion,
+                                completion,
                             )
                         } else {
                             last_usage.context_tokens()
@@ -563,6 +596,23 @@ impl Harness for LiveHarness {
                             .saturating_add(completion.usage.cache_write_tokens);
                         if completion.tool_calls.is_empty() {
                             let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
+                        } else {
+                            emit_completion_items(completion, &model, &sender);
+                            streamed_tools.dispatch_remaining(completion, &sender, &dispatch_tx);
+                            let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
+                        }
+                    }
+                    dispatch_end.finish();
+                    drop(dispatch_tx);
+                    let dispatched = dispatcher.join().unwrap_or_default();
+                    (stream, dispatched)
+                });
+                match streamed {
+                    Ok(completion) => {
+                        if worker_cancellation.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if completion.tool_calls.is_empty() {
                             // The agent would stop here. Steering wins; otherwise
                             // take exactly one follow-up and let it run.
                             let queued = queue_state.lock().unwrap().take_stop_messages_or_seal();
@@ -622,111 +672,25 @@ impl Harness for LiveHarness {
                             }
                             continue;
                         }
-                        emit_completion_items(&completion, &model, &sender);
+                        // Tools that completed while the response streamed have
+                        // already run; record their results in call order.
                         messages.push(ChatMessage::assistant_tools_with_thinking(
                             completion.text.clone(),
                             completion.thinking.clone(),
                             completion.thinking_signature.clone(),
                             completion.tool_calls.clone(),
                         ));
-                        let tool_calls = completion.tool_calls;
-                        for call in &tool_calls {
-                            let _ = sender.send(LiveEvent::ToolQueued(ChatItem::ToolCall {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.clone(),
-                                result: String::new(),
-                                images: Vec::new(),
-                                is_error: false,
-                                timing: Timing::new(0, 0),
-                            }));
-                        }
-                        // The UI estimates argument tokens when a tool is queued.
-                        // Correct this round only after all estimates have arrived.
-                        let _ = sender.send(LiveEvent::Usage(completion.usage.output_tokens));
-                        {
-                            let output_sender = Arc::new(Mutex::new(sender.clone()));
-                            let start_hub = root_hub.clone();
-                            let on_start = |index: usize| {
-                                let Some(call) = tool_calls.get(index) else {
-                                    return;
-                                };
-                                if let Some(hub) = &start_hub {
-                                    hub.root_tool_started(index, call);
-                                }
-                                let _ = sender.send(LiveEvent::ToolStart(ChatItem::ToolCall {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    arguments: call.arguments.clone(),
-                                    result: String::new(),
-                                    images: Vec::new(),
-                                    is_error: false,
-                                    timing: Timing::new(0, 0),
-                                }));
+                        for call in &completion.tool_calls {
+                            let Some(tool) = dispatched.iter().find(|tool| tool.call.id == call.id)
+                            else {
+                                continue;
                             };
-                            let on_output = |index: usize, delta: &str| {
-                                let Some(call) = tool_calls.get(index) else {
-                                    return;
-                                };
-                                if let Ok(output_sender) = output_sender.lock() {
-                                    let _ = output_sender.send(LiveEvent::ToolOutput {
-                                        id: call.id.clone(),
-                                        delta: delta.to_owned(),
-                                    });
-                                }
-                            };
-                            let complete_hub = root_hub.clone();
-                            let mut on_complete =
-                                |index: usize,
-                                 result: &crate::tools::ToolResult,
-                                 elapsed: Duration| {
-                                    let Some(call) = tool_calls.get(index) else {
-                                        return;
-                                    };
-                                    if let Some(hub) = &complete_hub {
-                                        hub.root_tool_finished(index);
-                                    }
-                                    let elapsed_ms = (elapsed.as_millis() as u64).max(1);
-                                    let _ =
-                                        sender.send(LiveEvent::ToolComplete(ChatItem::ToolCall {
-                                            id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            arguments: call.arguments.clone(),
-                                            result: result.output.clone(),
-                                            images: result.images.clone(),
-                                            is_error: result.is_error,
-                                            timing: Timing::new(elapsed_ms, elapsed_ms),
-                                        }));
-                                };
-                            let environment = crate::tools::ToolEnvironment {
-                                cwd: &cwd,
-                                data_dir: &data_dir,
-                                config_dir: &config_dir,
-                                session_id: &session_id,
-                                session_file: session_file.as_deref(),
-                                model: &model.id,
-                                thinking_level: &thinking_level,
-                                conversation: &messages,
-                            };
-                            let results = crate::tools::execute_batch(
-                                &mut tools,
-                                &tool_calls,
-                                &environment,
-                                &worker_cancellation,
-                                &on_start,
-                                &on_output,
-                                &mut on_complete,
-                            );
-                            for (index, (result, _)) in results.into_iter().enumerate() {
-                                if let Some(call) = tool_calls.get(index) {
-                                    messages.push(ChatMessage::tool_with_images(
-                                        result.output,
-                                        call.id.clone(),
-                                        result.images,
-                                        result.is_error,
-                                    ));
-                                }
-                            }
+                            messages.push(ChatMessage::tool_with_images(
+                                tool.result.output.clone(),
+                                call.id.clone(),
+                                tool.result.images.clone(),
+                                tool.result.is_error,
+                            ));
                         }
                         if worker_cancellation.load(Ordering::Relaxed) {
                             return;
@@ -786,6 +750,9 @@ impl Harness for LiveHarness {
         match event {
             Ok(LiveEvent::Text(text)) => Some(StreamUpdate::Text(text)),
             Ok(LiveEvent::Thinking(text)) => Some(StreamUpdate::Thinking(text)),
+            Ok(LiveEvent::ToolCallProgress(progress)) => {
+                Some(StreamUpdate::ToolCallProgress(progress))
+            }
             Ok(LiveEvent::Item(item)) => Some(StreamUpdate::Item(item)),
             Ok(LiveEvent::ToolQueued(item)) => Some(StreamUpdate::ToolQueued(item)),
             Ok(LiveEvent::ToolStart(item)) => Some(StreamUpdate::ToolStart(item)),
@@ -1020,6 +987,343 @@ fn emit_completion_items(
     }
 }
 
+/// A tool call handed to the response dispatcher, or a finished call coming
+/// back from a worker thread.
+enum ToolDispatch {
+    Call(providers::ToolCall),
+    End,
+    Finished {
+        sequence: usize,
+        result: crate::tools::ToolResult,
+        elapsed: Duration,
+    },
+}
+
+/// One call that ran while the response was streaming, with its result.
+struct DispatchedTool {
+    call: providers::ToolCall,
+    result: crate::tools::ToolResult,
+}
+
+fn tool_chat_item(
+    call: &providers::ToolCall,
+    result: String,
+    images: Vec<crate::images::ImageBlock>,
+    is_error: bool,
+    elapsed: Option<Duration>,
+) -> ChatItem {
+    let timing = elapsed.map_or(Timing::new(0, 0), |elapsed| {
+        let elapsed_ms = (elapsed.as_millis() as u64).max(1);
+        Timing::new(elapsed_ms, elapsed_ms)
+    });
+    ChatItem::ToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.arguments.clone(),
+        result,
+        images,
+        is_error,
+        timing,
+    }
+}
+
+/// Runs streamed tool calls in call order while the provider response is
+/// still arriving. Consecutive parallel-safe calls run together; an unsafe
+/// call waits for the running calls and then runs alone, so a later call
+/// never jumps an earlier barrier.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tools(
+    receiver: Receiver<ToolDispatch>,
+    dispatch: &mpsc::Sender<ToolDispatch>,
+    tools: &mut crate::tools::RunTools,
+    environment: &crate::tools::ToolEnvironment<'_>,
+    cancelled: &AtomicBool,
+    sender: &mpsc::Sender<LiveEvent>,
+    hub: Option<&crate::subagents::SubagentHub>,
+) -> Vec<DispatchedTool> {
+    let bash_context = crate::tools::bash_detach_context(tools);
+    let mut calls: Vec<providers::ToolCall> = Vec::new();
+    let mut results: Vec<Option<(crate::tools::ToolResult, Duration)>> = Vec::new();
+    let mut pending: VecDeque<usize> = VecDeque::new();
+    let mut running = 0usize;
+    let mut stream_ended = false;
+
+    std::thread::scope(|scope| {
+        loop {
+            // Start as many pending calls as the barrier rules allow.
+            while let Some(&sequence) = pending.front() {
+                if cancelled.load(Ordering::Relaxed) {
+                    pending.clear();
+                    break;
+                }
+                let call = calls[sequence].clone();
+                let parallel = crate::tools::call_parallel_safe(&call);
+                if running > 0 && !parallel {
+                    break;
+                }
+                pending.pop_front();
+                if let Some(hub) = hub {
+                    hub.root_tool_started(sequence, &call);
+                }
+                let _ = sender.send(LiveEvent::ToolStart(tool_chat_item(
+                    &call,
+                    String::new(),
+                    Vec::new(),
+                    false,
+                    None,
+                )));
+                if parallel {
+                    running += 1;
+                    let worker_call = call.clone();
+                    let worker_sender = dispatch.clone();
+                    let output_sender = sender.clone();
+                    let context = bash_context.as_ref();
+                    let worker = std::panic::AssertUnwindSafe(move || {
+                        crate::tools::execute_parallel_call(
+                            &worker_call,
+                            environment,
+                            cancelled,
+                            &|delta: &str| {
+                                let _ = output_sender.send(LiveEvent::ToolOutput {
+                                    id: worker_call.id.clone(),
+                                    delta: delta.to_owned(),
+                                });
+                            },
+                            context,
+                        )
+                    });
+                    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let (result, elapsed) = std::panic::catch_unwind(worker)
+                            .unwrap_or_else(|_| crate::tools::panic_result());
+                        let _ = worker_sender.send(ToolDispatch::Finished {
+                            sequence,
+                            result,
+                            elapsed,
+                        });
+                    });
+                    if let Err(error) = spawned {
+                        running -= 1;
+                        if let Some(hub) = hub {
+                            hub.root_tool_finished(sequence);
+                        }
+                        let result = crate::tools::ToolResult {
+                            images: Vec::new(),
+                            output: format!("Could not start tool worker: {error}"),
+                            is_error: true,
+                        };
+                        let _ = sender.send(LiveEvent::ToolComplete(tool_chat_item(
+                            &call,
+                            result.output.clone(),
+                            result.images.clone(),
+                            result.is_error,
+                            Some(Duration::ZERO),
+                        )));
+                        results[sequence] = Some((result, Duration::ZERO));
+                    }
+                } else {
+                    let output = |delta: &str| {
+                        let _ = sender.send(LiveEvent::ToolOutput {
+                            id: call.id.clone(),
+                            delta: delta.to_owned(),
+                        });
+                    };
+                    let (result, elapsed) = crate::tools::execute_dispatched_call(
+                        tools,
+                        &call,
+                        environment,
+                        cancelled,
+                        &output,
+                        bash_context.as_ref(),
+                    );
+                    if let Some(hub) = hub {
+                        hub.root_tool_finished(sequence);
+                    }
+                    let _ = sender.send(LiveEvent::ToolComplete(tool_chat_item(
+                        &call,
+                        result.output.clone(),
+                        result.images.clone(),
+                        result.is_error,
+                        Some(elapsed),
+                    )));
+                    results[sequence] = Some((result, elapsed));
+                }
+            }
+            if stream_ended && running == 0 && pending.is_empty() {
+                break;
+            }
+            match receiver.recv() {
+                Ok(ToolDispatch::Call(call)) => {
+                    calls.push(call);
+                    results.push(None);
+                    pending.push_back(calls.len() - 1);
+                }
+                Ok(ToolDispatch::End) => stream_ended = true,
+                Ok(ToolDispatch::Finished {
+                    sequence,
+                    result,
+                    elapsed,
+                }) => {
+                    running -= 1;
+                    if let Some(hub) = hub {
+                        hub.root_tool_finished(sequence);
+                    }
+                    let call = &calls[sequence];
+                    let _ = sender.send(LiveEvent::ToolComplete(tool_chat_item(
+                        call,
+                        result.output.clone(),
+                        result.images.clone(),
+                        result.is_error,
+                        Some(elapsed),
+                    )));
+                    results[sequence] = Some((result, elapsed));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    calls
+        .into_iter()
+        .zip(results)
+        .filter_map(|(call, slot)| {
+            let (result, _) = slot?;
+            Some(DispatchedTool { call, result })
+        })
+        .collect()
+}
+
+/// Sends the dispatcher's end marker before joining, and still sends it if the
+/// streaming side unwinds so the dispatcher can never block forever.
+struct DispatchEnd {
+    sender: mpsc::Sender<ToolDispatch>,
+    sent: bool,
+}
+
+impl DispatchEnd {
+    fn finish(&mut self) {
+        if !self.sent {
+            self.sent = true;
+            let _ = self.sender.send(ToolDispatch::End);
+        }
+    }
+}
+
+impl Drop for DispatchEnd {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Tracks tool calls while a response streams: which call has been seen,
+/// which have complete arguments, and which have been queued already.
+#[derive(Default)]
+struct StreamedTools {
+    order: Vec<usize>,
+    snapshots: BTreeMap<usize, providers::ToolCallProgress>,
+    complete: HashSet<usize>,
+    dispatched: usize,
+    dispatched_ids: HashSet<String>,
+}
+
+impl StreamedTools {
+    fn observe(
+        &mut self,
+        event: providers::StreamEvent,
+        sender: &mpsc::Sender<LiveEvent>,
+        dispatch: &mpsc::Sender<ToolDispatch>,
+    ) {
+        match event {
+            providers::StreamEvent::Text(text) => {
+                let _ = sender.send(LiveEvent::Text(text));
+            }
+            providers::StreamEvent::Thinking(text) => {
+                let _ = sender.send(LiveEvent::Thinking(text));
+            }
+            providers::StreamEvent::ToolCallProgress(progress) => {
+                let _ = sender.send(LiveEvent::ToolCallProgress(progress.clone()));
+                self.record(progress, false);
+            }
+            providers::StreamEvent::ToolCallComplete(progress) => {
+                let _ = sender.send(LiveEvent::ToolCallProgress(progress.clone()));
+                self.record(progress, true);
+                self.dispatch_ready(sender, dispatch);
+            }
+        }
+    }
+
+    fn record(&mut self, progress: providers::ToolCallProgress, complete: bool) {
+        if !self.snapshots.contains_key(&progress.index) {
+            self.order.push(progress.index);
+        }
+        if complete {
+            self.complete.insert(progress.index);
+        }
+        self.snapshots.insert(progress.index, progress);
+    }
+
+    /// Dispatch completed calls in call order, stopping at the first call
+    /// whose arguments are still arriving.
+    fn dispatch_ready(
+        &mut self,
+        sender: &mpsc::Sender<LiveEvent>,
+        dispatch: &mpsc::Sender<ToolDispatch>,
+    ) {
+        while self.dispatched < self.order.len() {
+            let index = self.order[self.dispatched];
+            if !self.complete.contains(&index) {
+                break;
+            }
+            let Some(progress) = self.snapshots.get(&index).cloned() else {
+                break;
+            };
+            self.queue(
+                providers::ToolCall {
+                    id: progress.id,
+                    name: progress.name,
+                    arguments: progress.arguments,
+                },
+                sender,
+                dispatch,
+            );
+            self.dispatched += 1;
+        }
+    }
+
+    fn queue(
+        &mut self,
+        call: providers::ToolCall,
+        sender: &mpsc::Sender<LiveEvent>,
+        dispatch: &mpsc::Sender<ToolDispatch>,
+    ) {
+        if !self.dispatched_ids.insert(call.id.clone()) {
+            return;
+        }
+        let _ = sender.send(LiveEvent::ToolQueued(tool_chat_item(
+            &call,
+            String::new(),
+            Vec::new(),
+            false,
+            None,
+        )));
+        let _ = dispatch.send(ToolDispatch::Call(call));
+    }
+
+    /// Dispatch calls the provider only reported in its final snapshot, or
+    /// whose arguments never formed a complete JSON value while streaming.
+    fn dispatch_remaining(
+        &mut self,
+        completion: &providers::Completion,
+        sender: &mpsc::Sender<LiveEvent>,
+        dispatch: &mpsc::Sender<ToolDispatch>,
+    ) {
+        for call in &completion.tool_calls {
+            if self.dispatched_ids.contains(&call.id) {
+                continue;
+            }
+            self.queue(call.clone(), sender, dispatch);
+        }
+    }
+}
+
 /// Append queued user messages to the conversation and tell the UI to show
 /// them as delivered.
 fn inject_queued(
@@ -1123,6 +1427,10 @@ pub(crate) fn history_messages(history: &[ChatItem], model: &ModelChoice) -> Vec
                     ));
                     messages.extend(results);
                 }
+            }
+            // In-flight tool call previews are display-only and never replay.
+            ChatItem::ToolCallStream { .. } => {
+                history.next();
             }
             ChatItem::Error { .. } | ChatItem::System { .. } | ChatItem::Command(_) => {
                 pending_thinking.clear();
@@ -1313,6 +1621,167 @@ mod tests {
         assert!(
             matches!(responses.as_slice(), [ChatItem::Error { body, .. }] if body.contains("/models"))
         );
+    }
+
+    fn bash_call(id: &str, command: &str, parallel: bool) -> providers::ToolCall {
+        providers::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command, "parallel": parallel }).to_string(),
+        }
+    }
+
+    fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    #[test]
+    fn streamed_calls_dispatch_while_the_response_is_still_arriving() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        let mut tools = crate::tools::RunTools::new(cwd, cwd, cwd);
+        let environment = crate::tools::ToolEnvironment {
+            cwd,
+            data_dir: cwd,
+            config_dir: cwd,
+            session_id: "test",
+            session_file: None,
+            model: "test",
+            thinking_level: "off",
+            conversation: &[],
+        };
+        let results = std::thread::scope(|scope| {
+            let dispatcher = scope.spawn(|| {
+                dispatch_tools(
+                    dispatch_rx,
+                    &dispatch_tx,
+                    &mut tools,
+                    &environment,
+                    &cancelled,
+                    &event_tx,
+                    None,
+                )
+            });
+            dispatch_tx
+                .send(ToolDispatch::Call(bash_call(
+                    "p0",
+                    "sleep 0.5; touch a_done",
+                    true,
+                )))
+                .unwrap();
+            dispatch_tx
+                .send(ToolDispatch::Call(bash_call("p1", "touch b_done", true)))
+                .unwrap();
+            // Both parallel calls run before the response ends, and p1 does
+            // not wait behind p0.
+            assert!(
+                wait_for_path(&cwd.join("b_done"), Duration::from_secs(5)),
+                "parallel call did not run before the response ended"
+            );
+            assert!(
+                !cwd.join("a_done").exists(),
+                "parallel calls did not overlap"
+            );
+            // An unsafe call waits for the running parallel calls, and a later
+            // parallel call waits for that unsafe call.
+            dispatch_tx
+                .send(ToolDispatch::Call(bash_call(
+                    "u",
+                    "test -f a_done && touch u_done",
+                    false,
+                )))
+                .unwrap();
+            dispatch_tx
+                .send(ToolDispatch::Call(bash_call(
+                    "p2",
+                    "test -f u_done && touch p2_done",
+                    true,
+                )))
+                .unwrap();
+            dispatch_tx.send(ToolDispatch::End).unwrap();
+            dispatcher.join().unwrap()
+        });
+        let ids = results
+            .iter()
+            .map(|tool| tool.call.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["p0", "p1", "u", "p2"]);
+        for tool in &results {
+            assert!(
+                !tool.result.is_error,
+                "{}: {}",
+                tool.call.id, tool.result.output
+            );
+        }
+
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        let at = |id: &str, start: bool| {
+            events
+                .iter()
+                .position(|event| match event {
+                    LiveEvent::ToolStart(ChatItem::ToolCall { id: current, .. }) if start => {
+                        current == id
+                    }
+                    LiveEvent::ToolComplete(ChatItem::ToolCall { id: current, .. }) if !start => {
+                        current == id
+                    }
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("missing {start} event for {id}"))
+        };
+        assert!(at("p0", true) < at("p1", true));
+        assert!(at("p0", true) < at("p1", false));
+        assert!(at("p0", false) < at("u", true));
+        assert!(at("p1", false) < at("u", true));
+        assert!(at("u", false) < at("p2", true));
+    }
+
+    #[test]
+    fn streamed_tool_state_dispatches_in_call_order_as_calls_complete() {
+        let (sender, _receiver) = mpsc::channel();
+        let (dispatch, dispatch_rx) = mpsc::channel();
+        let mut streamed = StreamedTools::default();
+        let progress = |index: usize, arguments: &str| providers::ToolCallProgress {
+            index,
+            id: format!("call_{index}"),
+            name: "bash".into(),
+            arguments: arguments.into(),
+        };
+        streamed.observe(
+            providers::StreamEvent::ToolCallProgress(progress(1, r#"{"command":"#)),
+            &sender,
+            &dispatch,
+        );
+        streamed.observe(
+            providers::StreamEvent::ToolCallComplete(progress(0, r#"{"command":"a"}"#)),
+            &sender,
+            &dispatch,
+        );
+        // The first-seen call is still streaming, so the later call waits.
+        assert!(dispatch_rx.try_recv().is_err());
+        streamed.observe(
+            providers::StreamEvent::ToolCallComplete(progress(1, r#"{"command":"b"}"#)),
+            &sender,
+            &dispatch,
+        );
+        let mut ids = Vec::new();
+        while let Ok(ToolDispatch::Call(call)) = dispatch_rx.try_recv() {
+            ids.push(call.id);
+        }
+        assert_eq!(ids, ["call_1", "call_0"]);
     }
 
     fn test_model() -> ModelChoice {

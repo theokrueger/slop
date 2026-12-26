@@ -1823,6 +1823,10 @@ impl TurnExecutor for ModelExecutor {
                     let (text, thinking) = match event {
                         providers::StreamEvent::Text(text) => (text, false),
                         providers::StreamEvent::Thinking(text) => (text, true),
+                        // Tool arguments are counted in bulk once the call
+                        // completes.
+                        providers::StreamEvent::ToolCallProgress(_)
+                        | providers::StreamEvent::ToolCallComplete(_) => return,
                     };
                     let chars = text.chars().count();
                     if chars > 0 {

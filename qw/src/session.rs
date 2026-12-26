@@ -1187,7 +1187,7 @@ impl SessionManager {
                         ));
                     }
                 }
-                ChatItem::Context(_) | ChatItem::Command(_) => {}
+                ChatItem::Context(_) | ChatItem::Command(_) | ChatItem::ToolCallStream { .. } => {}
                 ChatItem::Assistant(text) => {
                     output.push_str(&format!("## Assistant\n\n{text}\n\n"));
                 }
@@ -2225,6 +2225,9 @@ fn estimated_message_tokens(item: &ChatItem) -> u64 {
             result,
             ..
         } => chars(name) + 1 + chars(arguments) + 1 + chars(result),
+        ChatItem::ToolCallStream {
+            name, arguments, ..
+        } => chars(name) + 1 + chars(arguments),
     };
     let image_chars = item
         .images()

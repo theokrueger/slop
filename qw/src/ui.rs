@@ -5236,6 +5236,105 @@ third"
     }
 
     #[test]
+    fn tool_backgrounds_distinguish_pending_running_and_finished_calls() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.show_tool_content = true;
+        app.set_chat(vec![
+            // Queued behind the provider response: orange.
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_0".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"sleep 1"}"#.into(),
+                result: String::new(),
+                is_error: false,
+                timing: Timing::new(0, 0),
+            },
+            // Running with streamed output: yellow.
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"tail -f log"}"#.into(),
+                result: "partial streamed output".into(),
+                is_error: false,
+                timing: Timing::new(500, 0),
+            },
+            // Finished without output: green.
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"true"}"#.into(),
+                result: String::new(),
+                is_error: false,
+                timing: Timing::new(500, 500),
+            },
+            // Failed: red.
+            ChatItem::ToolCall {
+                images: Vec::new(),
+                id: "call_3".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"exit 1"}"#.into(),
+                result: "Command exited with code 1".into(),
+                is_error: true,
+                timing: Timing::new(500, 500),
+            },
+        ]);
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).ends_with("pending"));
+        assert!(row(&terminal, 2).contains("partial streamed output"));
+        let expected = [
+            theme.tool_pending_bg,
+            theme.tool_running_bg,
+            theme.tool_running_bg,
+            theme.tool_bg,
+            theme.err_bg,
+            theme.err_bg,
+        ];
+        for (y, background) in expected.into_iter().enumerate() {
+            let y = y as u16;
+            assert_eq!(
+                terminal.backend().buffer().cell((0, y)).unwrap().bg,
+                background,
+                "row {y}: {}",
+                row(&terminal, y)
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_tool_arguments_render_with_the_pending_background_and_streaming_counter() {
+        let theme = Theme::from(&Config::default());
+        let mut app = App::new("qw".into());
+        app.show_tool_content = true;
+        app.set_chat(vec![ChatItem::ToolCallStream {
+            index: 0,
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo te"#.into(),
+        }]);
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+
+        assert!(row(&terminal, 0).contains("$ cargo te"));
+        assert!(row(&terminal, 0).ends_with("streaming"));
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 0)).unwrap().bg,
+            theme.tool_pending_bg
+        );
+    }
+
+    #[test]
     fn prompt_expands_when_input_wraps() {
         let theme = Theme::from(&Config::default());
         let mut app = App::new("qw".into());

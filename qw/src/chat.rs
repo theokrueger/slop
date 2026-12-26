@@ -185,6 +185,15 @@ pub enum ChatItem {
         is_error: bool,
         timing: Timing,
     },
+    /// A tool call whose arguments are still streaming from the provider.
+    /// Transient: never persisted to the session or sent back to the model.
+    ToolCallStream {
+        /// Provider-assigned position of the call within this response.
+        index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
 }
 
 impl ChatItem {
@@ -205,7 +214,7 @@ impl ChatItem {
 
     /// Tool calls and asides have expandable details.
     pub(crate) fn is_collapsible(&self) -> bool {
-        matches!(self, Self::ToolCall { .. })
+        matches!(self, Self::ToolCall { .. } | Self::ToolCallStream { .. })
             || matches!(self, Self::System { name, .. } if name == "aside")
     }
 
@@ -270,6 +279,12 @@ impl ChatLog {
     pub fn push(&mut self, item: ChatItem) {
         self.items.push(item);
         self.bump();
+    }
+
+    pub fn insert(&mut self, index: usize, item: ChatItem) {
+        let index = index.min(self.items.len());
+        self.items.insert(index, item);
+        self.invalidate_from(index);
     }
 
     pub fn replace_at(&mut self, index: usize, item: ChatItem) -> bool {

@@ -43,3 +43,28 @@ pub(crate) fn respond_sse(stream: &mut std::net::TcpStream, chunks: &[Value]) {
     )
     .unwrap();
 }
+
+/// Start a chunked SSE response that can be written incrementally.
+pub(crate) fn start_sse(stream: &mut std::net::TcpStream) {
+    use std::io::Write;
+    stream.set_nodelay(true).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+}
+
+pub(crate) fn send_sse(stream: &mut std::net::TcpStream, chunk: &Value) {
+    use std::io::Write;
+    let data = format!("data: {chunk}\n\n");
+    write!(stream, "{:x}\r\n{data}\r\n", data.len()).unwrap();
+    stream.flush().unwrap();
+}
+
+pub(crate) fn finish_sse(stream: &mut std::net::TcpStream) {
+    use std::io::Write;
+    write!(stream, "0\r\n\r\n").unwrap();
+    stream.flush().unwrap();
+}

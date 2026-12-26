@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::text::Span;
 
-use crate::chat::ChatItem;
+use crate::chat::{ChatItem, Timing};
 use crate::highlight::RenderedLine;
 use crate::theme::Theme;
 
@@ -89,6 +89,18 @@ pub(crate) fn block_with_width(item: &ChatItem, width: u16) -> Box<dyn ChatBlock
             body,
             timing: *timing,
         }),
+        ChatItem::ToolCallStream {
+            name, arguments, ..
+        } => Box::new(tool::ToolBlock {
+            name,
+            arguments,
+            result: "",
+            images: &[],
+            width,
+            is_error: false,
+            progress: tool::ToolProgress::Streaming,
+            timing: Timing::new(0, 0),
+        }),
         ChatItem::ToolCall {
             name,
             arguments,
@@ -97,15 +109,25 @@ pub(crate) fn block_with_width(item: &ChatItem, width: u16) -> Box<dyn ChatBlock
             is_error,
             timing,
             ..
-        } => Box::new(tool::ToolBlock {
-            name,
-            arguments,
-            result,
-            images,
-            width,
-            is_error: *is_error,
-            timing: *timing,
-        }),
+        } => {
+            let progress = if *is_error || !timing.total.is_zero() || item.is_tool_notice() {
+                tool::ToolProgress::Done
+            } else if timing.current.is_zero() {
+                tool::ToolProgress::Pending
+            } else {
+                tool::ToolProgress::Running
+            };
+            Box::new(tool::ToolBlock {
+                name,
+                arguments,
+                result,
+                images,
+                width,
+                is_error: *is_error,
+                progress,
+                timing: *timing,
+            })
+        }
     }
 }
 

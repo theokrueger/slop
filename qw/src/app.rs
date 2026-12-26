@@ -617,6 +617,13 @@ pub struct App {
     spinner_frame: usize,
     stream_text_index: Option<usize>,
     stream_thinking_index: Option<usize>,
+    /// Where the current response's first tool entry starts, so streamed text,
+    /// thinking, and completed items stay before tool calls queued mid-stream.
+    stream_tool_floor: Option<usize>,
+    /// Tools that finished while their response was still streaming. Their
+    /// session entries wait for the response's text and thinking so the
+    /// persisted transcript keeps chat order.
+    pending_tool_saves: Vec<String>,
     cache_baseline: Option<CacheBaseline>,
     goal: Goal,
     goal_evaluation: Option<Receiver<GoalRun>>,
@@ -697,6 +704,8 @@ impl App {
             spinner_frame: 0,
             stream_text_index: None,
             stream_thinking_index: None,
+            stream_tool_floor: None,
+            pending_tool_saves: Vec::new(),
             cache_baseline: None,
             goal: Goal::default(),
             goal_evaluation: None,
@@ -727,6 +736,8 @@ impl App {
 
     pub fn set_chat(&mut self, items: Vec<ChatItem>) {
         self.chat.replace(items);
+        self.stream_tool_floor = None;
+        self.pending_tool_saves.clear();
         self.reset_tool_expansion_overrides();
     }
 
@@ -811,9 +822,13 @@ impl App {
                     self.tps.push_chars(&delta, Instant::now());
                     self.append_stream_thinking(&delta);
                 }
+                StreamUpdate::ToolCallProgress(progress) => {
+                    self.status.state = SessionState::Working;
+                    self.update_stream_tool(progress);
+                }
                 StreamUpdate::Item(item) => {
                     self.finish_streaming();
-                    self.push_chat(item);
+                    self.push_stream_item(item);
                     self.follow_bottom();
                 }
                 StreamUpdate::ToolQueued(item) => {
@@ -841,6 +856,11 @@ impl App {
                     self.status.context_estimated = estimated;
                 }
                 StreamUpdate::Usage(tokens) => {
+                    // The response is complete: any preview left behind by a
+                    // dropped call can no longer be adopted by a queued tool.
+                    self.discard_stream_tools();
+                    self.stream_tool_floor = None;
+                    self.flush_pending_tool_saves();
                     let now = Instant::now();
                     self.tps.finish_message(tokens, now);
                     self.refresh_tps(now, true);
@@ -862,6 +882,9 @@ impl App {
                 self.restore_queued_drafts();
             } else {
                 self.finish_streaming();
+                self.discard_stream_tools();
+                self.stream_tool_floor = None;
+                self.flush_pending_tool_saves();
                 if !paused_for_compaction {
                     self.steer_queue.clear();
                     self.follow_up_queue.clear();
@@ -910,8 +933,9 @@ impl App {
                 }
             });
         } else {
-            self.stream_text_index = Some(self.chat.len());
-            self.chat.push(ChatItem::Assistant(delta.to_owned()));
+            let position = self.stream_end();
+            self.insert_stream_item(ChatItem::Assistant(delta.to_owned()));
+            self.stream_text_index = Some(position);
         }
         self.clear_selection();
     }
@@ -926,11 +950,165 @@ impl App {
                 }
             });
         } else {
-            self.stream_thinking_index = Some(self.chat.len());
-            self.chat
-                .push(ChatItem::Thinking(crate::chat::Thinking::new(delta)));
+            let position = self.stream_end();
+            self.insert_stream_item(ChatItem::Thinking(crate::chat::Thinking::new(delta)));
+            self.stream_thinking_index = Some(position);
         }
         self.clear_selection();
+    }
+
+    /// Where streamed text, thinking, and completed items end: before the
+    /// response's tool calls, including ones queued as arguments completed.
+    fn stream_end(&self) -> usize {
+        self.stream_tool_floor.unwrap_or(self.chat.len())
+    }
+
+    /// Insert an in-progress or completed streamed item before the response's
+    /// tool calls and keep the tool block's position current.
+    fn insert_stream_item(&mut self, item: ChatItem) {
+        let position = self.stream_end();
+        self.chat.insert(position, item);
+        if let Some(floor) = self.stream_tool_floor.as_mut() {
+            *floor = floor.saturating_add(1).min(self.chat.len());
+        }
+        self.shift_tool_expansion(position, true);
+    }
+
+    /// Keep per-block expansion state attached to the same item when an
+    /// earlier chat entry is inserted or removed mid-stream.
+    fn shift_tool_expansion(&mut self, position: usize, inserted: bool) {
+        let moved = self
+            .tool_expansion_overrides
+            .drain()
+            .filter_map(|(index, expanded)| {
+                let index = if inserted {
+                    if index >= position { index + 1 } else { index }
+                } else if index == position {
+                    return None;
+                } else if index > position {
+                    index - 1
+                } else {
+                    index
+                };
+                Some((index, expanded))
+            })
+            .collect();
+        self.tool_expansion_overrides = moved;
+        self.tool_click_candidate = self.tool_click_candidate.and_then(|index| {
+            if inserted {
+                Some(if index >= position { index + 1 } else { index })
+            } else if index == position {
+                None
+            } else {
+                Some(if index > position { index - 1 } else { index })
+            }
+        });
+    }
+
+    /// Render a tool call whose arguments are still streaming. Repeated
+    /// snapshots update the same entry, and the queued call replaces it.
+    fn update_stream_tool(&mut self, progress: providers::ToolCallProgress) {
+        let existing = self.chat.iter().position(|item| {
+            matches!(item, ChatItem::ToolCallStream { index, .. } if *index == progress.index)
+        });
+        let added = match existing {
+            Some(index) => match &self.chat[index] {
+                ChatItem::ToolCallStream { arguments, .. } => progress
+                    .arguments
+                    .strip_prefix(arguments.as_str())
+                    .unwrap_or(&progress.arguments)
+                    .to_owned(),
+                _ => progress.arguments.clone(),
+            },
+            None => progress.arguments.clone(),
+        };
+        if !added.is_empty() {
+            self.tps.push_chars(&added, Instant::now());
+        }
+        match existing {
+            Some(index) => {
+                self.chat.update_at(index, |item| {
+                    if let ChatItem::ToolCallStream {
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } = item
+                    {
+                        id.clone_from(&progress.id);
+                        name.clone_from(&progress.name);
+                        arguments.clone_from(&progress.arguments);
+                    }
+                });
+            }
+            None => {
+                if self.stream_tool_floor.is_none() {
+                    self.stream_tool_floor = Some(self.chat.len());
+                }
+                self.chat.push(ChatItem::ToolCallStream {
+                    index: progress.index,
+                    id: progress.id,
+                    name: progress.name,
+                    arguments: progress.arguments,
+                });
+            }
+        }
+        self.clear_selection();
+    }
+
+    /// Position and previous arguments of a streaming tool call preview,
+    /// preferring an ID match and otherwise the oldest preview.
+    fn find_stream_tool(&self, id: &str) -> Option<(usize, String)> {
+        let mut oldest = None;
+        for (position, item) in self.chat.iter().enumerate() {
+            let ChatItem::ToolCallStream {
+                id: stream_id,
+                arguments,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if !id.is_empty() && stream_id == id {
+                return Some((position, arguments.clone()));
+            }
+            if oldest.is_none() {
+                oldest = Some((position, arguments.clone()));
+            }
+        }
+        oldest
+    }
+
+    /// Remove previews that no queued call adopted.
+    fn discard_stream_tools(&mut self) {
+        let positions = self
+            .chat
+            .iter()
+            .enumerate()
+            .filter_map(|(position, item)| {
+                matches!(item, ChatItem::ToolCallStream { .. }).then_some(position)
+            })
+            .collect::<Vec<_>>();
+        if positions.is_empty() {
+            return;
+        }
+        for position in positions.into_iter().rev() {
+            self.chat.remove(position);
+            self.shift_tool_expansion(position, false);
+        }
+        self.clear_selection();
+    }
+
+    /// Persist a completed streamed item before the response's tool calls.
+    fn push_stream_item(&mut self, item: ChatItem) {
+        if let Err(error) = self.session.append_message(item.clone()) {
+            self.insert_stream_item(ChatItem::Error {
+                source: "session".into(),
+                body: format!("Session save failed: {error:#}"),
+                timing: Timing::new(0, 0),
+            });
+        }
+        self.insert_stream_item(item);
     }
 
     /// Mark every still-running tool failed and persist its partial output.
@@ -976,16 +1154,34 @@ impl App {
     }
 
     fn queue_live_tool(&mut self, item: ChatItem) {
-        self.finish_streaming();
-        if let ChatItem::ToolCall { arguments, .. } = &item {
-            self.tps.push_chars(arguments, Instant::now());
-        }
-        if let ChatItem::ToolCall { id, .. } = &item
-            && !id.is_empty()
-        {
+        let ChatItem::ToolCall { id, arguments, .. } = &item else {
+            self.chat.push(item);
+            self.clear_selection();
+            return;
+        };
+        let (id, arguments) = (id.clone(), arguments.clone());
+        if !id.is_empty() {
             self.queued_tools.insert(id.clone());
         }
-        self.chat.push(item);
+        match self.find_stream_tool(&id) {
+            Some((position, streamed)) => {
+                // The streamed arguments already fed the TPS window.
+                let added = arguments
+                    .strip_prefix(streamed.as_str())
+                    .unwrap_or(arguments.as_str());
+                if !added.is_empty() {
+                    self.tps.push_chars(added, Instant::now());
+                }
+                self.chat.replace_at(position, item);
+            }
+            None => {
+                self.tps.push_chars(&arguments, Instant::now());
+                if self.stream_tool_floor.is_none() {
+                    self.stream_tool_floor = Some(self.chat.len());
+                }
+                self.chat.push(item);
+            }
+        }
         self.clear_selection();
         if self.chat_scroll.offset() == 0 {
             self.chat_scroll.scroll_to_bottom();
@@ -993,22 +1189,37 @@ impl App {
     }
 
     fn start_live_tool(&mut self, item: ChatItem) {
-        self.finish_streaming();
-        if let ChatItem::ToolCall { id, .. } = &item
-            && self.queued_tools.remove(id)
-        {
-            self.live_tools.insert(id.clone(), Instant::now());
+        let ChatItem::ToolCall { id, arguments, .. } = &item else {
+            self.chat.push(item);
+            self.clear_selection();
+            return;
+        };
+        let (id, arguments) = (id.clone(), arguments.clone());
+        if !id.is_empty() && self.queued_tools.remove(&id) {
+            self.live_tools.insert(id, Instant::now());
             return;
         }
-        if let ChatItem::ToolCall { arguments, .. } = &item {
-            self.tps.push_chars(arguments, Instant::now());
-        }
-        if let ChatItem::ToolCall { id, .. } = &item
-            && !id.is_empty()
-        {
+        if !id.is_empty() {
             self.live_tools.insert(id.clone(), Instant::now());
         }
-        self.chat.push(item);
+        match self.find_stream_tool(&id) {
+            Some((position, streamed)) => {
+                let added = arguments
+                    .strip_prefix(streamed.as_str())
+                    .unwrap_or(arguments.as_str());
+                if !added.is_empty() {
+                    self.tps.push_chars(added, Instant::now());
+                }
+                self.chat.replace_at(position, item);
+            }
+            None => {
+                self.tps.push_chars(&arguments, Instant::now());
+                if self.stream_tool_floor.is_none() {
+                    self.stream_tool_floor = Some(self.chat.len());
+                }
+                self.chat.push(item);
+            }
+        }
         self.clear_selection();
         if self.chat_scroll.offset() == 0 {
             self.chat_scroll.scroll_to_bottom();
@@ -1056,7 +1267,11 @@ impl App {
         if (was_running || was_queued)
             && let Some(index) = self.tool_index(id)
         {
-            if let Err(error) = self.session.append_message(item.clone()) {
+            if self.stream_tool_floor.is_some() {
+                if !self.pending_tool_saves.contains(id) {
+                    self.pending_tool_saves.push(id.clone());
+                }
+            } else if let Err(error) = self.session.append_message(item.clone()) {
                 self.chat.push(ChatItem::Error {
                     source: "session".into(),
                     body: format!("Session save failed: {error:#}"),
@@ -1086,15 +1301,25 @@ impl App {
         removal_order.sort_by_key(|&slot| std::cmp::Reverse(indexes[slot]));
         let mut items = [None, None];
         for slot in removal_order {
-            items[slot] = indexes[slot]
-                .take()
-                .and_then(|index| self.chat.remove(index));
+            if let Some(index) = indexes[slot].take() {
+                let removed = self.chat.remove(index);
+                if removed.is_some() {
+                    self.shift_tool_expansion(index, false);
+                    if let Some(floor) = self.stream_tool_floor.as_mut()
+                        && index < *floor
+                    {
+                        *floor = floor.saturating_sub(1);
+                    }
+                }
+                items[slot] = removed;
+            }
         }
         self.clear_selection();
         items
     }
 
     fn commit_partial_stream(&mut self, completed: &[ChatItem]) {
+        self.discard_stream_tools();
         for item in self.take_streaming().into_iter().flatten() {
             let missing = match &item {
                 ChatItem::Thinking(thinking) => {
@@ -1112,7 +1337,33 @@ impl App {
                 _ => false,
             };
             if missing {
-                self.push_chat(item);
+                self.push_stream_item(item);
+            }
+        }
+        self.flush_pending_tool_saves();
+        self.stream_tool_floor = None;
+    }
+
+    /// Persist tools that completed while their response was still streaming,
+    /// in chat order and after the response's streamed items.
+    fn flush_pending_tool_saves(&mut self) {
+        if self.pending_tool_saves.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_tool_saves);
+        let items = self
+            .chat
+            .iter()
+            .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if pending.contains(id)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for item in items {
+            if let Err(error) = self.session.append_message(item) {
+                self.chat.push(ChatItem::Error {
+                    source: "session".into(),
+                    body: format!("Session save failed: {error:#}"),
+                    timing: Timing::new(0, 0),
+                });
             }
         }
     }
@@ -2265,6 +2516,8 @@ impl App {
         self.session_view = None;
         self.stream_text_index = None;
         self.stream_thinking_index = None;
+        self.stream_tool_floor = None;
+        self.pending_tool_saves.clear();
         self.chat = ChatLog::from_items(items);
         self.reset_tool_expansion_overrides();
         self.chat_layout = crate::ui::ChatLayout::default();
@@ -5115,7 +5368,10 @@ impl App {
             Some(ChatItem::Error { .. }) => !trailing
                 .iter()
                 .any(|item| matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. })),
-            Some(ChatItem::ToolCall { .. } | ChatItem::Thinking(_)) | None => true,
+            Some(
+                ChatItem::ToolCall { .. } | ChatItem::ToolCallStream { .. } | ChatItem::Thinking(_),
+            )
+            | None => true,
             Some(
                 ChatItem::User(_)
                 | ChatItem::UserWithImages { .. }
@@ -6782,6 +7038,390 @@ mod tests {
             Some(ChatItem::System { name, params, body, .. })
                 if name == "session" && params == "tree" && body.contains("No session entries")
         ));
+    }
+
+    fn tool_progress(index: usize, id: &str, arguments: &str) -> StreamUpdate {
+        StreamUpdate::ToolCallProgress(providers::ToolCallProgress {
+            index,
+            id: id.into(),
+            name: "bash".into(),
+            arguments: arguments.into(),
+        })
+    }
+
+    fn bash_item(id: &str, arguments: &str, result: &str, elapsed_ms: u64) -> ChatItem {
+        ChatItem::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: arguments.into(),
+            result: result.into(),
+            images: Vec::new(),
+            is_error: false,
+            timing: Timing::new(elapsed_ms, elapsed_ms),
+        }
+    }
+
+    fn shared_update_app() -> (
+        App,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<StreamUpdate>>>,
+    ) {
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(QueueHarness {
+                running: false,
+                log: std::sync::Arc::default(),
+                updates: std::sync::Arc::clone(&updates),
+                pending: std::sync::Arc::default(),
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hi".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        (app, updates)
+    }
+
+    #[test]
+    fn streamed_tool_arguments_render_partially_and_adopt_the_queued_call() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            StreamUpdate::Text("checking ".into()),
+            tool_progress(0, "call_1", r#"{"command":"ec"#),
+            tool_progress(0, "call_1", r#"{"command":"echo hi"}"#),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.status.state, SessionState::Working);
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(
+            &app.chat[2],
+            ChatItem::ToolCallStream { index: 0, id, name, arguments }
+                if id == "call_1" && name == "bash" && arguments == r#"{"command":"echo hi"}"#
+        ));
+
+        updates.lock().unwrap().extend([
+            StreamUpdate::Item(ChatItem::Assistant("checking now".into())),
+            StreamUpdate::ToolQueued(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::Usage(8),
+            StreamUpdate::ToolStart(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::ToolComplete(bash_item("call_1", r#"{"command":"echo hi"}"#, "hi\n", 5)),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(&app.chat[1], ChatItem::Assistant(text) if text == "checking now"));
+        assert!(matches!(
+            &app.chat[2],
+            ChatItem::ToolCall { id, result, .. } if id == "call_1" && result == "hi\n"
+        ));
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCallStream { .. }))
+        );
+        assert!(
+            !app.session
+                .chat_items()
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCallStream { .. }))
+        );
+    }
+
+    fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    #[test]
+    fn final_streamed_items_precede_tools_queued_while_streaming() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            StreamUpdate::Text("checking ".into()),
+            tool_progress(0, "call_1", r#"{"command":"echo hi"}"#),
+            StreamUpdate::ToolQueued(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::ToolStart(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::Item(ChatItem::Assistant("checking now".into())),
+            StreamUpdate::Usage(8),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(&app.chat[1], ChatItem::Assistant(text) if text == "checking now"));
+        assert!(matches!(&app.chat[2], ChatItem::ToolCall { id, .. } if id == "call_1"));
+        assert!(app.live_tools.contains_key("call_1"));
+    }
+
+    #[test]
+    fn streamed_parallel_tools_dispatch_before_the_response_finishes() {
+        use crate::test_http::{finish_sse, read_request, send_sse, start_sse};
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let cwd = data.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server_cwd = cwd.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut stream)["stream"], true);
+            start_sse(&mut stream);
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}),
+            );
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.function_call_arguments.done","output_index":0,
+                    "arguments":r#"{"command":"touch first_done","parallel":true}"#}),
+            );
+            // The response has not finished streaming: the completed call must
+            // already run, before the next call's arguments even arrive.
+            assert!(
+                wait_for_path(&server_cwd.join("first_done"), Duration::from_secs(5)),
+                "the completed call did not start while the response streamed"
+            );
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.output_item.added","output_index":1,
+                    "item":{"type":"function_call","call_id":"call_2","name":"bash","arguments":""}}),
+            );
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.function_call_arguments.done","output_index":1,
+                    "arguments":r#"{"command":"test -f first_done && touch second_done","parallel":true}"#}),
+            );
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.completed","response":{
+                    "output":[
+                        {"type":"function_call","call_id":"call_1","name":"bash",
+                            "arguments":r#"{"command":"touch first_done","parallel":true}"#},
+                        {"type":"function_call","call_id":"call_2","name":"bash",
+                            "arguments":r#"{"command":"test -f first_done && touch second_done","parallel":true}"#}
+                    ],
+                    "usage":{"input_tokens":10,"output_tokens":5}}}),
+            );
+            finish_sse(&mut stream);
+            drop(stream);
+            let (mut stream, _) = listener.accept().unwrap();
+            let _request = read_request(&mut stream);
+            start_sse(&mut stream);
+            send_sse(
+                &mut stream,
+                &json!({"type":"response.done","response":{"output_text":"all done"}}),
+            );
+            finish_sse(&mut stream);
+        });
+        std::fs::write(
+            data.join("auth.json"),
+            r#"{"providers":{"openai-plan":{"api_key":"test","updated_at":0}}}"#,
+        )
+        .unwrap();
+        let mut model = providers::all()
+            .into_iter()
+            .find(|p| p.id() == "openai-plan")
+            .unwrap()
+            .parse_models(
+                r#"{"models":[{"slug":"gpt-test","context_window":272000}]}"#,
+                "",
+            )
+            .unwrap()
+            .remove(0);
+        model.apis.insert("responses".into(), endpoint.clone());
+        providers::save_cache(
+            data,
+            &providers::CachedCatalog {
+                provider: "openai-plan".into(),
+                endpoint,
+                fetched_at: 1,
+                models: vec![model],
+            },
+        )
+        .unwrap();
+        let mut app = App::with_harness(
+            "test".into(),
+            Box::new(crate::harness::LiveHarness::default()),
+        );
+        app.provider_data_dir = data.to_owned();
+        app.config_dir = data.to_owned();
+        let sessions = data.join("sessions");
+        let mut session = SessionManager::new(&cwd, Some(&sessions), true);
+        session
+            .append_model_change("openai-plan", "gpt-test")
+            .unwrap();
+        app.install_session(session);
+        app.editor.set_text("run both");
+        app.submit();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.harness.is_running() {
+            app.poll_harness();
+            assert!(Instant::now() < deadline, "the run did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.poll_harness();
+        server.join().unwrap();
+
+        assert!(cwd.join("first_done").exists());
+        assert!(cwd.join("second_done").exists());
+        let tools = app
+            .chat
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::ToolCall {
+                    id,
+                    result,
+                    is_error,
+                    timing,
+                    ..
+                } => Some((id, result, *is_error, *timing)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), 2, "{:?}", app.chat);
+        assert!(
+            tools
+                .iter()
+                .all(|(_, _, is_error, timing)| !is_error && !timing.total.is_zero())
+        );
+    }
+
+    #[test]
+    fn tools_finishing_mid_stream_persist_after_the_response_items() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            StreamUpdate::Text("checking ".into()),
+            tool_progress(0, "call_1", r#"{"command":"echo hi"}"#),
+            StreamUpdate::ToolQueued(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::ToolStart(bash_item("call_1", r#"{"command":"echo hi"}"#, "", 0)),
+            StreamUpdate::ToolComplete(bash_item("call_1", r#"{"command":"echo hi"}"#, "hi\n", 5)),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(
+            &app.chat[2],
+            ChatItem::ToolCall { result, .. } if result == "hi\n"
+        ));
+        assert_eq!(
+            app.session.chat_items(),
+            [ChatItem::User("hi".into())],
+            "the early tool result must wait for the streamed response items"
+        );
+
+        updates.lock().unwrap().extend([
+            StreamUpdate::Item(ChatItem::Assistant("checking now".into())),
+            StreamUpdate::Usage(8),
+        ]);
+        app.poll_harness();
+        let items = app.session.chat_items();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(matches!(&items[1], ChatItem::Assistant(text) if text == "checking now"));
+        assert!(matches!(
+            &items[2],
+            ChatItem::ToolCall { id, result, .. } if id == "call_1" && result == "hi\n"
+        ));
+        assert!(app.pending_tool_saves.is_empty());
+    }
+
+    #[test]
+    fn streamed_text_after_a_tool_preview_stays_before_it() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            tool_progress(0, "call_1", r#"{"command":"ec"#),
+            StreamUpdate::Text("late ".into()),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(&app.chat[1], ChatItem::Assistant(text) if text == "late "));
+        assert!(matches!(
+            &app.chat[2],
+            ChatItem::ToolCallStream { id, .. } if id == "call_1"
+        ));
+    }
+
+    #[test]
+    fn a_dropped_call_discards_its_unadopted_preview() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            tool_progress(0, "call_1", r#"{"command":"a"}"#),
+            tool_progress(1, "call_2", r#"{"command":"b"}"#),
+            StreamUpdate::ToolQueued(bash_item("call_1", r#"{"command":"a"}"#, "", 0)),
+            StreamUpdate::Usage(4),
+        ]);
+        app.poll_harness();
+        assert_eq!(app.chat.len(), 2);
+        assert!(matches!(
+            &app.chat[1],
+            ChatItem::ToolCall { id, .. } if id == "call_1"
+        ));
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCallStream { .. }))
+        );
+    }
+
+    #[test]
+    fn aborting_discards_in_flight_tool_arguments() {
+        let (mut app, updates) = shared_update_app();
+        updates.lock().unwrap().extend([
+            StreamUpdate::Text("partial answer".into()),
+            tool_progress(0, "call_1", r#"{"command":"ec"#),
+        ]);
+        app.poll_harness();
+        app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.chat.len(), 3);
+        assert!(matches!(
+            &app.chat[1],
+            ChatItem::Assistant(text) if text == "partial answer"
+        ));
+        assert!(matches!(
+            &app.chat[2],
+            ChatItem::Error { source, .. } if source == "aborted"
+        ));
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCallStream { .. }))
+        );
+    }
+
+    #[test]
+    fn a_provider_failure_discards_in_flight_tool_arguments() {
+        let mut app = App::with_harness(
+            "qw".into(),
+            Box::new(StreamHarness {
+                updates: std::collections::VecDeque::from([tool_progress(
+                    0,
+                    "call_1",
+                    r#"{"command":"ec"#,
+                )]),
+                done: Some(vec![ChatItem::Error {
+                    source: "provider".into(),
+                    body: "boom".into(),
+                    timing: Timing::new(0, 0),
+                }]),
+                running: false,
+            }),
+        );
+        app.install_session(SessionManager::in_memory(&std::env::current_dir().unwrap()));
+        app.handle_event(Event::Paste("hi".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_harness();
+        assert!(matches!(
+            app.chat.last(),
+            Some(ChatItem::Error { body, .. }) if body == "boom"
+        ));
+        assert!(
+            !app.chat
+                .iter()
+                .any(|item| matches!(item, ChatItem::ToolCallStream { .. }))
+        );
     }
 
     #[test]
