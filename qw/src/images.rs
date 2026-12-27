@@ -448,6 +448,18 @@ pub fn inferred_input_modalities(provider: &str, id: &str) -> Vec<String> {
                 || id == "abliterated-model"
                 || id.starts_with("abliterated-model-large-flash")
         }
+        "llamacpp" => {
+            id.contains("llava")
+                || id.contains("vision")
+                || id.contains("-vl")
+                || id.contains("vl-")
+                || id.contains("pixtral")
+                || id.contains("gemma-3")
+                || id.contains("gemma-4")
+                || id.contains("internvl")
+                || id.contains("minicpm-v")
+                || id.contains("moondream")
+        }
         "opencode-go" => {
             id.contains("claude")
                 || id.contains("gpt")

@@ -9,16 +9,16 @@ use serde::Deserialize;
 use super::{DEFAULT_THINKING_LEVELS, ModelEndpoint, Provider, load_auth};
 use crate::images::{inferred_input_modalities, normalize_input_modalities};
 
-pub const DEFAULT_BASE_URL: &str = "http://localhost:8080/openai/v1";
+const DEFAULT_BASE_URL: &str = "http://localhost:8080/openai/v1";
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 const DEFAULT_MAX_TOKENS: u64 = 8_192;
 
 #[derive(Debug)]
 pub struct Bifrost;
 
-pub(super) fn configured_base_url(credential: Option<&super::StoredCredential>) -> String {
-    credential
-        .and_then(|credential| credential.base_url.clone())
+fn configured_base_url(stored: Option<&str>) -> String {
+    stored
+        .map(str::to_owned)
         .or_else(|| std::env::var("BIFROST_URL").ok())
         .filter(|url| !url.trim().is_empty())
         .map(|url| normalize_base_url(&url).unwrap_or(url))
@@ -52,7 +52,15 @@ impl Provider for Bifrost {
 
     fn base_url(&self, data_dir: &Path) -> Option<String> {
         let auth = load_auth(data_dir);
-        Some(configured_base_url(auth.providers.get(self.id())))
+        self.configured_base_url(
+            auth.providers
+                .get(self.id())
+                .and_then(|credential| credential.base_url.as_deref()),
+        )
+    }
+
+    fn configured_base_url(&self, stored_base_url: Option<&str>) -> Option<String> {
+        Some(configured_base_url(stored_base_url))
     }
 
     fn normalize_base_url(&self, value: &str) -> Result<String> {

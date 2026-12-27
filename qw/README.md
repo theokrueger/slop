@@ -45,7 +45,8 @@ is hidden, the picker reveals them automatically so they can be restored.
 select, Enter logs in, `h` hides or shows that provider's models in `/models`,
 `l` logs out, and `r` refreshes. Logged-in providers sort first. Provider and
 individual-model visibility are independent. Providers without stored or
-supported environment credentials are excluded, except anonymous local Bifrost.
+supported environment credentials are excluded, except anonymous local
+gateways.
 Alt+H does not reveal logged-out providers. Hiding preserves caches and does not
 disable an active or configured default model. Ctrl+U clears modal text input.
 
@@ -523,9 +524,9 @@ entry renders the image inline as colored unicode art.
 
 Provider catalogs supply model input modalities: OpenRouter's
 `architecture.input_modalities`, OpenCode Go's `modalities.input`, and
-Bifrost's `architecture.input_modalities`, with model-family fallbacks for
-OpenAI/Plan and older cached catalogs. Providers serialize images natively:
-Anthropic image/source blocks, Chat Completions `image_url` data URLs,
+Bifrost's and llama.cpp's architecture input modalities, with model-family
+fallbacks for OpenAI/Plan and older cached catalogs. Providers serialize images
+natively: Anthropic image/source blocks, Chat Completions `image_url` data URLs,
 Responses `input_image` blocks, and Gemini `inlineData` parts (including
 multimodal function responses for Gemini 3+).
 
@@ -565,7 +566,8 @@ Startup flags:
 
 ## Providers
 
-qw supports OpenAI, OpenAI Plan, OpenCode Go, Bifrost, and OpenRouter. Credentials are stored in
+qw supports OpenAI, OpenAI Plan, OpenCode Go, Bifrost, llama.cpp, and
+OpenRouter. Credentials are stored in
 `~/.local/share/qw/auth.json` with `0600` permissions, and model/endpoint
 catalogs are cached under `~/.local/share/qw/cache/`. Stored credentials take
 priority over environment variables. Provider and per-model visibility preferences, along with
@@ -623,6 +625,21 @@ same configuration without an interactive login.
 Bifrost supplies context/output limits when available, with compatible
 fallbacks. Reasoning uses explicit capability flags when present and conservative
 model-family hints otherwise.
+
+### llama.cpp
+
+llama.cpp uses the OpenAI-compatible endpoint of a local `llama-server`,
+defaulting to `http://127.0.0.1:8080/v1`. Login asks for the server URL and then
+an API key; local servers may leave the key blank. `LLAMACPP_URL` and
+`LLAMACPP_API_KEY` provide the same configuration without an interactive
+login. Like Bifrost, the cached catalog is available without a stored
+credential.
+
+Refresh reads the server's `/models` listing. Context limits come from the
+launch arguments of a router server (`--ctx-size`), falling back to the
+advertised or trained (`meta.n_ctx_train`) window. Thinking levels map to the
+`reasoning_effort` request field, where `off` is sent as `none` and turns
+thinking off on every chat template.
 
 ### OpenRouter
 

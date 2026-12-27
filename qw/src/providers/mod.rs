@@ -2,6 +2,7 @@
 
 mod abliteration;
 mod bifrost;
+mod llamacpp;
 mod openai;
 mod openai_plan;
 mod opencode_go;
@@ -20,6 +21,7 @@ use crate::images::{ImageBlock, inferred_input_modalities, normalize_input_modal
 
 use abliteration::Abliteration;
 use bifrost::Bifrost;
+use llamacpp::LlamaCpp;
 use openai::OpenAI;
 use openai_plan::OpenAIPlan;
 use opencode_go::OpenCodeGo;
@@ -27,6 +29,7 @@ use openrouter::OpenRouter;
 
 static ABLITERATION: Abliteration = Abliteration;
 static BIFROST: Bifrost = Bifrost;
+static LLAMACPP: LlamaCpp = LlamaCpp;
 static OPENCODE_GO: OpenCodeGo = OpenCodeGo;
 static OPENAI: OpenAI = OpenAI;
 static OPENAI_PLAN: OpenAIPlan = OpenAIPlan;
@@ -56,6 +59,12 @@ pub trait Provider: std::fmt::Debug + Sync {
         anyhow::bail!("{} does not support a custom base URL", self.name())
     }
 
+    /// Gateway resolved from the stored credential, for providers whose
+    /// requests and catalog must target the same server.
+    fn configured_base_url(&self, _stored_base_url: Option<&str>) -> Option<String> {
+        None
+    }
+
     /// Local gateways may accept an arbitrary placeholder credential.
     fn anonymous_api_key(&self) -> Option<&'static str> {
         None
@@ -71,6 +80,7 @@ pub fn all() -> Vec<&'static dyn Provider> {
     vec![
         &ABLITERATION,
         &BIFROST,
+        &LLAMACPP,
         &OPENAI,
         &OPENAI_PLAN,
         &OPENCODE_GO,
@@ -1136,8 +1146,10 @@ fn request_body(
     let thinking_enabled = !thinking_level.is_empty() && thinking_level != "off";
     match api {
         "chat-completions"
-            if matches!(model.provider.as_str(), "abliteration" | "openrouter")
-                && !thinking_level.is_empty() =>
+            if matches!(
+                model.provider.as_str(),
+                "abliteration" | "llamacpp" | "openrouter"
+            ) && !thinking_level.is_empty() =>
         {
             body["reasoning_effort"] = serde_json::json!(if thinking_level == "off" {
                 "none"
@@ -2843,8 +2855,8 @@ fn resolved_credentials(
         );
     }
     let credential = auth.providers.get(provider.id());
-    let configured_base =
-        (provider.id() == "bifrost").then(|| bifrost::configured_base_url(credential));
+    let configured_base = provider
+        .configured_base_url(credential.and_then(|credential| credential.base_url.as_deref()));
     let key = credential
         .map(|credential| credential.api_key.clone())
         .or_else(|| provider.auth_env().iter().find_map(|name| env_value(name)))
@@ -3793,6 +3805,17 @@ mod tests {
         for (level, expected) in [("max", "max"), ("high", "high"), ("off", "none")] {
             let body = request_body("chat-completions", &model, &[], &[], None, level).unwrap();
             assert_eq!(body["reasoning_effort"], expected);
+        }
+    }
+
+    #[test]
+    fn llamacpp_reasoning_effort_includes_explicit_none() {
+        let mut model = test_model("chat-completions");
+        model.provider = "llamacpp".into();
+        for (level, expected) in [("high", "high"), ("low", "low"), ("off", "none")] {
+            let body = request_body("chat-completions", &model, &[], &[], None, level).unwrap();
+            assert_eq!(body["reasoning_effort"], expected);
+            assert_eq!(body["max_tokens"], 1_000);
         }
     }
 

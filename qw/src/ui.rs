@@ -4427,7 +4427,7 @@ third"
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
 
-        assert_eq!(row(&terminal, 0).trim(), "providers (6)");
+        assert_eq!(row(&terminal, 0).trim(), "providers (7)");
         assert!(row(&terminal, 1).contains("Abliteration"));
         assert!(row(&terminal, 2).contains("Bifrost"));
         assert!(row(&terminal, 3).contains("OpenAI"));
@@ -4436,6 +4436,13 @@ third"
         assert!(row(&terminal, 7).contains("refresh"));
         assert!(row(&terminal, 9).contains("TPS"));
         assert!(row(&terminal, 10).starts_with("> "));
+
+        // The list scrolls to keep the selected local provider visible.
+        app.provider_view.as_mut().unwrap().selected = 6;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert!(row(&terminal, 5).contains("llama.cpp"));
 
         app.provider_view.as_mut().unwrap().selected = 2;
         app.handle_event(Event::Key(KeyEvent::new(

@@ -4787,8 +4787,13 @@ impl App {
                             Some("Enter an API key or leave it blank for a local gateway.".into());
                     }
                     Some(Err(error)) => {
+                        let name = view
+                            .statuses
+                            .iter()
+                            .find(|status| provider_id.as_deref() == Some(status.id.as_str()))
+                            .map_or("provider", |status| status.name.as_str());
                         view.input = Some(api_key);
-                        view.message = Some(format!("Invalid Bifrost URL: {error:#}"));
+                        view.message = Some(format!("Invalid {name} URL: {error:#}"));
                     }
                     None => {
                         view.input = None;
@@ -9100,6 +9105,64 @@ for line in sys.stdin:
         assert_eq!(
             providers::base_url(directory.path(), "bifrost").as_deref(),
             Some("http://localhost:9090/openai/v1")
+        );
+    }
+
+    #[test]
+    fn llamacpp_login_asks_for_the_server_url_then_an_optional_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = directory.path().to_owned();
+        app.config_dir = directory.path().to_owned();
+        run_command(&mut app, "providers");
+        let selected = app
+            .provider_view
+            .as_ref()
+            .unwrap()
+            .statuses
+            .iter()
+            .position(|provider| provider.id == "llamacpp")
+            .unwrap();
+        app.provider_view.as_mut().unwrap().selected = selected;
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.entering_base_url);
+        assert_eq!(view.input.as_deref(), Some("http://127.0.0.1:8080/v1"));
+
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_event(Event::Paste("ftp://127.0.0.1".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.entering_base_url);
+        assert!(
+            view.message
+                .as_deref()
+                .unwrap()
+                .starts_with("Invalid llama.cpp URL")
+        );
+
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_event(Event::Paste("127.0.0.1:8123".into()));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(!view.entering_base_url);
+        assert_eq!(view.input.as_deref(), Some(""));
+        assert_eq!(view.base_url.as_deref(), Some("http://127.0.0.1:8123/v1"));
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        let view = app.provider_view.as_ref().unwrap();
+        assert!(view.input.is_none());
+        assert!(
+            view.statuses
+                .iter()
+                .find(|status| status.id == "llamacpp")
+                .unwrap()
+                .logged_in
+        );
+        assert_eq!(
+            providers::base_url(directory.path(), "llamacpp").as_deref(),
+            Some("http://127.0.0.1:8123/v1")
         );
     }
 
