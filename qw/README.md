@@ -539,10 +539,12 @@ ids. Resuming selects the most recently appended entry and follows its
 parent chain. Removing a session from the picker moves it to
 `~/.local/share/qw/archive/--<encoded-cwd>--/` as a gzip-compressed JSONL file,
 with any referenced agent trees stored alongside it under a matching `.agents`
-directory. The original is removed only after the compressed archive and agent
-tree bundle are safely written. Restoring an archive restores both, validates
-them first, and assigns fresh agent-tree IDs; permanent archive deletion removes
-both the session archive and its agent tree bundle.
+directory, and the private workspace of a session started from the home
+directory under a matching `.workspace` directory. The original is removed only
+after the compressed archive and its bundles are safely written. Restoring an
+archive restores all of them, validates them first, and assigns fresh
+agent-tree IDs; permanent archive deletion removes the session archive and both
+bundles.
 Archive filenames encode created and modified timestamps, session id, message
 count, and a display slug. The resume screen reads the archived header when
 available so project paths containing hyphens remain intact. Explicit permanent
@@ -552,9 +554,14 @@ model changes, thinking levels, and session names are restored on resume. Branch
 points reuse the stored tree, so branching never rewrites earlier
 entries.
 
-If qw is started from the home directory, it uses a private workspace under its
-data directory (`~/.local/share/qw/workspace` by default). Relative `--session`
-file paths and `--session-dir` still resolve from the directory you launched qw in.
+If qw is started from the home directory, it never works in the home directory
+itself: each session gets its own private workspace below `workspace` in the
+data directory (`~/.local/share/qw/workspace` by default), so two sessions never
+share files. Those sessions still share one project entry for the session
+picker and the archive, and archiving a session takes its workspace along while
+restoring puts it back. A session that was never saved gives its empty
+workspace back when it is replaced or when qw exits. Relative `--session` file
+paths and `--session-dir` still resolve from the directory you launched qw in.
 
 Startup flags:
 

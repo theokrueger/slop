@@ -4049,7 +4049,7 @@ mod tests {
         hub.shutdown();
         drop(session);
 
-        let info = crate::session::list(&cwd, Some(&sessions), false)
+        let info = crate::session::list(&cwd, Some(&sessions), false, &data)
             .unwrap()
             .into_iter()
             .next()
@@ -4094,7 +4094,7 @@ mod tests {
         assert_eq!(loaded.take_delivered(ROOT).len(), 1);
         loaded.shutdown();
 
-        let info = crate::session::list(&cwd, Some(&sessions), false)
+        let info = crate::session::list(&cwd, Some(&sessions), false, &data)
             .unwrap()
             .into_iter()
             .next()

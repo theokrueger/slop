@@ -59,21 +59,25 @@ fn main() -> Result<()> {
     let config = Config::load()?;
     let theme = Theme::from(&config);
     let invocation = std::env::current_dir()?;
-    let cwd = working_directory(&invocation)?;
+    let data_dir = qw::providers::default_data_dir();
+    let cwd = working_directory(&invocation);
     let session_dir = cli.session_dir.as_ref().map(|dir| invocation.join(dir));
     let custom_session_dir = session_dir.as_deref();
     let session = if cli.no_session {
-        SessionManager::in_memory(&cwd)
+        SessionManager::start(&cwd, None, false, &data_dir)?
     } else if let Some(target) = cli.session.as_deref() {
         resolve_session(&invocation, &cwd, custom_session_dir, target)?
     } else if cli.continue_session {
         SessionManager::continue_recent(&cwd, custom_session_dir)?
     } else {
-        SessionManager::new(&cwd, custom_session_dir, true)
+        SessionManager::start(&cwd, custom_session_dir, true, &data_dir)?
     };
-    if cwd != invocation {
-        std::env::set_current_dir(&cwd)
-            .with_context(|| format!("failed to switch to workspace {}", cwd.display()))?;
+    // Sessions started from the home directory work in their own private
+    // workspace, which only the session knows once it is resolved.
+    let workspace = session.cwd().to_owned();
+    if workspace != invocation {
+        std::env::set_current_dir(&workspace)
+            .with_context(|| format!("failed to switch to workspace {}", workspace.display()))?;
     }
     let mut app = App::with_harness(
         project_label(session.cwd()),
@@ -94,6 +98,7 @@ fn main() -> Result<()> {
     }
     app.warm_mcp_connections();
     let result = qw::runtime::run(&mut app, &theme, &config.general.editor);
+    app.release_workspace();
     drop(app); // Cancel workers before tearing down their MCP connections.
     qw::mcp::shutdown();
     result
@@ -114,50 +119,18 @@ fn resolve_session(
     }
 }
 
-fn working_directory(cwd: &Path) -> Result<PathBuf> {
+/// Sessions started from the home directory never work in the home directory
+/// itself: they belong to the private workspace root and each session gets a
+/// workspace of its own below it.
+fn working_directory(cwd: &Path) -> PathBuf {
     let home = directories::BaseDirs::new()
         .map(|directories| directories.home_dir().to_owned())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     if home.as_deref() == Some(cwd) && cwd != Path::new("/") {
-        private_workspace(&qw::providers::default_data_dir())
+        qw::session::private_workspace_root(&qw::providers::default_data_dir())
     } else {
-        Ok(cwd.to_owned())
+        cwd.to_owned()
     }
-}
-
-fn private_workspace(data_dir: &Path) -> Result<PathBuf> {
-    let path = data_dir.join("workspace");
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("failed to create data directory {}", data_dir.display()))?;
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    if let Err(error) = builder.create(&path)
-        && error.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(error)
-            .with_context(|| format!("failed to create workspace {}", path.display()));
-    }
-    let metadata = std::fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect workspace {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.is_dir(),
-        "workspace is not a directory: {}",
-        path.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        anyhow::ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "workspace must be private: {}",
-            path.display()
-        );
-    }
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -169,26 +142,6 @@ mod tests {
         assert_eq!(project_label(Path::new("/home/me/code/slop/qw")), "slop/qw");
         assert_eq!(project_label(Path::new("/tmp")), "tmp");
         assert_eq!(project_label(Path::new("/")), "/");
-    }
-
-    #[test]
-    fn creates_a_reusable_private_workspace() {
-        let directory = tempfile::tempdir().unwrap();
-        let data = directory.path().join("qw");
-        let workspace = private_workspace(&data).unwrap();
-        assert_eq!(workspace, data.join("workspace"));
-        assert_eq!(private_workspace(&data).unwrap(), workspace);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            assert_eq!(
-                workspace.metadata().unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            std::fs::remove_dir(&workspace).unwrap();
-            symlink(directory.path(), &workspace).unwrap();
-            assert!(private_workspace(&data).is_err());
-        }
     }
 
     #[test]

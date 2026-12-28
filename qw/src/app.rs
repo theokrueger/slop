@@ -128,7 +128,7 @@ impl SessionView {
     }
 
     fn reload(&mut self, cwd: &Path, custom: Option<&Path>, data_dir: &Path) {
-        match session::list(cwd, custom, self.all) {
+        match session::list(cwd, custom, self.all, data_dir) {
             Ok(mut sessions) => {
                 if self.show_archived
                     && let Ok(mut archived) =
@@ -2487,6 +2487,9 @@ impl App {
 
     /// Replace the active session and restore its chat, model, and thinking state.
     pub fn install_session(&mut self, session: SessionManager) {
+        if self.session.cwd() != session.cwd() {
+            self.session.release_workspace(&self.provider_data_dir);
+        }
         let previous_session_id = self.session.id().to_owned();
         let previous_tree_id = self.subagents.tree_id();
         let target_tree_id = if session.is_persisted() {
@@ -2622,9 +2625,27 @@ impl App {
         let cwd = self.session.cwd().to_owned();
         let custom = self.session.custom_session_dir().map(Path::to_owned);
         let persist = self.session.is_persisted();
-        self.install_session(SessionManager::new(&cwd, custom.as_deref(), persist));
+        let session = match session::SessionManager::start(
+            &cwd,
+            custom.as_deref(),
+            persist,
+            &self.provider_data_dir,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                self.show_error(format!("Could not create workspace: {error:#}"));
+                return;
+            }
+        };
+        self.install_session(session);
         self.status.context_used = 0;
         self.status.state = SessionState::New;
+    }
+
+    /// Drop the active session's private workspace when the session was never
+    /// saved, so quitting an empty session leaves no directory behind.
+    pub fn release_workspace(&self) {
+        self.session.release_workspace(&self.provider_data_dir);
     }
 
     /// Append a model-visible prompt that is hidden from the chat and history.
@@ -8259,6 +8280,95 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("permanently deleted")
+        );
+    }
+
+    #[test]
+    fn private_workspaces_are_per_session_and_archive_with_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        let store = directory.path().join("store");
+        let root = crate::session::private_workspace_root(&data);
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = data.clone();
+        app.config_dir = data.clone();
+
+        let mut archived = SessionManager::start(&root, Some(&store), true, &data).unwrap();
+        let archived_workspace = archived.cwd().to_owned();
+        assert!(crate::session::is_private_workspace(
+            &archived_workspace,
+            &data
+        ));
+        archived
+            .append_message(ChatItem::User("archived".into()))
+            .unwrap();
+        std::fs::write(archived_workspace.join("notes.txt"), "kept").unwrap();
+        let mut active =
+            SessionManager::start(&archived_workspace, Some(&store), true, &data).unwrap();
+        let active_workspace = active.cwd().to_owned();
+        assert_ne!(active_workspace, archived_workspace);
+        active
+            .append_message(ChatItem::User("active".into()))
+            .unwrap();
+        app.install_session(active);
+
+        // A new session works in a workspace of its own.
+        app.start_new_session();
+        let fresh_workspace = app.session.cwd().to_owned();
+        assert!(crate::session::is_private_workspace(
+            &fresh_workspace,
+            &data
+        ));
+        assert!(fresh_workspace != archived_workspace && fresh_workspace != active_workspace);
+        // An empty session hands its workspace back when it is replaced.
+        app.start_new_session();
+        assert!(!fresh_workspace.exists());
+
+        app.session = SessionManager::start(&root, Some(&store), true, &data).unwrap();
+        app.session
+            .append_message(ChatItem::User("picker".into()))
+            .unwrap();
+        std::fs::write(app.session.cwd().join("picker.txt"), "kept").unwrap();
+        app.open_session_picker(false);
+        let picker_workspace = app.session.cwd().to_owned();
+        let view = app.session_view.as_mut().unwrap();
+        assert_eq!(view.sessions.len(), 3);
+        let selected = view
+            .sessions
+            .iter()
+            .position(|info| Path::new(&info.cwd) == archived_workspace)
+            .unwrap();
+        view.selected = selected;
+
+        app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(
+            !archived_workspace.exists(),
+            "archiving moves the workspace"
+        );
+        assert_eq!(app.session_view.as_ref().unwrap().sessions.len(), 2);
+
+        app.handle_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        let restored = {
+            let view = app.session_view.as_mut().unwrap();
+            assert_eq!(view.sessions.len(), 3);
+            let selected = view
+                .sessions
+                .iter()
+                .position(|info| info.archived && Path::new(&info.cwd) == archived_workspace)
+                .unwrap();
+            view.selected = selected;
+            view.sessions[selected].clone()
+        };
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.session.cwd(), archived_workspace);
+        assert_eq!(
+            std::fs::read_to_string(archived_workspace.join("notes.txt")).unwrap(),
+            "kept"
+        );
+        assert!(restored.archived);
+        assert!(
+            picker_workspace.is_dir(),
+            "the previous session keeps its workspace"
         );
     }
 

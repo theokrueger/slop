@@ -437,6 +437,19 @@ impl SessionManager {
         }
     }
 
+    /// Start a new session for `cwd`. A session that belongs to the private
+    /// workspace used from the home directory works in a fresh workspace of
+    /// its own instead of sharing one.
+    pub fn start(
+        cwd: &Path,
+        custom_dir: Option<&Path>,
+        persist: bool,
+        data_dir: &Path,
+    ) -> Result<Self> {
+        let cwd = new_session_workspace(cwd, data_dir)?;
+        Ok(Self::new(&cwd, custom_dir, persist))
+    }
+
     pub fn in_memory(cwd: &Path) -> Self {
         Self::new(cwd, None, false)
     }
@@ -531,6 +544,14 @@ impl SessionManager {
         } else {
             PathBuf::from(&header.cwd)
         };
+        // A session of the private workspace project never works in the shared
+        // root itself.
+        let data_dir = providers::default_data_dir();
+        let cwd = if cwd == private_workspace_root(&data_dir) {
+            new_private_workspace(&data_dir)?
+        } else {
+            cwd
+        };
         let leaf_id = entries.last().map(|entry| entry.id.clone());
         let session_dir = custom_dir
             .map(Path::to_owned)
@@ -552,7 +573,7 @@ impl SessionManager {
     pub fn continue_recent(cwd: &Path, custom_dir: Option<&Path>) -> Result<Self> {
         match most_recent(cwd, custom_dir)? {
             Some(session) => Self::open_with_fallback_cwd(&session.path, custom_dir, cwd),
-            None => Ok(Self::new(cwd, custom_dir, true)),
+            None => Self::start(cwd, custom_dir, true, &providers::default_data_dir()),
         }
     }
 
@@ -562,7 +583,7 @@ impl SessionManager {
             return Self::open_with_fallback_cwd(&path, custom_dir, cwd);
         }
         anyhow::ensure!(!target.is_empty(), "session ID cannot be empty");
-        let sessions = list(cwd, custom_dir, true)?;
+        let sessions = list(cwd, custom_dir, true, &providers::default_data_dir())?;
         let mut matches = sessions
             .iter()
             .filter(|session| session.id.starts_with(target));
@@ -600,6 +621,18 @@ impl SessionManager {
 
     pub fn is_persisted(&self) -> bool {
         self.persist
+    }
+
+    /// Drop this session's private workspace once nothing can reference it:
+    /// the session was never saved and the workspace is empty. A workspace
+    /// holding files is kept so nothing the tools wrote is lost.
+    pub fn release_workspace(&self, data_dir: &Path) {
+        if !self.entries.is_empty() || self.file.as_ref().is_some_and(|path| path.exists()) {
+            return;
+        }
+        if is_private_workspace(&self.cwd, data_dir) {
+            let _ = fs::remove_dir(&self.cwd);
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -1547,8 +1580,37 @@ pub fn default_sessions_root() -> PathBuf {
     providers::default_data_dir().join("sessions")
 }
 
-fn project_directory_name(cwd: &Path) -> String {
-    let encoded_cwd = cwd
+/// Root of the private workspaces that sessions started from the home
+/// directory run in. Each of those sessions gets its own directory below it,
+/// so no two sessions share workspace files.
+pub fn private_workspace_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("workspace")
+}
+
+/// Whether `cwd` is one of the per-session private workspaces.
+pub fn is_private_workspace(cwd: &Path, data_dir: &Path) -> bool {
+    let root = private_workspace_root(data_dir);
+    cwd.parent() == Some(root.as_path())
+}
+
+/// Private workspaces hold one session each, but they share the session and
+/// archive directory of the root they belong to.
+fn project_root(cwd: &Path, data_dir: &Path) -> PathBuf {
+    if is_private_workspace(cwd, data_dir) {
+        private_workspace_root(data_dir)
+    } else {
+        cwd.to_owned()
+    }
+}
+
+/// Compare a stored session directory against a project, allowing for the way
+/// a non-UTF-8 path was recorded in the transcript.
+fn same_project(stored: &str, project: &Path, data_dir: &Path) -> bool {
+    project_root(Path::new(stored), data_dir).to_string_lossy() == project.to_string_lossy()
+}
+
+fn project_directory_name(cwd: &Path, data_dir: &Path) -> String {
+    let encoded_cwd = project_root(cwd, data_dir)
         .to_string_lossy()
         .trim_start_matches(['/', '\\'])
         .replace(['/', '\\', ':'], "-");
@@ -1556,7 +1618,76 @@ fn project_directory_name(cwd: &Path) -> String {
 }
 
 pub fn default_session_dir(cwd: &Path) -> PathBuf {
-    default_sessions_root().join(project_directory_name(cwd))
+    default_sessions_root().join(project_directory_name(cwd, &providers::default_data_dir()))
+}
+
+/// A new session that belongs to the private workspace project works in a
+/// workspace of its own, never in the shared root.
+fn new_session_workspace(cwd: &Path, data_dir: &Path) -> Result<PathBuf> {
+    if cwd == private_workspace_root(data_dir) || is_private_workspace(cwd, data_dir) {
+        new_private_workspace(data_dir)
+    } else {
+        Ok(cwd.to_owned())
+    }
+}
+
+/// Create the private workspace for one session. The root is kept private to
+/// the current user and refused when it is a link or shared directory.
+fn new_private_workspace(data_dir: &Path) -> Result<PathBuf> {
+    let path = private_workspace(data_dir)?;
+    for _ in 0.. {
+        let workspace = path.join(short_id());
+        match create_private_dir(&workspace) {
+            Ok(()) => return Ok(workspace),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to create workspace {}", workspace.display())
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Create the workspace root when needed and return it.
+fn private_workspace(data_dir: &Path) -> Result<PathBuf> {
+    let path = private_workspace_root(data_dir);
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data directory {}", data_dir.display()))?;
+    if let Err(error) = create_private_dir(&path)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error)
+            .with_context(|| format!("failed to create workspace {}", path.display()));
+    }
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("failed to inspect workspace {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "workspace is not a directory: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "workspace must be private: {}",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 /// Move a session into the compressed archive instead of deleting it. The
@@ -1564,7 +1695,7 @@ pub fn default_session_dir(cwd: &Path) -> PathBuf {
 pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
     let directory = data_dir
         .join("archive")
-        .join(project_directory_name(Path::new(&info.cwd)));
+        .join(project_directory_name(Path::new(&info.cwd), data_dir));
     create_session_directory(&directory)?;
     let name = info
         .name
@@ -1648,7 +1779,23 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
         let _ = fs::remove_file(&target);
         return Err(error);
     }
+    // A session started from the home directory owns its private workspace,
+    // so the workspace moves into the archive with the session.
+    let workspace_dir = archive_workspace_dir(&target);
+    let cwd = PathBuf::from(&info.cwd);
+    let archived_workspace = is_private_workspace(&cwd, data_dir) && cwd.is_dir();
+    if archived_workspace && let Err(error) = fs::rename(&cwd, &workspace_dir) {
+        let _ = fs::remove_file(&target);
+        if agents_dir.exists() {
+            let _ = fs::remove_dir_all(&agents_dir);
+        }
+        return Err(error)
+            .with_context(|| format!("failed to archive workspace {}", cwd.display()));
+    }
     if let Err(error) = fs::remove_file(&info.path) {
+        if archived_workspace {
+            let _ = fs::rename(&workspace_dir, &cwd);
+        }
         let _ = fs::remove_file(&target);
         if agents_dir.exists() {
             let _ = fs::remove_dir_all(&agents_dir);
@@ -1732,13 +1879,64 @@ fn rewrite_session_agent_trees(path: &Path, remap: &HashMap<String, String>) -> 
         .with_context(|| format!("failed to rewrite restored session {}", path.display()))
 }
 
-pub(crate) fn archive_agents_dir(archive: &Path) -> PathBuf {
+fn archive_sidecar(archive: &Path, kind: &str) -> PathBuf {
     let name = archive
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let stem = name.strip_suffix(".jsonl.gz").unwrap_or(name);
-    archive.with_file_name(format!("{stem}.agents"))
+    archive.with_file_name(format!("{stem}.{kind}"))
+}
+
+/// Where a restored private workspace belongs: the directory recorded in the
+/// transcript, unless something else already took it.
+fn restored_workspace(recorded: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let root = private_workspace(data_dir)?;
+    if is_private_workspace(recorded, data_dir) && fs::symlink_metadata(recorded).is_err() {
+        return Ok(recorded.to_owned());
+    }
+    for _ in 0.. {
+        let workspace = root.join(short_id());
+        if fs::symlink_metadata(&workspace).is_err() {
+            return Ok(workspace);
+        }
+    }
+    unreachable!()
+}
+
+fn rewrite_session_cwd(path: &Path, cwd: &Path) -> Result<()> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read restored session {}", path.display()))?;
+    let mut output = String::new();
+    let mut rewritten = false;
+    for line in text.lines() {
+        if !rewritten && !line.trim().is_empty() {
+            let mut header: SessionHeader = serde_json::from_str(line)
+                .with_context(|| format!("failed to parse restored session {}", path.display()))?;
+            header.cwd = cwd.to_string_lossy().into_owned();
+            output.push_str(&serde_json::to_string(&header)?);
+            rewritten = true;
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    anyhow::ensure!(
+        rewritten,
+        "restored session has no header: {}",
+        path.display()
+    );
+    fs::write(path, output)
+        .with_context(|| format!("failed to rewrite restored session {}", path.display()))
+}
+
+pub(crate) fn archive_agents_dir(archive: &Path) -> PathBuf {
+    archive_sidecar(archive, "agents")
+}
+
+/// Private workspace stored beside the session it belongs to.
+pub(crate) fn archive_workspace_dir(archive: &Path) -> PathBuf {
+    archive_sidecar(archive, "workspace")
 }
 
 fn publish_session_file(
@@ -1825,7 +2023,7 @@ pub fn list_archived(
     let root = data_dir.join("archive");
     // Archives are stored by project, not by their former live storage directory.
     let all_projects = all && custom_dir.is_none();
-    let stored_cwd = cwd.to_string_lossy();
+    let stored_project = project_root(cwd, data_dir);
     let directories = if all_projects {
         fs::read_dir(&root)
             .map(|entries| {
@@ -1837,7 +2035,7 @@ pub fn list_archived(
             })
             .unwrap_or_default()
     } else {
-        vec![root.join(project_directory_name(cwd))]
+        vec![root.join(project_directory_name(cwd, data_dir))]
     };
 
     let mut archives = Vec::new();
@@ -1857,7 +2055,7 @@ pub fn list_archived(
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(info) = archive_info(&path, fallback_cwd.as_deref())
-                && (all_projects || info.cwd == stored_cwd)
+                && (all_projects || same_project(&info.cwd, &stored_project, data_dir))
             {
                 archives.push(info);
             }
@@ -1943,12 +2141,14 @@ fn read_archive_header(path: &Path) -> Option<SessionHeader> {
 }
 
 pub fn delete_archive(path: &Path) -> Result<()> {
-    let agents = archive_agents_dir(path);
+    let sidecars = [archive_agents_dir(path), archive_workspace_dir(path)];
     fs::remove_file(path)
         .with_context(|| format!("failed to permanently delete {}", path.display()))?;
-    if agents.exists() {
-        fs::remove_dir_all(&agents)
-            .with_context(|| format!("failed to permanently delete {}", agents.display()))?;
+    for sidecar in sidecars {
+        if sidecar.exists() {
+            fs::remove_dir_all(&sidecar)
+                .with_context(|| format!("failed to permanently delete {}", sidecar.display()))?;
+        }
     }
     Ok(())
 }
@@ -1958,11 +2158,13 @@ pub fn restore_archive(
     path: &Path,
     cwd: &Path,
     custom_dir: Option<&Path>,
-    _data_dir: &Path,
+    data_dir: &Path,
 ) -> Result<PathBuf> {
-    let directory = custom_dir
-        .map(Path::to_owned)
-        .unwrap_or_else(|| default_session_dir(cwd));
+    let directory = custom_dir.map(Path::to_owned).unwrap_or_else(|| {
+        data_dir
+            .join("sessions")
+            .join(project_directory_name(cwd, data_dir))
+    });
     let input = fs::File::open(path)
         .with_context(|| format!("failed to open archive {}", path.display()))?;
     create_session_directory(&directory)?;
@@ -2041,6 +2243,29 @@ pub fn restore_archive(
         }
         return Err(error);
     }
+    // Sessions started from the home directory carry their private workspace
+    // in the archive. Restore it and point the transcript at it.
+    let archived_workspace = archive_workspace_dir(path);
+    let recorded_cwd = restored.cwd().to_owned();
+    let workspace = if is_private_workspace(&recorded_cwd, data_dir) || archived_workspace.is_dir()
+    {
+        match restored_workspace(&recorded_cwd, data_dir).and_then(|workspace| {
+            if workspace != recorded_cwd {
+                rewrite_session_cwd(temporary.path(), &workspace)?;
+            }
+            Ok(workspace)
+        }) {
+            Ok(workspace) => Some(workspace),
+            Err(error) => {
+                if let Some(root) = staging_root {
+                    let _ = fs::remove_dir_all(root);
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let stem = format!("{}_{}", restored.header.timestamp, restored.id());
     let target = match publish_session_file(temporary, &directory, &stem, ".jsonl") {
         Ok(target) => target,
@@ -2069,6 +2294,22 @@ pub fn restore_archive(
     if let Some(root) = staging_root {
         let _ = fs::remove_dir_all(root);
     }
+    if let Some(workspace) = workspace {
+        let restored = if archived_workspace.is_dir() {
+            fs::rename(&archived_workspace, &workspace)
+                .with_context(|| format!("failed to restore workspace {}", workspace.display()))
+        } else {
+            create_private_dir(&workspace)
+                .with_context(|| format!("failed to create workspace {}", workspace.display()))
+        };
+        if let Err(error) = restored {
+            let _ = fs::remove_file(&target);
+            for file in &restored_files {
+                let _ = fs::remove_file(file);
+            }
+            return Err(error);
+        }
+    }
     fs::remove_file(path)
         .with_context(|| format!("failed to remove restored archive {}", path.display()))?;
     if sidecar.exists() {
@@ -2086,19 +2327,16 @@ pub fn read_archive(path: &Path) -> Result<String> {
     Ok(output)
 }
 
-pub fn list(cwd: &Path, custom_dir: Option<&Path>, all: bool) -> Result<Vec<SessionInfo>> {
-    list_in(cwd, custom_dir, all, &default_sessions_root())
-}
-
-fn list_in(
+pub fn list(
     cwd: &Path,
     custom_dir: Option<&Path>,
     all: bool,
-    sessions_root: &Path,
+    data_dir: &Path,
 ) -> Result<Vec<SessionInfo>> {
+    let sessions_root = data_dir.join("sessions");
     let root = custom_dir
         .map(Path::to_owned)
-        .unwrap_or_else(|| sessions_root.join(project_directory_name(cwd)));
+        .unwrap_or_else(|| sessions_root.join(project_directory_name(cwd, data_dir)));
     let directories = if all && custom_dir.is_none() {
         fs::read_dir(sessions_root)
             .map(|entries| {
@@ -2113,7 +2351,7 @@ fn list_in(
         vec![root]
     };
 
-    let stored_cwd = cwd.to_string_lossy();
+    let stored_project = project_root(cwd, data_dir);
     let mut sessions = Vec::new();
     for directory in directories {
         let Ok(entries) = fs::read_dir(&directory) else {
@@ -2128,7 +2366,7 @@ fn list_in(
                 continue;
             }
             if let Some(info) = read_info(&path) {
-                if !all && info.cwd != stored_cwd {
+                if !all && !same_project(&info.cwd, &stored_project, data_dir) {
                     continue;
                 }
                 sessions.push(info);
@@ -2140,7 +2378,11 @@ fn list_in(
 }
 
 pub fn most_recent(cwd: &Path, custom_dir: Option<&Path>) -> Result<Option<SessionInfo>> {
-    Ok(list(cwd, custom_dir, false)?.into_iter().next())
+    Ok(
+        list(cwd, custom_dir, false, &providers::default_data_dir())?
+            .into_iter()
+            .next(),
+    )
 }
 
 fn read_info(path: &Path) -> Option<SessionInfo> {
@@ -2624,7 +2866,9 @@ mod tests {
             .unwrap();
         let path = manager.file().unwrap().to_owned();
         let original = std::fs::read_to_string(&path).unwrap();
-        let info = list(&cwd, Some(&sessions), false).unwrap().remove(0);
+        let info = list(&cwd, Some(&sessions), false, &providers::default_data_dir())
+            .unwrap()
+            .remove(0);
 
         let archived = archive(&info, &data).unwrap();
         assert!(!path.exists());
@@ -2644,9 +2888,192 @@ mod tests {
         assert_eq!(fs::read_to_string(restored).unwrap(), original);
         assert!(!archived.exists());
         assert_eq!(
-            list(&cwd, Some(&restored_sessions), false).unwrap().len(),
+            list(
+                &cwd,
+                Some(&restored_sessions),
+                false,
+                &providers::default_data_dir()
+            )
+            .unwrap()
+            .len(),
             1
         );
+    }
+
+    #[test]
+    fn creates_a_private_workspace_per_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let first = new_private_workspace(&data).unwrap();
+        let second = new_private_workspace(&data).unwrap();
+        let root = private_workspace_root(&data);
+        assert_eq!(first.parent(), Some(root.as_path()));
+        assert_ne!(first, second);
+        assert!(is_private_workspace(&first, &data));
+        assert!(!is_private_workspace(&root, &data));
+        assert!(!is_private_workspace(&data, &data));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                first.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            fs::remove_dir_all(&root).unwrap();
+            symlink(directory.path(), &root).unwrap();
+            assert!(new_private_workspace(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn private_workspaces_share_one_project_and_archive_with_their_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let root = private_workspace_root(&data);
+        let project = data
+            .join("sessions")
+            .join(project_directory_name(&root, &data));
+        let first = new_private_workspace(&data).unwrap();
+        let second = new_private_workspace(&data).unwrap();
+        let mut one = SessionManager::new(&first, Some(&project), true);
+        one.append_message(message("first")).unwrap();
+        let mut two = SessionManager::new(&second, Some(&project), true);
+        two.append_message(message("second")).unwrap();
+        fs::write(first.join("notes.txt"), "kept").unwrap();
+
+        // Every private workspace session is listed under the workspace root.
+        for cwd in [&first, &second, &root] {
+            let listed = list(cwd, Some(&project), false, &data).unwrap();
+            assert_eq!(listed.len(), 2, "listing for {}", cwd.display());
+        }
+        let info = list(&root, Some(&project), false, &data)
+            .unwrap()
+            .into_iter()
+            .find(|info| Path::new(&info.cwd) == first)
+            .unwrap();
+
+        let archived = archive(&info, &data).unwrap();
+        assert!(
+            archived.starts_with(
+                data.join("archive")
+                    .join(project_directory_name(&root, &data))
+            )
+        );
+        let sidecar = archive_workspace_dir(&archived);
+        assert!(
+            !first.exists(),
+            "the archived workspace leaves the live root"
+        );
+        assert_eq!(
+            fs::read_to_string(sidecar.join("notes.txt")).unwrap(),
+            "kept"
+        );
+        let listed = list_archived(&root, Some(&project), false, &data).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(Path::new(&listed[0].cwd), first);
+
+        let restored = restore_archive(&archived, &first, Some(&project), &data).unwrap();
+        assert!(!sidecar.exists());
+        assert_eq!(fs::read_to_string(first.join("notes.txt")).unwrap(), "kept");
+        let reopened = SessionManager::open(&restored, Some(&project)).unwrap();
+        assert_eq!(reopened.cwd(), first);
+        assert_eq!(list(&root, Some(&project), false, &data).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_recreates_a_missing_private_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let root = private_workspace_root(&data);
+        let project = data
+            .join("sessions")
+            .join(project_directory_name(&root, &data));
+        let workspace = new_private_workspace(&data).unwrap();
+        let mut manager = SessionManager::new(&workspace, Some(&project), true);
+        manager.append_message(message("keep me")).unwrap();
+        let info = list(&root, Some(&project), false, &data).unwrap().remove(0);
+        let archived = archive(&info, &data).unwrap();
+        fs::remove_dir_all(archive_workspace_dir(&archived)).unwrap();
+
+        let restored = restore_archive(&archived, &workspace, Some(&project), &data).unwrap();
+        assert!(workspace.is_dir(), "the workspace is recreated empty");
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        assert_eq!(
+            SessionManager::open(&restored, Some(&project))
+                .unwrap()
+                .cwd(),
+            workspace
+        );
+    }
+
+    #[test]
+    fn restore_moves_the_workspace_when_the_recorded_directory_is_taken() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let root = private_workspace_root(&data);
+        let project = data
+            .join("sessions")
+            .join(project_directory_name(&root, &data));
+        let workspace = new_private_workspace(&data).unwrap();
+        let mut manager = SessionManager::new(&workspace, Some(&project), true);
+        manager.append_message(message("keep me")).unwrap();
+        let info = list(&root, Some(&project), false, &data).unwrap().remove(0);
+        let archived = archive(&info, &data).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("mine.txt"), "user").unwrap();
+
+        let restored = restore_archive(&archived, &workspace, Some(&project), &data).unwrap();
+        let reopened = SessionManager::open(&restored, Some(&project)).unwrap();
+        assert_ne!(reopened.cwd(), workspace);
+        assert!(is_private_workspace(reopened.cwd(), &data));
+        assert!(reopened.cwd().is_dir());
+        assert_eq!(
+            fs::read_to_string(workspace.join("mine.txt")).unwrap(),
+            "user"
+        );
+    }
+
+    #[test]
+    fn regular_session_archives_carry_no_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project");
+        let data = directory.path().join("qw");
+        let project = data
+            .join("sessions")
+            .join(project_directory_name(&cwd, &data));
+        let mut manager = SessionManager::new(&cwd, Some(&project), true);
+        manager.append_message(message("keep me")).unwrap();
+        let info = list(&cwd, Some(&project), false, &data).unwrap().remove(0);
+
+        let archived = archive(&info, &data).unwrap();
+        assert!(!archive_workspace_dir(&archived).exists());
+        let restored = restore_archive(&archived, &cwd, Some(&project), &data).unwrap();
+        assert!(restored.is_file());
+        assert!(!cwd.join("workspace").exists());
+    }
+
+    #[test]
+    fn deleting_an_archive_removes_the_archived_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("qw");
+        let root = private_workspace_root(&data);
+        let project = data
+            .join("sessions")
+            .join(project_directory_name(&root, &data));
+        let workspace = new_private_workspace(&data).unwrap();
+        fs::write(workspace.join("notes.txt"), "kept").unwrap();
+        let mut manager = SessionManager::new(&workspace, Some(&project), true);
+        manager.append_message(message("keep me")).unwrap();
+        let info = list(&root, Some(&project), false, &data).unwrap().remove(0);
+        let archived = archive(&info, &data).unwrap();
+        let sidecar = archive_workspace_dir(&archived);
+        assert!(sidecar.is_dir());
+
+        delete_archive(&archived).unwrap();
+        assert!(!archived.exists());
+        assert!(!sidecar.exists());
+        assert!(!workspace.exists());
     }
 
     #[test]
@@ -2707,7 +3134,12 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(restored_first).unwrap(), original);
         assert_eq!(fs::read_to_string(restored_second).unwrap(), different);
-        assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 2);
+        assert_eq!(
+            list(&cwd, Some(&sessions), false, &providers::default_data_dir())
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(!first.exists());
         assert!(!second.exists());
     }
@@ -2756,7 +3188,12 @@ mod tests {
         let sessions = directory.path().join("sessions");
         let mut session = SessionManager::new(&cwd, Some(&sessions), true);
         session.append_message(message("keep me")).unwrap();
-        assert_eq!(list(&cwd, Some(&sessions), false).unwrap().len(), 1);
+        assert_eq!(
+            list(&cwd, Some(&sessions), false, &providers::default_data_dir())
+                .unwrap()
+                .len(),
+            1
+        );
         let resumed = SessionManager::continue_recent(&cwd, Some(&sessions)).unwrap();
         assert_eq!(resumed.id(), session.id());
         assert_eq!(resumed.cwd(), cwd);
@@ -2767,32 +3204,40 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let hyphen = directory.path().join("work/a-b");
         let nested = directory.path().join("work/a/b");
-        let sessions_root = directory.path().join("sessions");
-        let sessions = sessions_root.join(project_directory_name(&hyphen));
-        let data = directory.path().join("data");
+        let data_dir = directory.path();
+        let sessions = data_dir
+            .join("sessions")
+            .join(project_directory_name(&hyphen, data_dir));
+        let data = data_dir.join("data");
         assert_eq!(
             sessions,
-            sessions_root.join(project_directory_name(&nested))
+            data_dir
+                .join("sessions")
+                .join(project_directory_name(&nested, data_dir))
         );
         for cwd in [&hyphen, &nested] {
             let mut manager = SessionManager::new(cwd, Some(&sessions), true);
             manager.append_message(message("keep me")).unwrap();
         }
 
+        assert_eq!(list(&hyphen, None, true, data_dir).unwrap().len(), 2);
         assert_eq!(
-            list_in(&hyphen, None, true, &sessions_root).unwrap().len(),
+            list(&hyphen, Some(&sessions), true, data_dir)
+                .unwrap()
+                .len(),
             2
         );
-        assert_eq!(list(&hyphen, Some(&sessions), true).unwrap().len(), 2);
         for cwd in [&hyphen, &nested] {
             for custom in [None, Some(sessions.as_path())] {
-                let listed = list_in(cwd, custom, false, &sessions_root).unwrap();
+                let listed = list(cwd, custom, false, data_dir).unwrap();
                 assert_eq!(listed.len(), 1);
                 assert_eq!(Path::new(&listed[0].cwd), cwd);
             }
         }
-        let archive_dir = data.join("archive").join(project_directory_name(&hyphen));
-        for info in list(&hyphen, Some(&sessions), true).unwrap() {
+        let archive_dir = data
+            .join("archive")
+            .join(project_directory_name(&hyphen, &data));
+        for info in list(&hyphen, Some(&sessions), true, data_dir).unwrap() {
             let path = archive(&info, &data).unwrap();
             assert_eq!(path.parent(), Some(archive_dir.as_path()));
         }
@@ -2822,7 +3267,9 @@ mod tests {
         let data = directory.path().join("data");
         let mut manager = SessionManager::new(&cwd, Some(&sessions), true);
         manager.append_message(message("keep me")).unwrap();
-        let info = list(&cwd, Some(&sessions), false).unwrap().remove(0);
+        let info = list(&cwd, Some(&sessions), false, &providers::default_data_dir())
+            .unwrap()
+            .remove(0);
         archive(&info, &data).unwrap();
 
         let listed = list_archived(directory.path(), None, true, &data).unwrap();
@@ -2895,7 +3342,7 @@ mod tests {
         let mut second = SessionManager::new(&cwd, Some(&sessions), true);
         second.append_message(message("second session")).unwrap();
 
-        let sessions = list(&cwd, Some(&sessions), false).unwrap();
+        let sessions = list(&cwd, Some(&sessions), false, &providers::default_data_dir()).unwrap();
         assert_eq!(sessions.len(), 2);
         assert!(
             sessions
