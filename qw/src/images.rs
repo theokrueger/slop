@@ -497,18 +497,46 @@ impl PromptImages {
     }
 }
 
+/// Preserve the shell quoting used by file completion and clipboard paths,
+/// without treating contractions as quotes or Markdown headings as comments.
+fn prompt_tokens(text: &str) -> Vec<String> {
+    let mut input = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && quote != Some('\'') {
+            input.push(ch);
+            if let Some(next) = chars.next() {
+                input.push(next);
+            }
+            continue;
+        }
+        if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() {
+            if ch == '#'
+                || (ch == '\''
+                    && input.ends_with(char::is_alphanumeric)
+                    && chars.peek().is_some_and(|c| c.is_alphanumeric()))
+            {
+                input.push('\\');
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+            }
+        }
+        input.push(ch);
+    }
+    shell_words::split(&input)
+        .unwrap_or_else(|_| text.split_whitespace().map(str::to_owned).collect())
+}
+
 /// Extract `@path` mentions and bare image paths. Processing failures become text hints.
 pub fn extract_prompt_images(text: &str, cwd: &Path) -> PromptImages {
     use std::collections::HashSet;
     let mut images = Vec::new();
     let mut hints = Vec::new();
     let mut seen = HashSet::new();
-    let tokens = shell_words::split(text).unwrap_or_else(|_| {
-        text.split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    });
-    for token in tokens {
+    for token in prompt_tokens(text) {
         let path_token = token.strip_prefix('@').unwrap_or(&token);
         if path_token.is_empty() || token.starts_with('-') {
             continue;
@@ -965,6 +993,22 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn prose_does_not_swallow_quoted_image_mentions() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("it's #1.png"), png_fixture(2, 2)).unwrap();
+        for prompt in [
+            r#"What's in @"it's #1.png" here?"#,
+            r#"# Compare @"it's #1.png""#,
+            r#"Don't ignore @"it's #1.png" if it's small"#,
+        ] {
+            assert_eq!(
+                extract_prompt_images(prompt, directory.path()).images.len(),
+                1
+            );
+        }
     }
 
     #[test]

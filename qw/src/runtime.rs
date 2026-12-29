@@ -191,7 +191,7 @@ impl TerminalSession {
 
     fn edit_input(&mut self, app: &mut App, theme: &Theme, editor_command: &str) -> Result<()> {
         self.leave_terminal()?;
-        let result = external_editor::edit(editor_command, app.editor.text());
+        let result = external_editor::edit_in(editor_command, app.editor.text(), app.session.cwd());
         // Always resume the TUI, including when launching or reading the
         // editor failed. The original prompt is replaced only on success.
         self.enter_terminal()?;

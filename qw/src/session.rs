@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -98,15 +98,8 @@ fn is_compaction_message(item: &ChatItem) -> bool {
         )
 }
 
-fn is_cut_point_message(item: &ChatItem) -> bool {
-    !item.is_tool_notice()
-        && matches!(
-            item,
-            ChatItem::User(_)
-                | ChatItem::UserWithImages { .. }
-                | ChatItem::Assistant(_)
-                | ChatItem::ToolCall { .. }
-        )
+fn starts_model_turn(item: &ChatItem) -> bool {
+    item.user_text().is_some() || matches!(item, ChatItem::Context(_))
 }
 
 impl SessionEntry {
@@ -807,15 +800,27 @@ impl SessionManager {
         if active.len() <= boundary_start {
             return None;
         }
-        let cut_points = (boundary_start..active.len())
-            .filter(|index| {
-                !active[*index].is_compaction
-                    && active[*index]
-                        .message
-                        .as_ref()
-                        .is_some_and(is_cut_point_message)
-            })
-            .collect::<Vec<_>>();
+        // Replay groups an assistant message (even an empty one) with
+        // its consecutive tool calls, ignoring display-only notices. Never
+        // split a batch or detach calls from their signed reasoning.
+        let mut cut_points = Vec::new();
+        let mut in_response = false;
+        for (index, entry) in active.iter().enumerate().skip(boundary_start) {
+            let Some(item) = entry
+                .message
+                .as_ref()
+                .filter(|item| is_compaction_message(item))
+            else {
+                continue;
+            };
+            if starts_model_turn(item)
+                || matches!(item, ChatItem::Assistant(_))
+                || (!in_response && matches!(item, ChatItem::ToolCall { .. }))
+            {
+                cut_points.push(index);
+            }
+            in_response = matches!(item, ChatItem::Assistant(_) | ChatItem::ToolCall { .. });
+        }
         if cut_points.is_empty() {
             return None;
         }
@@ -849,16 +854,17 @@ impl SessionManager {
 
         // Classify the retained message before including any preceding
         // metadata (usage, model changes, etc.) in the retained suffix.
-        let starts_turn = active[cut_index].message.as_ref().is_some_and(|message| {
-            matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
-        });
+        let starts_turn = active[cut_index]
+            .message
+            .as_ref()
+            .is_some_and(starts_model_turn);
         while cut_index > boundary_start {
             let previous_entry = &active[cut_index - 1];
             if previous_entry.is_compaction
-                || previous_entry
-                    .message
-                    .as_ref()
-                    .is_some_and(is_compaction_message)
+                || previous_entry.message.as_ref().is_some_and(|item| {
+                    is_compaction_message(item)
+                        && (starts_turn || !matches!(item, ChatItem::Thinking(_)))
+                })
             {
                 break;
             }
@@ -869,9 +875,10 @@ impl SessionManager {
             None
         } else {
             (boundary_start..cut_index).rev().find(|index| {
-                active[*index].message.as_ref().is_some_and(|message| {
-                    matches!(message, ChatItem::User(_) | ChatItem::UserWithImages { .. })
-                })
+                active[*index]
+                    .message
+                    .as_ref()
+                    .is_some_and(starts_model_turn)
             })
         };
         let history_end = turn_start.unwrap_or(cut_index);
@@ -1499,12 +1506,9 @@ impl SessionManager {
             record.push(b'\n');
         }
         write_jsonl_record(&mut record, entry)?;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(path)
-            .with_context(|| format!("failed to open session {}", path.display()))?;
-        file.write_all(&record)?;
-        file.sync_all()?;
+        let file = lock_session(path, &self.header.id, &self.header.cwd, true)?;
+        append_record(file, |file| file.write_all(&record))
+            .with_context(|| format!("failed to append session {}", path.display()))?;
         self.needs_separator = false;
         Ok(())
     }
@@ -1557,6 +1561,59 @@ impl SessionManager {
         branch.reverse();
         branch
     }
+}
+
+// Serialize appends with archiving so a successful append cannot land
+// between the gzip snapshot and unlinking the live file. Also reject stale
+// picker entries before moving a workspace belonging to a different session.
+fn lock_session(path: &Path, id: &str, cwd: &str, append: bool) -> Result<fs::File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(append)
+        .open(path)
+        .with_context(|| format!("failed to open session {}", path.display()))?;
+    file.try_lock()
+        .with_context(|| format!("failed to lock session {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let current = fs::metadata(path)?;
+        anyhow::ensure!(
+            (opened.dev(), opened.ino()) == (current.dev(), current.ino()),
+            "session file was replaced: {}",
+            path.display()
+        );
+    }
+    let header = read_header(&file)
+        .with_context(|| format!("invalid session header in {}", path.display()))?;
+    anyhow::ensure!(
+        header.id == id && header.cwd == cwd,
+        "session changed: {}",
+        path.display()
+    );
+    file.rewind()?;
+    Ok(file)
+}
+
+// The in-memory append is rolled back on error. Roll back the disk copy
+// under the same exclusive lock, including a partial final JSONL record.
+fn append_record(
+    mut file: fs::File,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let len = file.metadata()?.len();
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    if let Err(error) = &result {
+        file.set_len(len)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("failed to roll back session append after {error}"))?;
+    }
+    // A concurrent fork can hold another reference until exec, even with
+    // CLOEXEC. Closing just our handle would leave the next append locked.
+    // An unlock error doesn't invalidate an already committed record.
+    let _ = file.unlock();
+    Ok(result?)
 }
 
 fn write_jsonl_record(writer: &mut impl Write, record: &impl Serialize) -> Result<()> {
@@ -1710,8 +1767,7 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
         info.message_count,
         slugify(name)
     );
-    let mut input = fs::File::open(&info.path)
-        .with_context(|| format!("failed to read session {}", info.path.display()))?;
+    let mut input = lock_session(&info.path, &info.id, &info.cwd, false)?;
     let temporary = tempfile::NamedTempFile::new_in(&directory)
         .with_context(|| format!("failed to create archive file in {}", directory.display()))?;
     {
@@ -1722,7 +1778,9 @@ pub fn archive(info: &SessionInfo, data_dir: &Path) -> Result<PathBuf> {
             .finish()
             .context("failed to finish session archive")?;
     }
-    let tree_ids = session_agent_tree_ids(&info.path)?;
+    input.rewind()?;
+    let tree_ids = session_agent_tree_ids(&input)
+        .with_context(|| format!("failed to inspect session {}", info.path.display()))?;
     let session_dir = info
         .path
         .parent()
@@ -1829,12 +1887,10 @@ fn slugify(name: &str) -> String {
     }
 }
 
-fn session_agent_tree_ids(path: &Path) -> Result<Vec<String>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("failed to read session {}", path.display()))?;
+fn session_agent_tree_ids(input: &fs::File) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+    for line in std::io::BufReader::new(input).lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line?) else {
             continue;
         };
         if let Some(tree_id) = value.get("agentTree").and_then(|value| value.as_str()) {
@@ -1888,16 +1944,26 @@ fn archive_sidecar(archive: &Path, kind: &str) -> PathBuf {
     archive.with_file_name(format!("{stem}.{kind}"))
 }
 
+// A dangling symlink still occupies the destination. Do not mistake
+// permission or other lookup errors for an available name, either.
+fn entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
 /// Where a restored private workspace belongs: the directory recorded in the
 /// transcript, unless something else already took it.
 fn restored_workspace(recorded: &Path, data_dir: &Path) -> Result<PathBuf> {
     let root = private_workspace(data_dir)?;
-    if is_private_workspace(recorded, data_dir) && fs::symlink_metadata(recorded).is_err() {
+    if is_private_workspace(recorded, data_dir) && !entry_exists(recorded)? {
         return Ok(recorded.to_owned());
     }
     for _ in 0.. {
         let workspace = root.join(short_id());
-        if fs::symlink_metadata(&workspace).is_err() {
+        if !entry_exists(&workspace)? {
             return Ok(workspace);
         }
     }
@@ -1962,6 +2028,15 @@ fn publish_session_file(
             format!("{stem}.{index}{extension}")
         };
         let target = directory.join(filename);
+        // A failed restore or interrupted deletion can leave sidecars
+        // without the gzip. Reusing that stem would attach another session's
+        // workspace or delete its agent data on the next restore/delete.
+        if extension == ".jsonl.gz"
+            && (entry_exists(&archive_agents_dir(&target))?
+                || entry_exists(&archive_workspace_dir(&target))?)
+        {
+            continue;
+        }
         match temporary.persist_noclobber(&target) {
             Ok(_) => {
                 sync_session_directory(directory)?;
@@ -2122,7 +2197,11 @@ fn archive_info(path: &Path, fallback_cwd: Option<&str>) -> Option<SessionInfo> 
 
 fn read_archive_header(path: &Path) -> Option<SessionHeader> {
     let decoder = flate2::read::GzDecoder::new(fs::File::open(path).ok()?);
-    let mut reader = std::io::BufReader::new(decoder);
+    read_header(decoder)
+}
+
+fn read_header(input: impl Read) -> Option<SessionHeader> {
+    let mut reader = std::io::BufReader::new(input);
     let mut line = String::new();
     loop {
         line.clear();
@@ -2666,6 +2745,45 @@ mod tests {
     }
 
     #[test]
+    fn partial_append_is_rolled_back_and_retry_is_reloadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::new(dir.path(), Some(dir.path()), true);
+        session.append_message(message("first")).unwrap();
+        let path = session.file().unwrap().to_owned();
+        let file = lock_session(&path, session.id(), &session.header.cwd, true).unwrap();
+        let _inherited_handle = file.try_clone().unwrap();
+        assert!(
+            append_record(file, |file| {
+                file.write_all(b"{partial")?;
+                Err(std::io::Error::other("out of space"))
+            })
+            .is_err()
+        );
+        session.append_message(message("retry")).unwrap();
+        assert_eq!(
+            SessionManager::open(&path, None).unwrap().chat_items(),
+            [message("first"), message("retry")]
+        );
+    }
+
+    #[test]
+    fn stale_session_cannot_append_to_or_archive_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::new(dir.path(), Some(dir.path()), true);
+        session.append_message(message("first")).unwrap();
+        let info = read_info(session.file().unwrap()).unwrap();
+        let mut replacement = SessionManager::new(dir.path(), Some(dir.path()), true);
+        replacement.append_message(message("replacement")).unwrap();
+        fs::copy(replacement.file().unwrap(), &info.path).unwrap();
+        assert!(session.append_message(message("stale")).is_err());
+        assert!(archive(&info, dir.path()).is_err());
+        assert_eq!(
+            SessionManager::open(&info.path, None).unwrap().chat_items(),
+            [message("replacement")]
+        );
+    }
+
+    #[test]
     fn duplicate_session_entry_ids_are_rejected_before_tree_navigation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("duplicate.jsonl");
@@ -3145,6 +3263,31 @@ mod tests {
     }
 
     #[test]
+    fn archive_never_adopts_or_deletes_orphaned_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let mut session = SessionManager::new(cwd, Some(cwd), true);
+        session.append_message(message("hello")).unwrap();
+        let info = read_info(session.file().unwrap()).unwrap();
+        let original = archive(&info, cwd).unwrap();
+        restore_archive(&original, cwd, Some(cwd), cwd).unwrap();
+
+        for sidecar in [
+            archive_workspace_dir(&original),
+            archive_agents_dir(&original),
+        ] {
+            fs::create_dir(&sidecar).unwrap();
+            let saved = sidecar.join("saved");
+            fs::write(&saved, "keep me").unwrap();
+            let replacement = archive(&info, cwd).unwrap();
+            assert_ne!(replacement, original);
+            restore_archive(&replacement, cwd, Some(cwd), cwd).unwrap();
+            assert_eq!(fs::read_to_string(saved).unwrap(), "keep me");
+            fs::remove_dir_all(sidecar).unwrap();
+        }
+    }
+
+    #[test]
     fn restore_rejects_invalid_transcripts_and_truncated_gzip_without_publishing() {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().join("project");
@@ -3503,6 +3646,56 @@ mod tests {
             &manager.projected_items(false, true)[0],
             ChatItem::User(_)
         ));
+    }
+
+    #[test]
+    fn compaction_keeps_signed_tool_batches_intact_and_recognizes_context_turns() {
+        let mut session = SessionManager::in_memory(Path::new("."));
+        session.append_message(message("earlier request")).unwrap();
+        session.append_context("continue the goal").unwrap();
+        let thinking = ChatItem::Thinking(crate::chat::Thinking::with_replay(
+            "",
+            Some("signature".into()),
+            "provider",
+            "model",
+        ));
+        session.append_message(thinking.clone()).unwrap();
+        session
+            .append_message(ChatItem::Assistant(String::new()))
+            .unwrap();
+        for id in ["a", "b"] {
+            session
+                .append_message(ChatItem::ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                    result: "output".into(),
+                    images: Vec::new(),
+                    is_error: false,
+                    timing: crate::chat::Timing::new(0, 0),
+                })
+                .unwrap();
+        }
+        let prep = session.prepare_compaction(1).unwrap();
+        assert_eq!(prep.messages_to_summarize, [message("earlier request")]);
+        assert_eq!(
+            prep.turn_prefix_messages,
+            [ChatItem::Context("continue the goal".into())]
+        );
+        session
+            .append_compaction(
+                "summary",
+                &prep.first_kept_entry_id,
+                prep.tokens_before,
+                prep.details,
+                None,
+            )
+            .unwrap();
+        let retained = session.context_items();
+        assert_eq!(retained[1], thinking);
+        assert!(
+            matches!(&retained[2..], [ChatItem::Assistant(_), ChatItem::ToolCall { id: a, .. }, ChatItem::ToolCall { id: b, .. }] if a == "a" && b == "b")
+        );
     }
 
     #[test]

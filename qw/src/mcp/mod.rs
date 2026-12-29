@@ -33,6 +33,12 @@ const MCP_OUTPUT_MAX_BYTES: usize = 20 * 1024;
 const CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 
+// Requests may carry arbitrary configured secret headers, MCP session IDs, or
+// OAuth credentials. Never forward these to a redirect target.
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusState {
     Disabled,

@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::config::{OAuthConfig, ServerConfig, TransportConfig, resolve_config_value};
+use super::config::{
+    OAuthConfig, ServerConfig, TransportConfig, is_https_or_loopback, resolve_config_value,
+};
 use super::naming::mcp_namespace;
 
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -81,11 +83,18 @@ impl Default for SignInOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredState {
     #[serde(rename = "serverUrl", skip_serializing_if = "Option::is_none")]
     server_url: Option<String>,
+    #[serde(
+        rename = "authServerMetadataUrl",
+        skip_serializing_if = "Option::is_none"
+    )]
+    auth_server_metadata_url: Option<String>,
+    #[serde(rename = "configuredClientId", skip_serializing_if = "Option::is_none")]
+    configured_client_id: Option<String>,
     #[serde(rename = "clientInformation", skip_serializing_if = "Option::is_none")]
     client_information: Option<ClientInformation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,7 +111,7 @@ struct StoredState {
     extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct ClientInformation {
     #[serde(default)]
     client_id: String,
@@ -164,7 +173,7 @@ impl ClientInformation {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Tokens {
     #[serde(default)]
     access_token: String,
@@ -364,6 +373,7 @@ fn modify_state(
     data_dir: &Path,
     name: &str,
     server_url: &str,
+    expected: &StoredState,
     edit: impl FnOnce(&mut StoredState),
 ) -> Result<()> {
     let _guard = store_lock();
@@ -374,6 +384,12 @@ fn modify_state(
         .remove(&key)
         .or_else(|| states.remove(&legacy))
         .unwrap_or_default();
+    // Never resurrect a logged-out account or overwrite a newer sign-in
+    // when an earlier network request finally completes.
+    anyhow::ensure!(
+        &state == expected,
+        "OAuth credentials changed during the request"
+    );
     state.server_url = Some(normalized_url(server_url));
     edit(&mut state);
     states.insert(key, state);
@@ -414,6 +430,13 @@ fn configured_client(settings: &OAuthConfig) -> Result<Option<ClientInformation>
     }))
 }
 
+impl StoredState {
+    fn matches_client(&self, settings: &OAuthConfig) -> bool {
+        self.auth_server_metadata_url == settings.auth_server_metadata_url
+            && self.configured_client_id == settings.client_id
+    }
+}
+
 /// Access token for a request, refreshing it first when it is close to expiry.
 pub fn access_token(
     data_dir: &Path,
@@ -422,6 +445,11 @@ pub fn access_token(
     settings: Option<&OAuthConfig>,
 ) -> Option<String> {
     let state = load_state(data_dir, name, server_url);
+    if !is_https_or_loopback(server_url)
+        || !state.matches_client(settings.unwrap_or(&OAuthConfig::default()))
+    {
+        return None;
+    }
     let tokens = state.tokens.as_ref()?;
     let token = tokens.access_token.clone();
     if token.is_empty() {
@@ -430,13 +458,17 @@ pub fn access_token(
     let expiring = state
         .tokens_expire_at
         .is_some_and(|expires_at| expires_at.saturating_sub(REFRESH_SKEW_MS) <= now_ms());
-    if !expiring || tokens.refresh_token.is_none() {
-        return Some(token);
+    if expiring && tokens.refresh_token.is_some() {
+        match refresh_tokens(data_dir, name, server_url, settings, Some(&token), None) {
+            Ok(replacement) => return replacement,
+            Err(_) if load_state(data_dir, name, server_url) != state => return None,
+            Err(_) => {} // A transient failure need not invalidate a still-live token.
+        }
     }
-    match refresh_tokens(data_dir, name, server_url, settings, Some(&token), None) {
-        Ok(Some(new_token)) => Some(new_token),
-        _ => Some(token),
-    }
+    state
+        .tokens_expire_at
+        .is_none_or(|expiry| expiry > now_ms())
+        .then_some(token)
 }
 
 /// Refresh stored tokens, returning the new access token. `Ok(None)` means
@@ -447,12 +479,15 @@ pub fn refresh_tokens(
     server_url: &str,
     settings: Option<&OAuthConfig>,
     stale_token: Option<&str>,
-    challenge: Option<&OAuthChallenge>,
+    _challenge: Option<&OAuthChallenge>,
 ) -> std::result::Result<Option<String>, String> {
     let _refresh_guard = refresh_lock();
     let default_settings = OAuthConfig::default();
     let settings = settings.unwrap_or(&default_settings);
     let state = load_state(data_dir, name, server_url);
+    if !is_https_or_loopback(server_url) || !state.matches_client(settings) {
+        return Ok(None);
+    }
     if let Some(stale) = stale_token
         && let Some(current) = state
             .tokens
@@ -475,13 +510,17 @@ pub fn refresh_tokens(
     let Some(client) = client else {
         return Ok(None);
     };
-    let discovered = resolve_discovery(
-        data_dir,
-        name,
-        server_url,
-        settings,
-        challenge.and_then(|challenge| challenge.resource_metadata_url.as_deref()),
-    )?;
+    // A new challenge or changed config must never redirect an existing
+    // refresh token to a different authorization server. Use only the
+    // discovery recorded with the grant, or require a fresh sign-in.
+    let Some(discovered) = state
+        .discovery
+        .clone()
+        .and_then(|value| serde_json::from_value::<Discovery>(value).ok())
+        .filter(|discovery| !discovery.metadata.token_endpoint.is_empty())
+    else {
+        return Ok(None);
+    };
     let resource = select_resource(server_url, discovered.resource_metadata.as_ref())?;
     let tokens = match token_request(
         &discovered.authorization_server_url,
@@ -496,15 +535,14 @@ pub fn refresh_tokens(
         Ok(tokens) => tokens,
         Err(error) => match error.code.as_deref() {
             Some("invalid_grant") => {
-                let _ = modify_state(data_dir, name, server_url, |state| {
+                let _ = modify_state(data_dir, name, server_url, &state, |state| {
                     state.tokens = None;
                     state.tokens_expire_at = None;
-                    state.code_verifier = None;
                 });
                 return Ok(None);
             }
             Some("invalid_client") | Some("unauthorized_client") => {
-                let _ = modify_state(data_dir, name, server_url, |state| {
+                let _ = modify_state(data_dir, name, server_url, &state, |state| {
                     if settings.client_id.is_none() {
                         state.client_information = None;
                     }
@@ -527,7 +565,7 @@ pub fn refresh_tokens(
     let expires_at = tokens
         .expires_in
         .map(|seconds| now_ms().saturating_add((seconds.max(0.0) * 1000.0) as u64));
-    modify_state(data_dir, name, server_url, |state| {
+    modify_state(data_dir, name, server_url, &state, |state| {
         state.tokens = Some(tokens);
         state.tokens_expire_at = expires_at;
     })
@@ -539,7 +577,10 @@ fn http_get_status(
     url: &str,
     headers: &[(&str, &str)],
 ) -> std::result::Result<(u16, String), String> {
-    let mut request = ureq::get(url).timeout(OAUTH_REQUEST_TIMEOUT);
+    if !is_https_or_loopback(url) {
+        return Err("OAuth discovery requires HTTPS or a loopback address".into());
+    }
+    let mut request = super::http_agent().get(url).timeout(OAUTH_REQUEST_TIMEOUT);
     for (name, value) in headers {
         request = request.set(name, value);
     }
@@ -551,7 +592,9 @@ fn http_get_status(
         Err(ureq::Error::Status(status, response)) => {
             Ok((status, response.into_string().unwrap_or_default()))
         }
-        Err(ureq::Error::Transport(error)) => Err(format!("OAuth request failed: {error}")),
+        Err(ureq::Error::Transport(error)) => {
+            Err(format!("OAuth request failed: {:?}", error.kind()))
+        }
     }
 }
 
@@ -598,7 +641,7 @@ fn parse_auth_server_metadata(value: &Value) -> std::result::Result<AuthServerMe
     };
     let required_url = |key: &str| -> std::result::Result<String, String> {
         match object.get(key) {
-            Some(Value::String(url)) if valid_http_url(url) => Ok(url.clone()),
+            Some(Value::String(url)) if is_https_or_loopback(url) => Ok(url.clone()),
             _ => Err(format!("Invalid OAuth authorization server metadata {key}")),
         }
     };
@@ -606,7 +649,7 @@ fn parse_auth_server_metadata(value: &Value) -> std::result::Result<AuthServerMe
     let authorization_endpoint = required_url("authorization_endpoint")?;
     let token_endpoint = required_url("token_endpoint")?;
     let registration_endpoint = match object.get("registration_endpoint") {
-        Some(Value::String(url)) if valid_http_url(url) => Some(url.clone()),
+        Some(Value::String(url)) if is_https_or_loopback(url) => Some(url.clone()),
         Some(Value::String(_)) => return Err("Invalid OAuth registration endpoint".into()),
         Some(Value::Null) | None => None,
         Some(_) => return Err("Invalid OAuth registration endpoint".into()),
@@ -774,7 +817,7 @@ fn fetch_metadata_url(url: &str) -> std::result::Result<AuthServerMetadata, Stri
     )?;
     if !(200..300).contains(&status) {
         return Err(format!(
-            "HTTP {status} loading authorization server metadata from {url}"
+            "HTTP {status} loading authorization server metadata"
         ));
     }
     let value: Value = serde_json::from_str(&body)
@@ -799,7 +842,7 @@ fn discover_authorization_server_metadata(
                 continue;
             }
             return Err(format!(
-                "HTTP {status} loading authorization server metadata from {url}"
+                "HTTP {status} loading authorization server metadata"
             ));
         }
         let value: Value = serde_json::from_str(&body)
@@ -858,34 +901,6 @@ fn discover_server(
     })
 }
 
-fn resolve_discovery(
-    data_dir: &Path,
-    name: &str,
-    server_url: &str,
-    settings: &OAuthConfig,
-    challenge_resource_metadata_url: Option<&str>,
-) -> std::result::Result<Discovery, String> {
-    if settings.auth_server_metadata_url.is_none() {
-        let state = load_state(data_dir, name, server_url);
-        if let Some(discovery) = state.discovery
-            && let Ok(discovery) = serde_json::from_value::<Discovery>(discovery)
-            && !discovery.authorization_server_url.is_empty()
-            && !discovery.metadata.token_endpoint.is_empty()
-        {
-            return Ok(discovery);
-        }
-    }
-    let discovery = discover_server(server_url, settings, challenge_resource_metadata_url)?;
-    if settings.auth_server_metadata_url.is_none()
-        && let Ok(value) = serde_json::to_value(&discovery)
-    {
-        let _ = modify_state(data_dir, name, server_url, |state| {
-            state.discovery = Some(value);
-        });
-    }
-    Ok(discovery)
-}
-
 fn select_resource(
     server_url: &str,
     metadata: Option<&ProtectedResourceMetadata>,
@@ -900,9 +915,7 @@ fn select_resource(
     let configured =
         Url::parse(resource).map_err(|_| "Invalid protected resource URL".to_owned())?;
     if requested.origin() != configured.origin() {
-        return Err(format!(
-            "Protected resource {resource} does not match MCP server {server_url}"
-        ));
+        return Err("Protected resource does not match MCP server".into());
     }
     let requested_path = if requested.path().ends_with('/') {
         requested.path().to_owned()
@@ -915,9 +928,7 @@ fn select_resource(
         format!("{}/", configured.path())
     };
     if !requested_path.starts_with(&configured_path) {
-        return Err(format!(
-            "Protected resource {resource} does not match MCP server {server_url}"
-        ));
+        return Err("Protected resource does not match MCP server".into());
     }
     Ok(Some(resource.to_owned()))
 }
@@ -938,10 +949,10 @@ fn token_request(
     } else {
         metadata.token_endpoint.clone()
     };
-    if !is_secure_endpoint(&token_url) {
+    if !is_https_or_loopback(&token_url) {
         return Err(OAuthErrorInfo::new(
             Some("server_error".into()),
-            format!("Refusing to send OAuth credentials to non-HTTPS endpoint {token_url}"),
+            "Refusing to send OAuth credentials to an insecure endpoint",
         ));
     }
     let supported = &metadata.token_endpoint_auth_methods_supported;
@@ -1002,23 +1013,25 @@ fn token_request(
         serializer.append_pair(key, value);
     }
     let form = serializer.finish();
-    let mut request = ureq::post(&token_url)
+    let mut request = super::http_agent()
+        .post(&token_url)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .set("Accept", "application/json")
         .set("Content-Type", "application/x-www-form-urlencoded");
     if let Some(authorization) = authorization {
         request = request.set("Authorization", &authorization);
     }
-    let body = match request.send_string(&form) {
-        Ok(response) => response.into_string().unwrap_or_default(),
-        Err(ureq::Error::Status(_, response)) => response.into_string().unwrap_or_default(),
+    let response = match request.send_string(&form) {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(ureq::Error::Transport(error)) => {
             return Err(OAuthErrorInfo::new(
                 None,
-                format!("OAuth token request failed: {error}"),
+                format!("OAuth token request failed: {:?}", error.kind()),
             ));
         }
     };
+    let status = response.status();
+    let body = response.into_string().unwrap_or_default();
     let value: Option<Value> = serde_json::from_str(&body).ok();
     if let Some(Value::Object(object)) = &value
         && let Some(error) = object.get("error").and_then(Value::as_str)
@@ -1032,22 +1045,14 @@ fn token_request(
             message.to_owned(),
         ));
     }
+    if !(200..300).contains(&status) {
+        return Err(OAuthErrorInfo::new(
+            None,
+            format!("OAuth token request failed with status {status}"),
+        ));
+    }
     let value = value.ok_or_else(|| OAuthErrorInfo::new(None, "Invalid OAuth token response"))?;
     Tokens::from_value(&value).map_err(|message| OAuthErrorInfo::new(None, message))
-}
-
-fn is_secure_endpoint(value: &str) -> bool {
-    let Ok(url) = Url::parse(value) else {
-        return false;
-    };
-    match url.scheme() {
-        "https" => true,
-        "http" => matches!(
-            url.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-        ),
-        _ => false,
-    }
 }
 
 fn register_client(
@@ -1059,10 +1064,8 @@ fn register_client(
     let Some(endpoint) = discovery.metadata.registration_endpoint.clone() else {
         return Err("Authorization server does not support dynamic client registration".into());
     };
-    if !is_secure_endpoint(&endpoint) {
-        return Err(format!(
-            "Refusing to register OAuth client at non-HTTPS endpoint {endpoint}"
-        ));
+    if !is_https_or_loopback(&endpoint) {
+        return Err("Refusing to register OAuth client at an insecure endpoint".into());
     }
     let client_name = settings.client_name.clone().unwrap_or_else(|| "qw".into());
     let token_endpoint_auth_method = if settings.client_secret.is_some() {
@@ -1081,21 +1084,23 @@ fn register_client(
     if let Some(scope) = scope.filter(|scope| !scope.is_empty()) {
         body["scope"] = Value::String(scope.to_owned());
     }
-    let request = ureq::post(&endpoint)
+    let request = super::http_agent()
+        .post(&endpoint)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .set("Accept", "application/json")
         .set("Content-Type", "application/json");
     let response = match request.send_string(&body.to_string()) {
-        Ok(response) => Ok(response),
-        Err(ureq::Error::Status(status, response)) => {
-            let text = response.into_string().unwrap_or_default();
+        Ok(response) if (200..300).contains(&response.status()) => Ok(response),
+        Ok(response) | Err(ureq::Error::Status(_, response)) => {
             return Err(format!(
-                "OAuth dynamic client registration failed with status {status}: {text}"
+                "OAuth dynamic client registration failed with status {}",
+                response.status()
             ));
         }
-        Err(ureq::Error::Transport(error)) => {
-            Err(format!("OAuth dynamic client registration failed: {error}"))
-        }
+        Err(ureq::Error::Transport(error)) => Err(format!(
+            "OAuth dynamic client registration failed: {:?}",
+            error.kind()
+        )),
     };
     let response = response?;
     let text = response.into_string().unwrap_or_default();
@@ -1506,9 +1511,11 @@ fn run_sign_in_inner(
     {
         return Ok(format!("Signed in to {}", server.name));
     }
-    let discovered = resolve_discovery(
-        data_dir,
-        &server.name,
+    if !is_https_or_loopback(&server_url) {
+        return Err("MCP OAuth requires HTTPS or a loopback address".into());
+    }
+    let stored = load_state(data_dir, &server.name, &server_url);
+    let discovered = discover_server(
         &server_url,
         &settings,
         challenge
@@ -1530,40 +1537,19 @@ fn run_sign_in_inner(
     }
     let resource = select_resource(&server_url, discovered.resource_metadata.as_ref())?;
 
-    let stored = load_state(data_dir, &server.name, &server_url);
-    let stored_redirect = stored
-        .client_information
-        .as_ref()
-        .and_then(|client| client.redirect_uris.first())
-        .cloned();
-    let loopback = bind_loopback(&settings, stored_redirect.as_deref())?;
+    let discovery = serde_json::to_value(&discovered).map_err(|error| error.to_string())?;
+    // Client registrations are scoped to their issuer. Never reuse one with
+    // different discovery metadata, even when the resource URL is unchanged.
+    let stored_client = stored.client_information.as_ref().filter(|_| {
+        stored.matches_client(&settings) && stored.discovery.as_ref() == Some(&discovery)
+    });
+    let stored_redirect = stored_client.and_then(|client| client.redirect_uris.first());
+    let loopback = bind_loopback(&settings, stored_redirect.map(String::as_str))?;
     let redirect_url = loopback.redirect_url.clone();
-
-    // Drop credentials a previous client or sign-in left when they cannot be
-    // used with this redirect URI.
-    let keep_client = settings.client_id.is_some()
-        || stored.client_information.as_ref().is_some_and(|client| {
-            client.redirect_uris.is_empty() || client.redirect_uris.contains(&redirect_url)
-        });
     let stored_tokens_scope = stored
         .tokens
         .as_ref()
         .and_then(|tokens| tokens.scope.clone());
-    let stored_refresh_token = stored
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.refresh_token.clone());
-    modify_state(data_dir, &server.name, &server_url, |state| {
-        state.oauth_state = None;
-        state.code_verifier = None;
-        if !keep_client {
-            state.client_information = None;
-            state.tokens = None;
-            state.tokens_expire_at = None;
-        }
-    })
-    .map_err(|error| format!("{error:#}"))?;
-
     let browser_scope = if step_up {
         merge_scopes(&[
             settings.scope.as_deref(),
@@ -1595,24 +1581,20 @@ fn run_sign_in_inner(
 
     let client = match configured_client(&settings)? {
         Some(client) => client,
-        None => match load_state(data_dir, &server.name, &server_url).client_information {
-            Some(client) => client,
-            None => {
-                let client =
-                    register_client(&discovered, &settings, &redirect_url, scope.as_deref())?;
-                let saved = client.clone();
-                modify_state(data_dir, &server.name, &server_url, |state| {
-                    state.client_information = Some(saved);
-                })
-                .map_err(|error| format!("{error:#}"))?;
-                client
+        None => match stored_client {
+            Some(client)
+                if client.redirect_uris.is_empty()
+                    || client.redirect_uris.contains(&redirect_url) =>
+            {
+                client.clone()
             }
+            _ => register_client(&discovered, &settings, &redirect_url, scope.as_deref())?,
         },
     };
     let (verifier, challenge_value) = pkce()?;
     let state_value = state_token()?;
-    modify_state(data_dir, &server.name, &server_url, |state| {
-        state.code_verifier = Some(verifier.clone());
+    modify_state(data_dir, &server.name, &server_url, &stored, |state| {
+        state.code_verifier = None;
         state.oauth_state = Some(state_value.clone());
     })
     .map_err(|error| format!("{error:#}"))?;
@@ -1663,10 +1645,6 @@ fn run_sign_in_inner(
             response.iss.as_deref().unwrap_or("none")
         ));
     }
-    let code_verifier = current
-        .code_verifier
-        .clone()
-        .ok_or_else(|| "No OAuth PKCE code verifier is stored".to_owned())?;
     let mut tokens = token_request(
         &discovered.authorization_server_url,
         metadata,
@@ -1674,7 +1652,7 @@ fn run_sign_in_inner(
         &[
             ("grant_type", "authorization_code"),
             ("code", &response.code),
-            ("code_verifier", &code_verifier),
+            ("code_verifier", &verifier),
             ("redirect_uri", &redirect_url),
         ],
         resource.as_deref(),
@@ -1683,16 +1661,23 @@ fn run_sign_in_inner(
     if tokens.scope.is_none() {
         tokens.scope = scope.clone();
     }
-    if tokens.refresh_token.is_none()
-        && let Some(refresh_token) = stored_refresh_token
-        && !step_up
-    {
-        tokens.refresh_token = Some(refresh_token);
-    }
+    // A new authorization grant may belong to a different account. Only a
+    // refresh response can inherit a previous refresh token.
     let expires_at = tokens
         .expires_in
         .map(|seconds| now_ms().saturating_add((seconds.max(0.0) * 1000.0) as u64));
-    modify_state(data_dir, &server.name, &server_url, |state| {
+    if control
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cancelled
+    {
+        return Err("Sign-in cancelled".into());
+    }
+    modify_state(data_dir, &server.name, &server_url, &current, |state| {
+        state.discovery = Some(discovery);
+        state.auth_server_metadata_url = settings.auth_server_metadata_url;
+        state.configured_client_id = settings.client_id;
+        state.client_information = state.configured_client_id.is_none().then_some(client);
         state.tokens = Some(tokens);
         state.tokens_expire_at = expires_at;
         state.code_verifier = None;
@@ -1751,11 +1736,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_refresh_cannot_restore_logged_out_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let url = "https://example.com/mcp";
+        modify_state(data, "test", url, &StoredState::default(), |state| {
+            state.tokens = Some(Tokens {
+                access_token: "old".into(),
+                ..Tokens::default()
+            });
+        })
+        .unwrap();
+        let old = load_state(data, "test", url);
+        assert!(remove_credentials(data, "test", url).unwrap());
+        assert!(
+            modify_state(data, "test", url, &old, |state| {
+                state.tokens = old.tokens.clone();
+            })
+            .is_err()
+        );
+        assert_eq!(access_token(data, "test", url, None), None);
+    }
+
+    #[test]
+    fn tokens_are_not_reused_after_expiry_or_a_change_of_client_or_metadata_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let url = "https://example.com/mcp";
+        modify_state(data, "test", url, &StoredState::default(), |state| {
+            state.tokens = Some(Tokens {
+                access_token: "access".into(),
+                ..Tokens::default()
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            access_token(data, "test", url, None).as_deref(),
+            Some("access")
+        );
+        for settings in [
+            OAuthConfig {
+                client_id: Some("other".into()),
+                ..OAuthConfig::default()
+            },
+            OAuthConfig {
+                auth_server_metadata_url: Some("https://other.example.com/metadata".into()),
+                ..OAuthConfig::default()
+            },
+        ] {
+            assert_eq!(access_token(data, "test", url, Some(&settings)), None);
+        }
+        let old = load_state(data, "test", url);
+        modify_state(data, "test", url, &old, |state| {
+            state.tokens_expire_at = Some(0)
+        })
+        .unwrap();
+        assert_eq!(access_token(data, "test", url, None), None);
+    }
+
+    #[test]
+    fn insecure_oauth_endpoints_are_rejected_except_on_loopback() {
+        let mut metadata = json!({
+            "issuer": "https://example.com",
+            "authorization_endpoint": "http://example.com/auth",
+            "token_endpoint": "https://example.com/token",
+            "response_types_supported": ["code"]
+        });
+        assert!(parse_auth_server_metadata(&metadata).is_err());
+        metadata["authorization_endpoint"] = json!("http://127.0.0.1:9000/auth");
+        assert!(parse_auth_server_metadata(&metadata).is_ok());
+        metadata["token_endpoint"] = json!("http://example.com/token");
+        assert!(parse_auth_server_metadata(&metadata).is_err());
+    }
+
+    #[test]
     fn malformed_oauth_state_is_not_overwritten() {
         let directory = tempfile::tempdir().unwrap();
         let path = auth_file(directory.path());
         std::fs::write(&path, "{broken").unwrap();
-        assert!(modify_state(directory.path(), "test", "https://example.com", |_| {}).is_err());
+        assert!(
+            modify_state(
+                directory.path(),
+                "test",
+                "https://example.com",
+                &StoredState::default(),
+                |_| {}
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
     }
 

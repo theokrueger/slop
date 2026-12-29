@@ -131,7 +131,9 @@ no conversation history and exactly two tools, `goal_pass` and `goal_fail`; it
 must call one with a short reason. `goal_pass` ends the loop. `goal_fail`
 restates the objective and starts another turn. A turn that made no tool calls
 does not get an automatic continuation: the goal is paused instead so the loop
-cannot spin, and `/goal resume` can restart it.
+cannot spin, and `/goal resume` can restart it. Failed requests and turns
+without an assistant answer also pause the goal rather than evaluating an
+older answer.
 
 The parenthesized mode list after the project name shows enabled modes: `goal` while a
 goal is active, `vthink` when thinking traces are shown with Ctrl+T, `vtools`
@@ -411,7 +413,12 @@ credential as a bearer token). `env` and `headers` values expand `${NAME}` or
 command and uses its trimmed stdout. Missing variables or failed commands are
 reported on the server. `timeout` is a positive number of seconds per request
 (default 60), and `enabled: false` keeps a server configured without connecting.
-Legacy SSE endpoints are rejected; use the streamable HTTP URL.
+Use the final streamable HTTP URL. Legacy SSE endpoints and HTTP redirects
+are rejected, so a redirect cannot forward configured credentials to a new
+server. URLs must not contain embedded usernames, passwords, or fragments.
+
+Only open trusted projects: enabled project servers can launch commands or
+resolve environment variables as soon as qw starts, before the first prompt.
 
 `protocol` is `"auto"` (default) or `"2026-07-28"`. With `auto`, qw starts with
 the `initialize` handshake and, when a server rejects it, asks with
@@ -430,7 +437,8 @@ with OAuth. A server that answers 401 is shown as needing sign-in; press `l` in
 `/mcp` to run the authorization-code flow with PKCE. qw opens the browser and
 listens on a loopback callback (`http://127.0.0.1:<port>/callback` by default),
 and the sign-in screen also accepts a redirected URL pasted from another
-machine. Tokens, client registration, and the pending PKCE verifier live in
+machine. MCP OAuth requires HTTPS except for loopback addresses. The PKCE
+verifier stays in memory; tokens and dynamic client registration live in
 `~/.local/share/qw/mcp-auth.json`, keyed by server namespace and URL. Access
 tokens are refreshed before expiry and once after a 401; a 403 with
 `insufficient_scope` asks for sign-in again. `L` removes stored credentials.
@@ -490,8 +498,10 @@ capabilities reuses the cached tool list instead of calling `tools/list` again,
 and `/mcp` shows cached tools and capabilities even when a server is offline,
 needs sign-in, or is disabled. `r` reconnects one server with a fresh tool
 list, and `R` reconnects all enabled servers and refreshes their caches.
-OAuth authorization-server discovery metadata is cached in `mcp-auth.json` and
-reused for token refreshes.
+OAuth refreshes use the authorization-server metadata saved with the grant.
+Changing `oauth.clientId` or `oauth.authServerMetadataUrl` requires signing in
+again. Existing configurations with either field may need a one-time sign-in
+after upgrading.
 
 ## Vision and images
 

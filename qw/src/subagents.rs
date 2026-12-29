@@ -1088,17 +1088,18 @@ impl SubagentHub {
             return None;
         }
         let index = state.agent_index(path)?;
-        let pending: Vec<_> = state
-            .mailboxes
-            .get_mut(path)
-            .map(|mailbox| mailbox.entries.drain(..).collect())
-            .unwrap_or_default();
-        let record = &state.agents[index];
-        let cancel = record.cancel.clone()?;
+        let cancel = state.agents[index].cancel.clone()?;
         let mut messages = history;
-        for incoming in pending {
-            messages.push(ChatMessage::user(format_context(path, &incoming)));
+        // A stop can arrive before the worker first takes the lock. Leave the
+        // mailbox intact for a fresh turn instead of feeding it a cancelled one.
+        if !cancel.load(Ordering::Relaxed)
+            && let Some(mailbox) = state.mailboxes.get_mut(path)
+        {
+            for incoming in mailbox.entries.drain(..) {
+                messages.push(ChatMessage::user(format_context(path, &incoming)));
+            }
         }
+        let record = &state.agents[index];
         let model_label = record.model.clone();
         let thinking_level = record.thinking_level.clone();
         let cwd = record.cwd.clone();
@@ -1182,12 +1183,22 @@ impl SubagentHub {
         true
     }
 
-    fn finish_turn(&self, path: &str, outcome: TurnOutcome) -> Option<Vec<ChatMessage>> {
+    fn finish_turn(&self, path: &str, mut outcome: TurnOutcome) -> Option<Vec<ChatMessage>> {
         let mut state = self.lock();
         if state.closed {
             return None;
         }
         let index = state.agent_index(path)?;
+        // A provider may return a late error or answer after stop was accepted.
+        // Commit the stop under the same lock as stop(), retaining usage but
+        // never waking the parent or continuing on the cancelled token.
+        if state.agents[index]
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            outcome.end = TurnEnd::Stopped;
+        }
         let completed = matches!(&outcome.end, TurnEnd::Completed(_));
         let has_pending_mail = state
             .mailbox_entries(path)
@@ -1353,6 +1364,13 @@ impl SubagentHub {
         let Some(index) = state.agent_index(path) else {
             return false;
         };
+        if state.agents[index]
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return false;
+        }
         let entries: Vec<_> = state
             .mailboxes
             .get_mut(path)
@@ -1983,6 +2001,11 @@ pub(crate) fn execute(
         Ok(parsed) => parsed,
         Err(error) => return failure(format!("{name}: {error}")),
     };
+    if matches!(action.as_str(), "spawn" | "message" | "stop")
+        && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return failure(format!("{name} {action}: Cancelled"));
+    }
     let result = match action.as_str() {
         "spawn" => spawn_tool(surface, args, environment),
         "message" => send_message_tool(surface, args),
@@ -2899,6 +2922,44 @@ mod tests {
     }
 
     #[test]
+    fn accepted_stop_suppresses_late_provider_failure_without_losing_usage() {
+        #[derive(Debug)]
+        struct LateFailure;
+        impl TurnExecutor for LateFailure {
+            fn run(
+                &self,
+                task: TurnTask,
+                hub: SubagentHub,
+                _cancel: Arc<AtomicBool>,
+            ) -> TurnOutcome {
+                hub.stop(ROOT, &task.path).unwrap();
+                TurnOutcome::failed(
+                    task.messages,
+                    Usage {
+                        input_tokens: 3,
+                        ..Usage::default()
+                    },
+                    "connection closed".into(),
+                )
+            }
+        }
+        let hub = SubagentHub::with_executor(Arc::new(LateFailure));
+        let directory = tempfile::tempdir().unwrap();
+        spawn_agent(
+            &hub,
+            directory.path(),
+            &root_surface(&hub),
+            "worker",
+            "work",
+        )
+        .unwrap();
+        wait_until(|| hub.running_count() == 0);
+        assert_eq!(hub.lock().agents[0].state, AgentState::Stopped);
+        assert_eq!(hub.lock().agents[0].usage.input_tokens, 3);
+        assert!(hub.take_delivered(ROOT).is_empty());
+    }
+
+    #[test]
     fn shutdown_cancels_running_agents_and_clears_the_team() {
         let executor = Arc::new(BlockingExecutor::default());
         let hub = SubagentHub::with_executor(executor.clone());
@@ -2934,6 +2995,38 @@ mod tests {
         );
         executor.release();
         wait_until(|| hub.lock().closed);
+    }
+
+    #[test]
+    fn cancelled_agent_calls_cannot_launch_work_or_modify_mailboxes() {
+        let hub = SubagentHub::with_executor(Arc::new(BlockingExecutor::default()));
+        let surface = root_surface(&hub);
+        let directory = tempfile::tempdir().unwrap();
+        let environment = ToolEnvironment {
+            cwd: directory.path(),
+            data_dir: directory.path(),
+            config_dir: directory.path(),
+            session_id: "test",
+            session_file: None,
+            model: &surface.model.id,
+            thinking_level: &surface.thinking_level,
+            conversation: &[],
+        };
+        for args in [
+            r#"{"action":"spawn","task_name":"worker","message":"work"}"#,
+            r#"{"action":"message","target":"root","message":"note"}"#,
+        ] {
+            let result = execute(
+                &surface,
+                AGENT_TOOL,
+                args,
+                &environment,
+                Some(&AtomicBool::new(true)),
+            );
+            assert!(result.is_error);
+        }
+        assert!(hub.lock().agents.is_empty());
+        assert!(hub.take_delivered(ROOT).is_empty());
     }
 
     #[test]

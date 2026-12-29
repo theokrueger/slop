@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -7,6 +8,12 @@ use anyhow::{Context, Result, bail};
 /// Edit prompt text in a temporary Markdown file. The caller is responsible
 /// for suspending the terminal UI.
 pub fn edit(command: &str, content: &str) -> Result<String> {
+    edit_in(command, content, Path::new("."))
+}
+
+/// The active workspace can change after startup, and the original private
+/// workspace may no longer exist. Don't change the cwd of other threads.
+pub(crate) fn edit_in(command: &str, content: &str, cwd: &Path) -> Result<String> {
     let parts = shell_words::split(command).context("invalid editor command")?;
     let (program, arguments) = parts.split_first().context("editor must not be empty")?;
 
@@ -19,6 +26,7 @@ pub fn edit(command: &str, content: &str) -> Result<String> {
         .flush()
         .context("failed to display external editor message")?;
     let status = Command::new(program)
+        .current_dir(cwd)
         .args(arguments)
         .arg(&path)
         .status()
@@ -50,6 +58,15 @@ mod tests {
         assert_eq!(clean_edited_text("\u{feff}hello\n"), "hello");
         assert_eq!(clean_edited_text("hello\n\n"), "hello\n");
         assert_eq!(clean_edited_text("hello\r\n"), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_uses_the_active_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("draft"), "from workspace").unwrap();
+        let text = edit_in(r#"sh -c 'cat draft > "$1"' _"#, "", workspace.path()).unwrap();
+        assert_eq!(text, "from workspace");
     }
 
     #[cfg(unix)]

@@ -11,6 +11,12 @@ const MAX_LINES: usize = 2_000;
 const MAX_BYTES: usize = 50 * 1024;
 static OUTPUT_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+pub(crate) enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 /// Incrementally tracks streaming output with bounded memory, keeping a
 /// decoded tail for display and streaming the full output to a file when it
 /// outgrows the display limits.
@@ -19,7 +25,7 @@ pub(crate) struct OutputAccumulator {
     max_bytes: usize,
     max_rolling_bytes: usize,
     data_dir: PathBuf,
-    decoder: Utf8Decoder,
+    decoders: [Utf8Decoder; 2],
     raw_chunks: Vec<Vec<u8>>,
     tail_text: String,
     tail_bytes: usize,
@@ -41,7 +47,7 @@ impl OutputAccumulator {
             max_bytes: MAX_BYTES,
             max_rolling_bytes: MAX_BYTES * 2,
             data_dir: data_dir.to_owned(),
-            decoder: Utf8Decoder::default(),
+            decoders: Default::default(),
             raw_chunks: Vec::new(),
             tail_text: String::new(),
             tail_bytes: 0,
@@ -57,12 +63,14 @@ impl OutputAccumulator {
         }
     }
 
-    pub(crate) fn append(&mut self, data: &[u8]) -> String {
+    pub(crate) fn append(&mut self, stream: OutputStream, data: &[u8]) -> String {
         if self.finished {
             return String::new();
         }
         self.total_raw_bytes += data.len();
-        let text = self.decoder.decode(data);
+        // A character can span reads on one pipe while the other pipe emits
+        // unrelated bytes. Merge only decoded text; keep the raw log verbatim.
+        let text = self.decoders[stream as usize].decode(data);
         self.append_decoded_text(&text);
         if self.temp_file.is_some() || self.temp_file_attempted || self.should_use_temp_file() {
             self.ensure_temp_file();
@@ -80,7 +88,7 @@ impl OutputAccumulator {
             return String::new();
         }
         self.finished = true;
-        let text = self.decoder.finish();
+        let text: String = self.decoders.iter_mut().map(Utf8Decoder::finish).collect();
         self.append_decoded_text(&text);
         if self.should_use_temp_file() {
             self.ensure_temp_file();
@@ -531,14 +539,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interleaved_pipes_do_not_corrupt_split_utf8_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = OutputAccumulator::new(dir.path());
+        assert_eq!(output.append(OutputStream::Stdout, b"a\xe2"), "a");
+        assert_eq!(output.append(OutputStream::Stderr, b"b\xc3"), "b");
+        assert_eq!(output.append(OutputStream::Stdout, b"\x82\xac"), "€");
+        assert_eq!(output.append(OutputStream::Stderr, b"\xa9"), "é");
+        assert_eq!(output.finish(), "");
+        assert_eq!(format_output(&output.snapshot(), ""), "ab€é");
+    }
+
+    #[test]
+    fn incomplete_sequences_are_flushed_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = OutputAccumulator::new(dir.path());
+        assert_eq!(output.append(OutputStream::Stdout, b"\xc3"), "");
+        assert_eq!(output.append(OutputStream::Stderr, b"\xa9"), "�");
+        assert_eq!(output.finish(), "�");
+        assert_eq!(format_output(&output.snapshot(), ""), "��");
+    }
+
+    #[test]
     fn terminated_long_line_reports_its_full_size_across_rolling_trims() {
         let dir = tempfile::tempdir().unwrap();
         let mut output = OutputAccumulator::new(dir.path());
-        output.append(b"header\n");
+        output.append(OutputStream::Stdout, b"header\n");
         for _ in 0..10 {
-            output.append(&vec![b'x'; MAX_BYTES]);
+            output.append(OutputStream::Stdout, &vec![b'x'; MAX_BYTES]);
         }
-        output.append(b"\n");
+        output.append(OutputStream::Stdout, b"\n");
         output.finish();
         let text = format_output(&output.snapshot(), "");
         assert!(text.contains("Showing last 50.0KB of line 2 (line is 500.0KB)"));
@@ -549,7 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut output = OutputAccumulator::new(dir.path());
         output.max_bytes = 8;
-        output.append("header\n012345678界\n\n\n".as_bytes());
+        output.append(OutputStream::Stdout, "header\n012345678界\n\n\n".as_bytes());
         output.finish();
         let text = format_output(&output.snapshot(), "");
         assert!(text.starts_with("678界\n\n[Showing last 6B of line 2 (line is 12B)"));

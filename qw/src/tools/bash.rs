@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use super::output::{OutputAccumulator, format_output};
+use super::output::{OutputAccumulator, OutputStream, format_output};
 use super::{Tool, ToolEnvironment, ToolResult};
 use crate::processes::{DetachToken, ProcessHub};
 use crate::providers::ToolCall;
@@ -252,8 +252,8 @@ fn run(
     loop {
         for _ in 0..STREAM_BATCH_SIZE {
             match receiver.try_recv() {
-                Ok(StreamMessage::Data(data)) => {
-                    let decoded = output.append(&data);
+                Ok(StreamMessage::Data(stream, data)) => {
+                    let decoded = output.append(stream, &data);
                     if !decoded.is_empty()
                         && let Some(on_output) = on_output.as_deref_mut()
                     {
@@ -311,11 +311,11 @@ fn run(
                 killed_at = Some(now);
                 terminate(&mut child);
             } else if let Some(detach) = detach
-                && detach.token.requested()
+                && let Some(slot) = detach.hub.detach_slot(detach.token)
             {
                 let snapshot = output.snapshot();
                 let current = format_output(&snapshot, "");
-                return match detach.hub.adopt(crate::processes::AdoptedProcess {
+                return match slot.adopt(crate::processes::AdoptedProcess {
                     owner: detach.owner.to_owned(),
                     command: command_text.to_owned(),
                     child,
@@ -357,8 +357,8 @@ fn run(
             std::thread::sleep(POLL_INTERVAL);
         } else {
             match receiver.recv_timeout(POLL_INTERVAL) {
-                Ok(StreamMessage::Data(data)) => {
-                    let decoded = output.append(&data);
+                Ok(StreamMessage::Data(stream, data)) => {
+                    let decoded = output.append(stream, &data);
                     if !decoded.is_empty()
                         && let Some(on_output) = on_output.as_deref_mut()
                     {
@@ -448,7 +448,7 @@ pub(crate) fn drain_expired(
 }
 
 pub(crate) enum StreamMessage {
-    Data(Vec<u8>),
+    Data(OutputStream, Vec<u8>),
     End,
 }
 
@@ -462,11 +462,11 @@ pub(crate) fn capture_streams(
     let (sender, receiver) = mpsc::sync_channel(STREAM_BATCH_SIZE);
     let mut stream_count = 0;
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, sender.clone())?;
+        spawn_reader(stdout, OutputStream::Stdout, sender.clone())?;
         stream_count += 1;
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, sender.clone())?;
+        spawn_reader(stderr, OutputStream::Stderr, sender.clone())?;
         stream_count += 1;
     }
     Ok((receiver, stream_count))
@@ -474,6 +474,7 @@ pub(crate) fn capture_streams(
 
 fn spawn_reader(
     mut stream: impl Read + Send + 'static,
+    source: OutputStream,
     sender: SyncSender<StreamMessage>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new().spawn(move || {
@@ -483,7 +484,7 @@ fn spawn_reader(
                 Ok(0) => break,
                 Ok(read) => {
                     if sender
-                        .send(StreamMessage::Data(buffer[..read].to_vec()))
+                        .send(StreamMessage::Data(source, buffer[..read].to_vec()))
                         .is_err()
                     {
                         return;

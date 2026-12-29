@@ -620,10 +620,8 @@ pub struct App {
     /// Where the current response's first tool entry starts, so streamed text,
     /// thinking, and completed items stay before tool calls queued mid-stream.
     stream_tool_floor: Option<usize>,
-    /// Tools that finished while their response was still streaming. Their
-    /// session entries wait for the response's text and thinking so the
-    /// persisted transcript keeps chat order.
-    pending_tool_saves: Vec<String>,
+    /// Completed tools waiting for streamed text or earlier parallel calls.
+    pending_tool_saves: HashSet<String>,
     cache_baseline: Option<CacheBaseline>,
     goal: Goal,
     goal_evaluation: Option<Receiver<GoalRun>>,
@@ -705,7 +703,7 @@ impl App {
             stream_text_index: None,
             stream_thinking_index: None,
             stream_tool_floor: None,
-            pending_tool_saves: Vec::new(),
+            pending_tool_saves: HashSet::new(),
             cache_baseline: None,
             goal: Goal::default(),
             goal_evaluation: None,
@@ -890,9 +888,9 @@ impl App {
                     self.follow_up_queue.clear();
                 }
             }
-            let assistant_replied = items
-                .iter()
-                .any(|item| matches!(item, ChatItem::Assistant(text) if !text.trim().is_empty()));
+            if !paused_for_compaction {
+                self.finish_goal_turn(&items);
+            }
             for item in items {
                 self.push_chat(item);
             }
@@ -911,12 +909,6 @@ impl App {
                 }
             } else {
                 self.maybe_compact();
-                if assistant_replied
-                    && self.goal.is_active()
-                    && self.goal_pending_continuation.is_none()
-                {
-                    self.goal_pending_eval = true;
-                }
             }
         }
         self.tick_live_tool();
@@ -1124,27 +1116,14 @@ impl App {
             .chain(queued)
             .collect::<HashSet<_>>();
         self.live_tools.clear();
-        // Providers may reuse call IDs in later rounds. Only the most recent
-        // occurrence of each active ID belongs to the interrupted batch.
-        let mut indices = running
-            .iter()
-            .filter_map(|id| self.tool_index(id))
-            .collect::<Vec<_>>();
-        indices.sort_unstable();
-        for index in indices {
-            let Some(tool) = self.chat.get(index).cloned() else {
-                continue;
-            };
-            let tool = mark_tool_aborted(tool);
-            if let Err(error) = self.session.append_message(tool.clone()) {
-                self.chat.push(ChatItem::Error {
-                    source: "session".into(),
-                    body: format!("Session save failed: {error:#}"),
-                    timing: Timing::new(0, 0),
-                });
+        for id in running {
+            if let Some(index) = self.tool_index(&id) {
+                let tool = mark_tool_aborted(self.chat[index].clone());
+                self.chat.replace_at(index, tool);
+                self.pending_tool_saves.insert(id);
             }
-            self.chat.replace_at(index, tool);
         }
+        self.flush_pending_tool_saves();
     }
 
     fn tool_index(&self, id: &str) -> Option<usize> {
@@ -1267,18 +1246,9 @@ impl App {
         if (was_running || was_queued)
             && let Some(index) = self.tool_index(id)
         {
-            if self.stream_tool_floor.is_some() {
-                if !self.pending_tool_saves.contains(id) {
-                    self.pending_tool_saves.push(id.clone());
-                }
-            } else if let Err(error) = self.session.append_message(item.clone()) {
-                self.chat.push(ChatItem::Error {
-                    source: "session".into(),
-                    body: format!("Session save failed: {error:#}"),
-                    timing: Timing::new(0, 0),
-                });
-            }
+            self.pending_tool_saves.insert(id.clone());
             self.chat.replace_at(index, item);
+            self.flush_pending_tool_saves();
             self.clear_selection();
             if self.chat_scroll.offset() == 0 {
                 self.chat_scroll.scroll_to_bottom();
@@ -1340,24 +1310,35 @@ impl App {
                 self.push_stream_item(item);
             }
         }
-        self.flush_pending_tool_saves();
         self.stream_tool_floor = None;
+        self.flush_pending_tool_saves();
     }
 
-    /// Persist tools that completed while their response was still streaming,
-    /// in chat order and after the response's streamed items.
+    /// Persist only the completed prefix of this batch, in transcript order.
+    /// Providers may reuse IDs in later rounds, so look up each ID from the end.
     fn flush_pending_tool_saves(&mut self) {
-        if self.pending_tool_saves.is_empty() {
+        if self.stream_tool_floor.is_some() || self.pending_tool_saves.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.pending_tool_saves);
-        let items = self
-            .chat
+        let first_unfinished = self
+            .live_tools
+            .keys()
+            .chain(&self.queued_tools)
+            .filter_map(|id| self.tool_index(id))
+            .min()
+            .unwrap_or(self.chat.len());
+        let mut ready = self
+            .pending_tool_saves
             .iter()
-            .filter(|item| matches!(item, ChatItem::ToolCall { id, .. } if pending.contains(id)))
-            .cloned()
+            .filter_map(|id| self.tool_index(id))
+            .filter(|&index| index < first_unfinished)
             .collect::<Vec<_>>();
-        for item in items {
+        ready.sort_unstable();
+        for index in ready {
+            let item = self.chat[index].clone();
+            if let ChatItem::ToolCall { id, .. } = &item {
+                self.pending_tool_saves.remove(id);
+            }
             if let Err(error) = self.session.append_message(item) {
                 self.chat.push(ChatItem::Error {
                     source: "session".into(),
@@ -1373,6 +1354,7 @@ impl App {
         if std::mem::take(&mut self.resume_after_compaction) {
             self.harness.cancel();
             self.restore_queued_drafts();
+            self.pause_interrupted_goal("compaction interrupted the turn");
         }
         self.status.state = SessionState::Done;
     }
@@ -3145,7 +3127,28 @@ impl App {
         }
     }
 
-    fn pause_goal_after_interrupt(&mut self) {
+    // A failed or empty turn has no summary to evaluate. Do not leave an
+    // apparently active goal idle, or accept a verdict from a previous turn.
+    fn finish_goal_turn(&mut self, items: &[ChatItem]) {
+        if !self.goal.is_active() || self.goal_pending_continuation.is_some() {
+            return;
+        }
+        if items
+            .iter()
+            .any(|item| matches!(item, ChatItem::Error { .. }))
+        {
+            self.pause_interrupted_goal("the model request failed");
+        } else if items
+            .iter()
+            .any(|item| matches!(item, ChatItem::Assistant(text) if !text.trim().is_empty()))
+        {
+            self.goal_pending_eval = true;
+        } else {
+            self.pause_interrupted_goal("the model returned no answer");
+        }
+    }
+
+    fn pause_interrupted_goal(&mut self, reason: &str) {
         if !self.goal.is_active() {
             return;
         }
@@ -3157,8 +3160,7 @@ impl App {
         self.push_chat(ChatItem::System {
             name: "goal".into(),
             params: "paused".into(),
-            body: "Goal paused because the run was interrupted. Use /goal resume to continue."
-                .into(),
+            body: format!("Goal paused because {reason}. Use /goal resume to continue."),
             timing: Timing::new(0, 0),
         });
     }
@@ -3440,10 +3442,22 @@ impl App {
         self.status.context_used = metrics.context_tokens;
         self.status.context_estimated = metrics.context_estimated;
         self.status.cost_usd = (self.status.cost_usd + metrics.cost_usd).max(0.0);
-        self.status.input_tokens += metrics.input_tokens;
-        self.status.output_tokens += metrics.output_tokens;
-        self.status.cache_read_tokens += metrics.cache_read_tokens;
-        self.status.cache_write_tokens += metrics.cache_write_tokens;
+        self.status.input_tokens = self
+            .status
+            .input_tokens
+            .saturating_add(metrics.input_tokens);
+        self.status.output_tokens = self
+            .status
+            .output_tokens
+            .saturating_add(metrics.output_tokens);
+        self.status.cache_read_tokens = self
+            .status
+            .cache_read_tokens
+            .saturating_add(metrics.cache_read_tokens);
+        self.status.cache_write_tokens = self
+            .status
+            .cache_write_tokens
+            .saturating_add(metrics.cache_write_tokens);
         if let Some(context) = self
             .current_model
             .as_ref()
@@ -3464,7 +3478,7 @@ impl App {
         let mut missed_cost = 0.0;
         if prompt_tokens > 0
             && let Some(previous) = self.cache_baseline
-            && (cache_read_last + cache_write_last > 0 || previous.reported)
+            && (cache_read_last > 0 || cache_write_last > 0 || previous.reported)
         {
             let missed = previous
                 .prompt_tokens
@@ -3477,13 +3491,17 @@ impl App {
                         * (model.input_cost - model.cache_read_cost).max(0.0)
                         / 1_000_000.0;
                 }
-                self.status.cache_missed_tokens += missed_tokens;
+                self.status.cache_missed_tokens = self
+                    .status
+                    .cache_missed_tokens
+                    .saturating_add(missed_tokens);
                 self.status.cache_missed_cost += missed_cost;
             }
         }
         self.cache_baseline = (prompt_tokens > 0).then_some(CacheBaseline {
             prompt_tokens,
-            reported: cache_read_last + cache_write_last > 0
+            reported: cache_read_last > 0
+                || cache_write_last > 0
                 || self
                     .cache_baseline
                     .is_some_and(|baseline| baseline.reported),
@@ -4384,6 +4402,12 @@ impl App {
         self.branch_view = Some(view);
     }
 
+    fn is_active_session(&self, info: &SessionInfo) -> bool {
+        // An explicit --session path can use a symlink or `..` whereas the
+        // picker lists the same session under its storage path.
+        info.id == self.session.id() || Some(info.path.as_path()) == self.session.file()
+    }
+
     fn handle_session_key(&mut self, key: KeyEvent) {
         let cwd = self.session.cwd().to_owned();
         let custom = self.session.custom_session_dir().map(Path::to_owned);
@@ -4502,7 +4526,7 @@ impl App {
                 if let Some(info) = view.selected().cloned() {
                     if info.archived {
                         view.message = Some("Archived sessions cannot be renamed.".into());
-                    } else if Some(info.path.as_path()) == self.session.file() {
+                    } else if self.is_active_session(&info) {
                         view.message = Some("Cannot rename the active session.".into());
                     } else {
                         view.input = Some(info.name.unwrap_or_default());
@@ -4517,7 +4541,7 @@ impl App {
                         view.message = Some(
                             "Permanently delete archive? y=yes | any other key cancels".into(),
                         );
-                    } else if Some(info.path.as_path()) == self.session.file() {
+                    } else if self.is_active_session(&info) {
                         view.message = Some("Cannot archive the active session.".into());
                     } else {
                         let message = match session::archive(&info, &data_dir) {
@@ -4871,7 +4895,7 @@ impl App {
         self.commit_partial_stream(&[]);
         self.tps.start_message();
         self.restore_queued_drafts();
-        self.pause_goal_after_interrupt();
+        self.pause_interrupted_goal("the run was interrupted");
         self.abort_live_tools();
         self.push_chat(ChatItem::Error {
             source: "aborted".into(),
@@ -4887,11 +4911,12 @@ impl App {
             self.editor.clear();
         } else if self.harness.is_running() {
             self.interrupt_run();
-        } else if self.goal_evaluation.is_some() {
-            self.pause_goal_after_interrupt();
-            self.clear_evaluating_state();
         } else if self.compaction.is_some() {
             self.stop_compaction();
+            self.pause_interrupted_goal("compaction was cancelled");
+        } else if self.goal_evaluation.is_some() {
+            self.pause_interrupted_goal("the run was interrupted");
+            self.clear_evaluating_state();
         } else {
             self.should_quit = true;
         }
@@ -5354,6 +5379,9 @@ impl App {
             subagents: Some(self.subagents.clone()),
             force_compaction_tokens,
         });
+        if !self.harness.is_running() {
+            self.finish_goal_turn(&responses);
+        }
         for response in responses {
             self.push_chat(response);
         }
@@ -7355,6 +7383,37 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_resume_in_chat_order_even_with_reused_ids() {
+        for interrupt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, updates) = shared_update_app();
+            app.install_session(SessionManager::new(dir.path(), Some(dir.path()), true));
+            app.push_chat(ChatItem::User("run tools".into()));
+            app.push_chat(bash_item("b", "{}", "previous round", 5));
+            let first = bash_item("a", "{}", "", 0);
+            let second = bash_item("b", "{}", "", 0);
+            updates.lock().unwrap().extend([
+                StreamUpdate::ToolQueued(first.clone()),
+                StreamUpdate::ToolStart(first),
+                StreamUpdate::ToolQueued(second.clone()),
+                StreamUpdate::ToolStart(second),
+                StreamUpdate::ToolComplete(bash_item("b", "{}", "second", 5)),
+                StreamUpdate::Item(ChatItem::Assistant("checking".into())),
+                StreamUpdate::Usage(8),
+            ]);
+            app.poll_harness();
+            if interrupt {
+                app.interrupt_run();
+            } else {
+                app.complete_live_tool(bash_item("a", "{}", "first", 10));
+            }
+            let saved =
+                SessionManager::open(app.session.file().unwrap(), Some(dir.path())).unwrap();
+            assert_eq!(saved.chat_items(), app.chat.to_vec());
+        }
+    }
+
+    #[test]
     fn streamed_text_after_a_tool_preview_stays_before_it() {
         let (mut app, updates) = shared_update_app();
         updates.lock().unwrap().extend([
@@ -8203,6 +8262,29 @@ mod tests {
         run_command(&mut app, "export");
         let exports = std::fs::read_dir(data.join("exports")).unwrap().count();
         assert_eq!(exports, 1);
+    }
+
+    #[test]
+    fn picker_protects_active_session_opened_by_an_alternate_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let mut saved = SessionManager::new(dir.path(), Some(&store), true);
+        saved
+            .append_message(ChatItem::User("keep me".into()))
+            .unwrap();
+        let file = saved.file().unwrap();
+        let alias = store.join("../store").join(file.file_name().unwrap());
+        let mut app = App::new("qw".into());
+        app.provider_data_dir = dir.path().to_owned();
+        app.install_session(SessionManager::open(&alias, Some(&store)).unwrap());
+        app.open_session_picker(false);
+        for action in ['e', 'd'] {
+            app.handle_event(key(KeyCode::Char(action), KeyModifiers::NONE));
+            let view = app.session_view.as_ref().unwrap();
+            assert!(view.message.as_deref().unwrap().contains("active session"));
+            assert!(view.input.is_none());
+            assert!(file.exists());
+        }
     }
 
     #[test]
@@ -10016,6 +10098,35 @@ for line in sys.stdin:
         assert!(app.goal_pending_eval);
         assert_eq!(app.status.cost_usd, 0.25);
         assert_eq!(app.session.total_cost(), 0.25);
+    }
+
+    #[test]
+    fn failed_goal_turns_pause_and_discard_old_verdicts() {
+        let mut app = App::with_harness("qw".into(), Box::new(RetryHarness::new(true)));
+        app.set_goal("fix it");
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+        app.resume_goal();
+        assert!(app.goal_pending_eval);
+
+        let (sender, receiver) = mpsc::channel();
+        app.goal_evaluation = Some(receiver);
+        app.harness = Box::new(AsyncHarness {
+            pending: Some(vec![ChatItem::Error {
+                source: "provider".into(),
+                body: "failed".into(),
+                timing: Timing::new(0, 0),
+            }]),
+            running: false,
+        });
+        app.dispatch_prompt("new attempt");
+        sender
+            .send(evaluation_runner(&app, true, "old turn"))
+            .unwrap();
+        app.poll_harness();
+        app.poll_goal();
+        assert_eq!(app.goal.status(), goal::GoalStatus::Paused);
+        assert!(!app.goal_pending_eval);
+        assert!(app.goal_evaluation.is_none());
     }
 
     #[test]

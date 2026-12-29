@@ -125,7 +125,8 @@ impl TransportConfig {
                     format!("{command} {}", args.join(" "))
                 }
             }
-            Self::Http { url, .. } => url.clone(),
+            // Query parameters can carry API keys. Keep them out of the status UI.
+            Self::Http { url, .. } => url.split('?').next().unwrap_or_default().to_owned(),
         }
     }
 
@@ -441,7 +442,11 @@ fn validate_server(
         merge_tool_descriptions(&mut tool_overrides, value, name)?;
     }
 
-    let kind = object.get("type").and_then(Value::as_str);
+    let kind = match object.get("type") {
+        None => None,
+        Some(Value::String(kind)) => Some(kind.as_str()),
+        Some(_) => return Err(format!("server \"{name}\": type must be a string")),
+    };
     if kind == Some("sse") {
         return Err(format!(
             "server \"{name}\": legacy SSE transport is not supported; use the streamable HTTP URL"
@@ -457,6 +462,11 @@ fn validate_server(
 
     let url = object.get("url");
     let command = object.get("command");
+    if url.is_some() && command.is_some() {
+        return Err(format!(
+            "server \"{name}\": specify only one of command or url"
+        ));
+    }
     let transport = if let Some(Value::String(url)) = url
         && matches!(kind, None | Some("http") | Some("streamable-http"))
     {
@@ -501,7 +511,7 @@ fn validate_server(
     } else if let Some(Value::String(command)) = command
         && matches!(kind, None | Some("stdio"))
     {
-        if command.is_empty() {
+        if command.trim().is_empty() {
             return Err(format!("server \"{name}\": command must not be empty"));
         }
         let args = match object.get("args") {
@@ -657,7 +667,10 @@ fn parse_oauth(value: &Value, name: &str) -> std::result::Result<OAuthConfig, St
     })
 }
 
-fn is_https_or_loopback(value: &str) -> bool {
+pub(super) fn is_https_or_loopback(value: &str) -> bool {
+    if !valid_http_url(value) {
+        return false;
+    }
     let Ok(url) = url::Url::parse(value) else {
         return false;
     };
@@ -903,11 +916,20 @@ pub fn is_valid_server_name(name: &str) -> bool {
         })
 }
 
-fn valid_http_url(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && url
-            .chars()
-            .all(|character| !character.is_whitespace() && !character.is_control())
+fn valid_http_url(value: &str) -> bool {
+    let Some((_, authority)) = value.split_once("://") else {
+        return false;
+    };
+    !authority.starts_with('/')
+        && !value.contains('\\')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -1656,11 +1678,11 @@ fn execute_config_command(command: &str) -> std::result::Result<String, String> 
         .output()
         .map_err(|error| format!("failed to run config command: {error}"))?;
     if !output.status.success() {
-        return Err(format!("config command failed: {command}"));
+        return Err(format!("config command failed ({})", output.status));
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if text.is_empty() {
-        Err(format!("config command produced no output: {command}"))
+        Err("config command produced no output".to_owned())
     } else {
         Ok(text)
     }
@@ -2028,6 +2050,39 @@ mod tests {
         assert_eq!(
             resolve_config_value("!printf 'token'", &BTreeMap::new()).unwrap(),
             "token"
+        );
+    }
+
+    #[test]
+    fn config_command_errors_do_not_echo_secrets() {
+        for command in ["!false private-token", "!true private-token"] {
+            let error = resolve_config_value(command, &BTreeMap::new()).unwrap_err();
+            assert!(!error.contains("private-token"));
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_transports_and_invalid_urls_and_hides_query_secrets() {
+        let directory = tempdir().unwrap();
+        let data = directory.path();
+        write(
+            &user_config_path(data),
+            r#"{"mcpServers":{
+                "ambiguous":{"url":false,"command":"unexpected"},
+                "bad-type":{"type":42,"command":"unexpected"},
+                "missing-host":{"url":"https://"},
+                "bad-port":{"url":"https://example.com:99999"},
+                "userinfo":{"url":"https://user:private-token@example.com"},
+                "ok":{"url":"https://example.com/mcp?key=private-token"}
+            }}"#,
+        );
+        let loaded = load_config(data, data);
+        assert_eq!(loaded.errors.len(), 5);
+        assert!(!loaded.errors.join(" ").contains("private-token"));
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(
+            loaded.servers[0].transport.describe(),
+            "https://example.com/mcp"
         );
     }
 

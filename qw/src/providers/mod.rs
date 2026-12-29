@@ -470,6 +470,9 @@ pub struct ToolCallProgress {
 #[derive(Debug, Default)]
 struct ToolCallBuilder {
     id: String,
+    // Responses output item IDs are not call IDs. Only use one as a fallback
+    // if the entire response ends without supplying the real call_id.
+    item_id: String,
     name: String,
     arguments: String,
     complete_reported: bool,
@@ -498,7 +501,9 @@ fn tool_event(index: usize, builder: &mut ToolCallBuilder) -> Option<StreamEvent
     if builder.complete_reported {
         return None;
     }
-    if arguments_complete(&builder.arguments) {
+    // Never dispatch against a provisional ID: a later delta can supply the
+    // real one and make the same call look like a new request at turn end.
+    if !builder.id.is_empty() && arguments_complete(&builder.arguments) {
         builder.complete_reported = true;
         Some(StreamEvent::ToolCallComplete(snapshot))
     } else {
@@ -670,7 +675,7 @@ pub fn complete_with_options(
 
 fn parse_completion(api: &str, value: &serde_json::Value) -> Result<Completion> {
     check_stream_error(value)?;
-    let tool_calls = parse_tool_calls(api, value);
+    let mut tool_calls = parse_tool_calls(api, value);
     let incomplete = match api {
         "chat-completions" => {
             chat_finish_reason(&value["choices"][0])?.filter(|reason| *reason == "length")
@@ -697,6 +702,12 @@ fn parse_completion(api: &str, value: &serde_json::Value) -> Result<Completion> 
             "provider stopped with {reason} during tool calls"
         );
     }
+    for (index, call) in tool_calls.iter_mut().enumerate() {
+        if call.id.is_empty() {
+            call.id = format!("qw_call_{index}");
+        }
+    }
+    validate_tool_calls(&tool_calls)?;
     let mut text = parse_response_value(api, value)?;
     let thinking = parse_thinking(api, value);
     let thinking_signature = parse_thinking_signature(api, value);
@@ -834,6 +845,35 @@ pub fn complete_streaming_with_options(
     }
 }
 
+// Some gateways ignore stream=true or return a JSON error with HTTP 200.
+// Peek before starting SSE parsing so those errors aren't lost as empty streams.
+fn json_stream_fallback(
+    reader: &mut impl BufRead,
+    api: &str,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Result<Option<Completion>> {
+    loop {
+        let bytes = reader.fill_buf().context("failed to read stream")?;
+        let spaces = bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if spaces == 0 {
+            if bytes.first() != Some(&b'{') {
+                return Ok(None);
+            }
+            break;
+        }
+        reader.consume(spaces);
+    }
+    let value = serde_json::from_reader(reader).context("provider returned invalid JSON")?;
+    let completion = parse_completion(api, &value)?;
+    if !completion.thinking.is_empty() {
+        on_event(StreamEvent::Thinking(completion.thinking.clone()));
+    }
+    if !completion.text.is_empty() {
+        on_event(StreamEvent::Text(completion.text.clone()));
+    }
+    Ok(Some(completion))
+}
+
 // A malformed delta can change the meaning of a tool call even if the remaining
 // arguments are valid JSON. Never skip it and return a successful completion.
 // SSE allows JSON to span multiple data lines separated by newlines.
@@ -868,9 +908,11 @@ fn stream_chat_completions(
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
+    if let Some(completion) = json_stream_fallback(&mut reader, "chat-completions", &mut on_event)?
+    {
+        return Ok(completion);
+    }
     let mut line = String::new();
-    let mut raw = String::new();
-    let mut saw_data = false;
     let mut saw_terminal = false;
     let mut hit_length_limit = false;
     let mut text = String::new();
@@ -890,12 +932,8 @@ fn stream_chat_completions(
         }
         let trimmed = line.trim_end();
         let Some(data) = trimmed.strip_prefix("data:").map(str::trim_start) else {
-            if !saw_data {
-                raw.push_str(&line);
-            }
             continue;
         };
-        saw_data = true;
         if data == "[DONE]" {
             saw_terminal = true;
             break;
@@ -989,13 +1027,6 @@ fn stream_chat_completions(
                 }
             }
         }
-    }
-    if !saw_data && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-        let completion = parse_completion("chat-completions", &value)?;
-        if !completion.text.is_empty() {
-            on_event(StreamEvent::Text(completion.text.clone()));
-        }
-        return Ok(completion);
     }
     anyhow::ensure!(
         saw_terminal,
@@ -1898,6 +1929,9 @@ fn stream_messages(
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
+    if let Some(completion) = json_stream_fallback(&mut reader, "messages", &mut on_event)? {
+        return Ok(completion);
+    }
     let mut line = String::new();
     let mut saw_message_stop = false;
     let mut incomplete_reason = None;
@@ -1929,6 +1963,7 @@ fn stream_messages(
             "message_start" => {
                 let usage_value = &event["message"]["usage"];
                 usage.input_tokens = usage_value["input_tokens"].as_u64().unwrap_or(0);
+                usage.output_tokens = usage_value["output_tokens"].as_u64().unwrap_or(0);
                 usage.cache_read_tokens =
                     usage_value["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 usage.cache_write_tokens = usage_value["cache_creation_input_tokens"]
@@ -1940,10 +1975,17 @@ fn stream_messages(
                 let block = &event["content_block"];
                 match block["type"].as_str().unwrap_or_default() {
                     "tool_use" => {
+                        // The native API starts with an empty placeholder and
+                        // streams partial_json. Gateways may instead send the
+                        // entire input object here without any deltas.
+                        let arguments = match block["input"].as_object() {
+                            Some(input) if !input.is_empty() => block["input"].to_string(),
+                            _ => String::new(),
+                        };
                         let mut builder = ToolCallBuilder {
                             id: block["id"].as_str().unwrap_or_default().to_owned(),
                             name: block["name"].as_str().unwrap_or_default().to_owned(),
-                            arguments: String::new(),
+                            arguments,
                             ..ToolCallBuilder::default()
                         };
                         let event = tool_event(index, &mut builder);
@@ -2018,7 +2060,9 @@ fn stream_messages(
                 }
             }
             "message_delta" => {
-                usage.output_tokens = event["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                if let Some(output_tokens) = event["usage"]["output_tokens"].as_u64() {
+                    usage.output_tokens = output_tokens;
+                }
                 if let Some(reason) = message_stop_reason(&event["delta"])? {
                     incomplete_reason = Some(reason.to_owned());
                 }
@@ -2044,8 +2088,8 @@ fn merge_response_call(builder: &mut ToolCallBuilder, item: &serde_json::Value) 
     // call_id links the tool result; id only identifies the output item.
     if let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) {
         builder.id = id.to_owned();
-    } else if builder.id.is_empty() {
-        builder.id = item["id"].as_str().unwrap_or_default().to_owned();
+    } else if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
+        builder.item_id = id.to_owned();
     }
     if let Some(name) = item["name"].as_str().filter(|name| !name.is_empty()) {
         builder.name = name.to_owned();
@@ -2060,6 +2104,9 @@ fn stream_responses(
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
+    if let Some(completion) = json_stream_fallback(&mut reader, "responses", &mut on_event)? {
+        return Ok(completion);
+    }
     let mut line = String::new();
     let mut completed = false;
     let mut text = String::new();
@@ -2228,6 +2275,10 @@ fn stream_generate_content(
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<Completion> {
     let mut reader = BufReader::new(reader);
+    if let Some(completion) = json_stream_fallback(&mut reader, "generate-content", &mut on_event)?
+    {
+        return Ok(completion);
+    }
     let mut line = String::new();
     let mut incomplete_reason = None;
     let mut text = String::new();
@@ -2272,7 +2323,13 @@ fn stream_generate_content(
                     ) {
                         let index = tools.len();
                         let mut builder = ToolCallBuilder {
-                            id: call.id,
+                            // Gemini sends the whole call in one part: an omitted
+                            // ID here is final, not a pending delta.
+                            id: if call.id.is_empty() {
+                                format!("qw_call_{index}")
+                            } else {
+                                call.id
+                            },
                             name: call.name,
                             arguments: call.arguments,
                             ..ToolCallBuilder::default()
@@ -2309,6 +2366,21 @@ fn stream_generate_content(
     finish_stream_completion(text, thinking, signatures.encode(), usage, tools)
 }
 
+// Results are matched and replayed by call ID. Ambiguous IDs would alias
+// two different calls to one tool result.
+fn validate_tool_calls(calls: &[ToolCall]) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for call in calls {
+        anyhow::ensure!(!call.name.trim().is_empty(), "provider omitted tool name");
+        anyhow::ensure!(
+            ids.insert(&call.id),
+            "provider repeated tool call ID {}",
+            call.id
+        );
+    }
+    Ok(())
+}
+
 fn finish_stream_completion(
     mut text: String,
     thinking: String,
@@ -2318,14 +2390,15 @@ fn finish_stream_completion(
 ) -> Result<Completion> {
     let tool_calls = tools
         .into_iter()
-        .filter(|(_, tool)| !tool.name.is_empty())
         .map(|(index, tool)| ToolCall {
             // Some endpoints omit IDs. A per-round key keeps parallel tool
             // output and completion events associated with the correct call.
-            id: if tool.id.is_empty() {
-                format!("qw_call_{index}")
-            } else {
+            id: if !tool.id.is_empty() {
                 tool.id
+            } else if !tool.item_id.is_empty() {
+                tool.item_id
+            } else {
+                format!("qw_call_{index}")
             },
             name: tool.name,
             arguments: if tool.arguments.is_empty() {
@@ -2335,6 +2408,7 @@ fn finish_stream_completion(
             },
         })
         .collect::<Vec<_>>();
+    validate_tool_calls(&tool_calls)?;
     if text.trim().is_empty() && tool_calls.is_empty() && !thinking.trim().is_empty() {
         text = thinking.clone();
     }
@@ -4055,6 +4129,70 @@ mod tests {
     }
 
     #[test]
+    fn native_streams_preserve_json_errors_and_non_sse_responses() {
+        let error = b"\n  {\n\"error\": {\"message\": \"quota exceeded\"}}";
+        for result in [
+            stream_messages(&error[..], |_| {}),
+            stream_generate_content(&error[..], |_| {}),
+            stream_responses(&error[..], |_| {}),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("quota exceeded"));
+        }
+        let response = r#"{"output_text":"hello","usage":{"output_tokens":2}}"#;
+        let mut events = Vec::new();
+        let completion = stream_responses(response.as_bytes(), |e| events.push(e)).unwrap();
+        assert_eq!(events, [StreamEvent::Text("hello".into())]);
+        assert_eq!(completion.usage.output_tokens, 2);
+    }
+
+    #[test]
+    fn messages_stream_preserves_inline_input_and_usage_across_deltas() {
+        let stream = sse_data(&[
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"read","input":{"path":"a"}}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_delta","usage":{"output_tokens":17}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let completion = stream_messages(stream.as_bytes(), |_| {}).unwrap();
+        assert_eq!(completion.tool_calls[0].arguments, r#"{"path":"a"}"#);
+        assert_eq!(completion.usage.output_tokens, 17);
+    }
+
+    #[test]
+    fn chat_stream_waits_for_late_call_id_before_dispatch() {
+        let stream = sse_data(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1"}]}}]}"#,
+            "[DONE]",
+        ]);
+        let mut dispatched = Vec::new();
+        let completion = stream_chat_completions(stream.as_bytes(), |event| {
+            if let StreamEvent::ToolCallComplete(call) = event {
+                dispatched.push(call.id);
+            }
+        })
+        .unwrap();
+        assert_eq!(dispatched, ["call_1"]);
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+    }
+
+    #[test]
+    fn tool_call_ids_are_unambiguous_even_on_json_fallback() {
+        let response = r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"read"}},{"function":{"name":"list"}}]}}]}"#;
+        let calls = stream_chat_completions(response.as_bytes(), |_| {})
+            .unwrap()
+            .tool_calls;
+        assert_ne!(calls[0].id, calls[1].id);
+        let stream = sse_data(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"read"}},{"id":"dup","function":{"name":"list"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let error = stream_chat_completions(stream.as_bytes(), |_| {}).unwrap_err();
+        assert!(error.to_string().contains("repeated tool call ID"));
+    }
+
+    #[test]
     fn chat_stream_preserves_the_non_sse_json_fallback() {
         let response = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
         let completion = stream_chat_completions(response.as_bytes(), |_| {}).unwrap();
@@ -4173,9 +4311,15 @@ mod tests {
             r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","arguments":""}}"#,
             r#"{"type":"response.completed","response":{}}"#,
         ]);
-        let calls = stream_responses(stream.as_bytes(), |_| {})
-            .unwrap()
-            .tool_calls;
+        let mut dispatched = Vec::new();
+        let calls = stream_responses(stream.as_bytes(), |event| {
+            if let StreamEvent::ToolCallComplete(call) = event {
+                dispatched.push(call.id);
+            }
+        })
+        .unwrap()
+        .tool_calls;
+        assert_eq!(dispatched, ["call_1"]);
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].arguments, r#"{"path":"a"}"#);
     }

@@ -524,7 +524,7 @@ impl Harness for LiveHarness {
                     thinking_level: &thinking_level,
                     conversation: &messages,
                 };
-                let (streamed, dispatched) = std::thread::scope(|scope| {
+                let streamed = std::thread::scope(|scope| {
                     let mut dispatch_end = DispatchEnd {
                         sender: dispatch_tx.clone(),
                         sent: false,
@@ -564,7 +564,11 @@ impl Harness for LiveHarness {
                             &thinking_level,
                         ),
                         |event| streamed_tools.observe(event, &sender, &dispatch_tx),
-                    );
+                    )
+                    .and_then(|completion| {
+                        streamed_tools.validate_dispatched(&completion.tool_calls)?;
+                        Ok(completion)
+                    });
                     if let Ok(completion) = &stream {
                         last_usage = completion.usage;
                         let estimated = !last_usage.has_context();
@@ -604,11 +608,19 @@ impl Harness for LiveHarness {
                     }
                     dispatch_end.finish();
                     drop(dispatch_tx);
-                    let dispatched = dispatcher.join().unwrap_or_default();
-                    (stream, dispatched)
+                    let dispatched = dispatcher.join();
+                    stream.and_then(|completion| {
+                        let dispatched = dispatched
+                            .map_err(|_| anyhow::anyhow!("tool dispatcher ended unexpectedly"))?;
+                        anyhow::ensure!(
+                            dispatched.len() == completion.tool_calls.len(),
+                            "tool dispatcher did not return all results"
+                        );
+                        Ok((completion, dispatched))
+                    })
                 });
                 match streamed {
-                    Ok(completion) => {
+                    Ok((completion, dispatched)) => {
                         if worker_cancellation.load(Ordering::Relaxed) {
                             return;
                         }
@@ -1307,6 +1319,30 @@ impl StreamedTools {
         let _ = dispatch.send(ToolDispatch::Call(call));
     }
 
+    /// A final snapshot may fill in missing calls, but it must not silently
+    /// replace one that has already run or attach its result to a new command.
+    fn validate_dispatched(&self, calls: &[providers::ToolCall]) -> anyhow::Result<()> {
+        for index in &self.order[..self.dispatched] {
+            let sent = &self.snapshots[index];
+            let matches = calls.iter().any(|call| {
+                call.id == sent.id
+                    && call.name == sent.name
+                    && (call.arguments == sent.arguments
+                        || matches!(
+                            (serde_json::from_str::<serde_json::Value>(&call.arguments),
+                             serde_json::from_str::<serde_json::Value>(&sent.arguments)),
+                            (Ok(a), Ok(b)) if a == b
+                        ))
+            });
+            anyhow::ensure!(
+                matches,
+                "provider changed an already dispatched tool call: {}",
+                sent.id
+            );
+        }
+        Ok(())
+    }
+
     /// Dispatch calls the provider only reported in its final snapshot, or
     /// whose arguments never formed a complete JSON value while streaming.
     fn dispatch_remaining(
@@ -1782,6 +1818,40 @@ mod tests {
             ids.push(call.id);
         }
         assert_eq!(ids, ["call_1", "call_0"]);
+    }
+
+    #[test]
+    fn final_snapshot_cannot_replace_a_dispatched_command() {
+        let (sender, _receiver) = mpsc::channel();
+        let (dispatch, dispatch_rx) = mpsc::channel();
+        let mut streamed = StreamedTools::default();
+        streamed.observe(
+            providers::StreamEvent::ToolCallComplete(providers::ToolCallProgress {
+                index: 0,
+                id: "call".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"first"}"#.into(),
+            }),
+            &sender,
+            &dispatch,
+        );
+        let ToolDispatch::Call(mut call) = dispatch_rx.try_recv().unwrap() else {
+            panic!("expected a dispatched tool");
+        };
+        assert!(streamed.validate_dispatched(&[]).is_err());
+        call.arguments = r#"{ "command": "first" }"#.into();
+        streamed
+            .validate_dispatched(std::slice::from_ref(&call))
+            .unwrap();
+        call.id = "other".into();
+        assert!(
+            streamed
+                .validate_dispatched(std::slice::from_ref(&call))
+                .is_err()
+        );
+        call.id = "call".into();
+        call.arguments = r#"{"command":"second"}"#.into();
+        assert!(streamed.validate_dispatched(&[call]).is_err());
     }
 
     fn test_model() -> ModelChoice {

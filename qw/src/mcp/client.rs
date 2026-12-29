@@ -1410,6 +1410,12 @@ impl HttpTransport {
         for (name, value) in headers {
             let resolved = resolve_config_value(value, &empty)
                 .map_err(|error| anyhow!("header {name}: {error}"))?;
+            if resolved
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                bail!("invalid control character in MCP header {name}");
+            }
             resolved_headers.push((name.clone(), resolved));
         }
         Ok(Self {
@@ -1422,7 +1428,7 @@ impl HttpTransport {
             server_name: server.name.clone(),
             auth_provider: auth_provider.clone(),
             oauth: server.transport.oauth_settings(),
-            agent: ureq::AgentBuilder::new().build(),
+            agent: super::http_agent(),
         })
     }
 
@@ -1476,11 +1482,14 @@ impl HttpTransport {
         });
         let mut refreshed = false;
         loop {
-            if let Some(provider) = &self.auth_provider {
-                let _ = provider;
-            }
             let request = self.build_request(timeout, extra_headers, token.as_deref())?;
             match request.send_string(body) {
+                Ok(response) if (300..400).contains(&response.status()) => {
+                    return Err(AttemptError::fatal(anyhow!(
+                        "MCP HTTP redirect refused (status {}); configure the final server URL",
+                        response.status()
+                    )));
+                }
                 Ok(response) => return Ok(response),
                 Err(ureq::Error::Status(status, response)) => {
                     let www_authenticate = response.header("www-authenticate").map(str::to_owned);
@@ -1553,7 +1562,8 @@ impl HttpTransport {
                 }
                 Err(ureq::Error::Transport(error)) => {
                     return Err(AttemptError::retryable(anyhow!(
-                        "MCP HTTP request failed: {error}"
+                        "MCP HTTP request failed: {:?}",
+                        error.kind()
                     )));
                 }
             }
@@ -1807,6 +1817,44 @@ fn truncate_error_body(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_redirects_do_not_forward_configured_credentials() {
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = json!({"mcpServers": {"test": {
+            "url": format!("http://{}/mcp?key=private-token", listener.local_addr().unwrap()),
+            "headers": {"X-Api-Key": "private-token"}
+        }}});
+        std::fs::write(dir.path().join("mcp.json"), config.to_string()).unwrap();
+        let server = crate::mcp::find_server(dir.path(), dir.path(), "test").unwrap();
+        let mut transport = HttpTransport::new(&server, dir.path()).unwrap();
+        let address = target.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut body = [0; 2];
+            reader.read_exact(&mut body).unwrap();
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{address}/other\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let error = transport
+            .post_message(&json!({}), Duration::from_secs(2))
+            .unwrap_err();
+        worker.join().unwrap();
+        assert!(error.to_string().contains("redirect refused"));
+        assert!(!error.to_string().contains("private-token"));
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn tool_pagination_rejects_incomplete_catalogs() {

@@ -76,7 +76,7 @@ struct Renderer<'a> {
     spans: Vec<Piece>,
     style: Style,
     style_stack: Vec<Style>,
-    active_link: Option<String>,
+    link_stack: Vec<String>,
     prefix: String,
     continuation_prefix: String,
     prefix_style: Style,
@@ -97,7 +97,7 @@ impl<'a> Renderer<'a> {
             spans: Vec::new(),
             style: Style::default(),
             style_stack: Vec::new(),
-            active_link: None,
+            link_stack: Vec::new(),
             prefix: String::new(),
             continuation_prefix: String::new(),
             prefix_style: Style::default(),
@@ -263,7 +263,7 @@ impl<'a> Renderer<'a> {
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                 let style = self.style.fg(self.theme.accent);
                 self.push_style(style.add_modifier(Modifier::UNDERLINED));
-                self.active_link = Some(dest_url.to_string());
+                self.link_stack.push(dest_url.to_string());
             }
             _ => {}
         }
@@ -318,13 +318,10 @@ impl<'a> Renderer<'a> {
                     self.blank();
                 }
             }
-            TagEnd::Strong
-            | TagEnd::Emphasis
-            | TagEnd::Strikethrough
-            | TagEnd::Link
-            | TagEnd::Image => {
+            TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough => self.pop_style(),
+            TagEnd::Link | TagEnd::Image => {
                 self.pop_style();
-                self.active_link = None;
+                self.link_stack.pop();
             }
             _ => {}
         }
@@ -333,7 +330,7 @@ impl<'a> Renderer<'a> {
     fn text(&mut self, text: &str) {
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
-            if self.active_link.is_some() {
+            if !self.link_stack.is_empty() {
                 self.span(part, self.style);
             } else {
                 self.prose(part);
@@ -362,7 +359,7 @@ impl<'a> Renderer<'a> {
 
     fn span(&mut self, text: impl Into<String>, style: Style) {
         let text = text.into();
-        let link = self.active_link.clone();
+        let link = self.link_stack.last().cloned();
         self.push_piece(Span::styled(text, style), link);
     }
 
@@ -854,6 +851,20 @@ second",
         assert_eq!(line.links[0].url, "https://example.com/docs");
         assert_eq!(line.links[0].start, 0);
         assert_eq!(line.links[0].end, 4);
+    }
+
+    #[test]
+    fn formatted_link_labels_keep_their_destination_after_nested_markup() {
+        let (_, lines) =
+            rendered("[**bold** and *italic* then https://other.test](https://example.com) after");
+        assert_eq!(
+            lines[0].links,
+            [LinkSpan {
+                start: 0,
+                end: "bold and italic then https://other.test".len(),
+                url: "https://example.com".into(),
+            }]
+        );
     }
 
     #[test]

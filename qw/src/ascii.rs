@@ -34,7 +34,7 @@ pub(crate) fn image_lines(
     FORCE_COLORS.call_once(|| colored::control::set_override(true));
     let target_size =
         NonZeroU32::new(u32::from(width.saturating_sub(2))).unwrap_or(NonZeroU32::MIN);
-    let image = if image.width() / target_size.get() > image.height() {
+    let image = if image.width() / target_size > image.height() {
         image.thumbnail(target_size.get(), 1)
     } else {
         image

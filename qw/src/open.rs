@@ -36,5 +36,11 @@ pub fn url(url: &str) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let _ = command.spawn();
+    // Reap short-lived launchers without waiting on the UI thread. Dropping
+    // Child alone would leave a zombie for every opened link on Unix.
+    let _ = std::thread::Builder::new()
+        .name("qw-open".into())
+        .spawn(move || {
+            let _ = command.status();
+        });
 }

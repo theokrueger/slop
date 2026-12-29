@@ -19,7 +19,7 @@ use crate::tools::bash::{
     STREAM_BATCH_SIZE, StreamMessage, Timeout, capture_streams, drain_expired, exit_status_code,
     kill_process_tree, resolve_timeout, shell_command, terminate_and_wait,
 };
-use crate::tools::output::{OutputAccumulator, format_output};
+use crate::tools::output::{OutputAccumulator, OutputStream, format_output};
 use crate::tools::{ToolEnvironment, ToolResult, parse_action, parse_args};
 
 pub(crate) const BACKGROUND_TOOL: &str = "bash_background";
@@ -75,8 +75,8 @@ impl ProcessOutput {
         }
     }
 
-    fn append(&mut self, data: &[u8]) {
-        let decoded = self.accumulator.append(data);
+    fn append(&mut self, stream: OutputStream, data: &[u8]) {
+        let decoded = self.accumulator.append(stream, data);
         self.push_pending(&decoded);
     }
 
@@ -334,6 +334,14 @@ enum StartRequest {
         timeout: Option<Timeout>,
     },
     Rerun,
+}
+
+/// Hold the table lock from capacity check through handoff. A concurrent
+/// launch must not take the slot after the foreground tool gives up its child.
+pub(crate) struct DetachSlot<'a> {
+    hub: &'a ProcessHub,
+    state: MutexGuard<'a, HubState>,
+    max_processes: usize,
 }
 
 pub(crate) struct AdoptedProcess {
@@ -662,11 +670,37 @@ impl ProcessHub {
         Ok(())
     }
 
-    pub(crate) fn adopt(&self, adopted: AdoptedProcess) -> Result<String, String> {
+    pub(crate) fn detach_slot(&self, token: &DetachToken) -> Option<DetachSlot<'_>> {
+        if !token.requested() {
+            return None;
+        }
+        let state = self.lock();
+        let max_processes = self.max_processes();
+        if state.closed || Self::ensure_capacity(&state, max_processes).is_err() {
+            // Ctrl+B is a request to move the command, not to abort it. Leave
+            // it in the foreground and allow another request once a slot frees.
+            token.signal.store(false, Ordering::Relaxed);
+            return None;
+        }
+        Some(DetachSlot {
+            hub: self,
+            state,
+            max_processes,
+        })
+    }
+}
+
+impl DetachSlot<'_> {
+    pub(crate) fn adopt(self, adopted: AdoptedProcess) -> Result<String, String> {
+        let Self {
+            hub,
+            mut state,
+            max_processes,
+        } = self;
         let AdoptedProcess {
             owner,
             command,
-            mut child,
+            child,
             receiver,
             stream_count,
             streams_ended,
@@ -676,18 +710,6 @@ impl ProcessHub {
             timeout,
         } = adopted;
         let pid = child.id();
-        let mut state = self.lock();
-        if state.closed {
-            drop(state);
-            terminate_and_wait(&mut child);
-            return Err("Background processes were shut down.".into());
-        }
-        let max_processes = self.max_processes();
-        if let Err(error) = Self::ensure_capacity(&state, max_processes) {
-            drop(state);
-            terminate_and_wait(&mut child);
-            return Err(error);
-        }
         let handle = loop {
             let id = state.next_detached_id.saturating_add(1);
             state.next_detached_id = id;
@@ -717,7 +739,7 @@ impl ProcessHub {
             stop_requested: Arc::clone(&stop_requested),
             output: ProcessOutput::from_accumulator(output),
         };
-        let hub = self.clone();
+        let hub = hub.clone();
         let thread_handle = handle.clone();
         let pending = PendingChild(Some(child));
         std::thread::Builder::new()
@@ -739,10 +761,12 @@ impl ProcessHub {
             })
             .map_err(|error| format!("could not start background supervisor: {error}"))?;
         state.records.push(record);
-        Self::prune_finished(&mut state, max_processes);
+        ProcessHub::prune_finished(&mut state, max_processes);
         Ok(handle)
     }
+}
 
+impl ProcessHub {
     fn supervise(
         &self,
         handle: String,
@@ -788,8 +812,8 @@ impl ProcessHub {
         loop {
             for _ in 0..STREAM_BATCH_SIZE {
                 match receiver.try_recv() {
-                    Ok(StreamMessage::Data(data)) => {
-                        self.append_output(&handle, &data);
+                    Ok(StreamMessage::Data(stream, data)) => {
+                        self.append_output(&handle, stream, &data);
                         last_activity = Instant::now();
                     }
                     Ok(StreamMessage::End) => streams_ended += 1,
@@ -842,8 +866,8 @@ impl ProcessHub {
                 std::thread::sleep(POLL_INTERVAL);
             } else {
                 match receiver.recv_timeout(POLL_INTERVAL) {
-                    Ok(StreamMessage::Data(data)) => {
-                        self.append_output(&handle, &data);
+                    Ok(StreamMessage::Data(stream, data)) => {
+                        self.append_output(&handle, stream, &data);
                         last_activity = Instant::now();
                     }
                     Ok(StreamMessage::End) => streams_ended += 1,
@@ -870,7 +894,7 @@ impl ProcessHub {
         // Bound the final drain too: an escaped writer can keep refilling it.
         for _ in 0..STREAM_BATCH_SIZE {
             match receiver.try_recv() {
-                Ok(StreamMessage::Data(data)) => self.append_output(&handle, &data),
+                Ok(StreamMessage::Data(stream, data)) => self.append_output(&handle, stream, &data),
                 Ok(StreamMessage::End) => {}
                 Err(_) => break,
             }
@@ -890,7 +914,7 @@ impl ProcessHub {
         self.finish_process(&handle, status, Some(code), error);
     }
 
-    fn append_output(&self, handle: &str, data: &[u8]) {
+    fn append_output(&self, handle: &str, stream: OutputStream, data: &[u8]) {
         let mut state = self.lock();
         if state.closed {
             return;
@@ -900,7 +924,7 @@ impl ProcessHub {
             .iter_mut()
             .find(|record| record.handle == handle)
         {
-            record.output.append(data);
+            record.output.append(stream, data);
         }
     }
 
@@ -1947,6 +1971,36 @@ mod tests {
         let count = app.chat.len();
         app.poll_processes();
         assert_eq!(app.chat.len(), count, "notice is emitted only once");
+    }
+
+    #[test]
+    fn ctrl_b_with_no_free_slots_keeps_the_command_in_the_foreground() {
+        let directory = tempfile::tempdir().unwrap();
+        let hub = ProcessHub::with_max_processes(0);
+        let token = hub.register_detach();
+        assert!(hub.request_detach());
+        let result = crate::tools::bash::execute_detachable(
+            &ToolCall {
+                id: "foreground".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"sleep 0.05; printf finished"}).to_string(),
+            },
+            &environment(directory.path()),
+            None,
+            None,
+            crate::tools::bash::BashDetach {
+                hub: &hub,
+                owner: "root",
+                token: &token,
+            },
+        );
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.output, "finished");
+        assert!(hub.status_view().processes.is_empty());
+        assert!(!token.requested());
+        hub.set_max_processes(1);
+        assert!(hub.request_detach());
+        assert!(hub.detach_slot(&token).is_some());
     }
 
     #[test]

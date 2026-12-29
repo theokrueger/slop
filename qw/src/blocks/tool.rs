@@ -292,7 +292,10 @@ fn lenient_arguments(arguments: &str) -> Option<serde_json::Value> {
 
 fn partial_value(input: &str) -> Option<serde_json::Value> {
     let mut parser = PartialJson::new(input);
-    if let Some(value) = parser.value() {
+    // serde_json rejects excessive nesting. Its permissive fallback must
+    // also stop descending, including while an argument is still streaming.
+    const MAX_DEPTH: usize = 64;
+    if let Some(value) = parser.value(MAX_DEPTH) {
         return Some(value);
     }
     parser.skip_whitespace();
@@ -320,13 +323,13 @@ impl<'a> PartialJson<'a> {
         }
     }
 
-    fn value(&mut self) -> Option<serde_json::Value> {
+    fn value(&mut self, depth: usize) -> Option<serde_json::Value> {
         self.skip_whitespace();
         let rest = &self.input[self.position..];
         match self.peek()? {
             b'"' => self.string().map(serde_json::Value::String),
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' if depth > 0 => self.object(depth - 1),
+            b'[' if depth > 0 => self.array(depth - 1),
             b't' if rest.starts_with("true") => {
                 self.position += 4;
                 Some(serde_json::Value::Bool(true))
@@ -344,7 +347,7 @@ impl<'a> PartialJson<'a> {
         }
     }
 
-    fn object(&mut self) -> Option<serde_json::Value> {
+    fn object(&mut self, depth: usize) -> Option<serde_json::Value> {
         let mut map = serde_json::Map::new();
         self.position += 1;
         let mut closed = false;
@@ -365,7 +368,9 @@ impl<'a> PartialJson<'a> {
                 break;
             }
             self.position += 1;
-            let Some(value) = self.value() else { break };
+            let Some(value) = self.value(depth) else {
+                break;
+            };
             map.insert(key, value);
             self.skip_whitespace();
             match self.peek() {
@@ -381,7 +386,7 @@ impl<'a> PartialJson<'a> {
         (closed || !map.is_empty()).then_some(serde_json::Value::Object(map))
     }
 
-    fn array(&mut self) -> Option<serde_json::Value> {
+    fn array(&mut self, depth: usize) -> Option<serde_json::Value> {
         let mut values = Vec::new();
         self.position += 1;
         let mut closed = false;
@@ -396,7 +401,9 @@ impl<'a> PartialJson<'a> {
                 None => break,
                 _ => {}
             }
-            let Some(value) = self.value() else { break };
+            let Some(value) = self.value(depth) else {
+                break;
+            };
             values.push(value);
             self.skip_whitespace();
             match self.peek() {
@@ -712,6 +719,14 @@ mod tests {
         };
         assert_eq!(block.background(&theme), Some(theme.tool_pending_bg));
         assert_eq!(block.counter(), Some("streaming".to_owned()));
+    }
+
+    #[test]
+    fn deeply_nested_arguments_stop_at_a_safe_depth_and_keep_earlier_fields() {
+        for prefix in ["[", r#"{"child":"#] {
+            let arguments = format!(r#"{{"query":"ok","deep":{}"#, prefix.repeat(10_000));
+            assert_eq!(format_arguments(&arguments), "query: ok");
+        }
     }
 
     #[test]
